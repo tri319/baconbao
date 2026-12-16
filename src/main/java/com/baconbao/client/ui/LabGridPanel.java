@@ -60,6 +60,12 @@ public class LabGridPanel extends JPanel {
                 PermissionLevel requestedPermission);
 
         void onConnectLanRequested(String hostIp, int port);
+
+        default void onAdminLoginRequested(String relayIp, int relayTcpPort) {
+        }
+
+        default void onSqlHistoryRequested(String relayIp, int relayTcpPort) {
+        }
     }
 
     private final AppConfig config;
@@ -72,6 +78,9 @@ public class LabGridPanel extends JPanel {
     private final JTextField defaultPinField = new JTextField(7);
     private final JButton refreshButton = new JButton("Làm mới");
     private final JCheckBox autoRefreshCheck = new JCheckBox("Auto-Refresh (5s)");
+    private final JButton adminLoginButton = new JButton("Đăng nhập Admin");
+    private final JButton sqlHistoryButton = new JButton("Lịch sử SQL Server");
+    private final JLabel adminStatusLabel = new JLabel("Admin: Chưa đăng nhập");
 
     private final JTextField quickHostIdField = new JTextField(10);
     private final JTextField quickPinField = new JTextField(7);
@@ -157,8 +166,20 @@ public class LabGridPanel extends JPanel {
         quickBar.add(connectLanBtn);
 
         gbc.gridy = 1;
-        gbc.insets = new Insets(0, 0, 0, 0);
         north.add(quickBar, gbc);
+
+        JPanel adminBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 4));
+        adminBar.setBorder(BorderFactory.createTitledBorder("Admin & SQL Server Audit"));
+        adminLoginButton.addActionListener(e -> handleAdminLogin());
+        adminBar.add(adminLoginButton);
+        sqlHistoryButton.addActionListener(e -> handleSqlHistory());
+        adminBar.add(sqlHistoryButton);
+        adminStatusLabel.setForeground(new Color(180, 180, 180));
+        adminBar.add(adminStatusLabel);
+
+        gbc.gridy = 2;
+        gbc.insets = new Insets(0, 0, 0, 0);
+        north.add(adminBar, gbc);
 
         add(north, BorderLayout.NORTH);
     }
@@ -387,6 +408,34 @@ public class LabGridPanel extends JPanel {
         }, "BaconBao-LAN-Scanner");
         scanThread.setDaemon(true);
         scanThread.start();
+    }
+
+    public void setAdminSession(String username, String role) {
+        if (username == null || username.isBlank()) {
+            adminStatusLabel.setForeground(new Color(180, 180, 180));
+            adminStatusLabel.setText("Admin: Chưa đăng nhập");
+        } else {
+            adminStatusLabel.setForeground(new Color(95, 200, 125));
+            adminStatusLabel.setText("Admin: " + username + " (" + role + ")");
+        }
+    }
+
+    private void handleAdminLogin() {
+        String relayIp = relayIpField.getText().trim();
+        int tcpPort = parsePort(relayTcpField.getText(), config.getRelayTcpPort());
+        if (relayIp.isEmpty() || tcpPort < 0) {
+            return;
+        }
+        listener.onAdminLoginRequested(relayIp, tcpPort);
+    }
+
+    private void handleSqlHistory() {
+        String relayIp = relayIpField.getText().trim();
+        int tcpPort = parsePort(relayTcpField.getText(), config.getRelayTcpPort());
+        if (relayIp.isEmpty() || tcpPort < 0) {
+            return;
+        }
+        listener.onSqlHistoryRequested(relayIp, tcpPort);
     }
 
     public void shutdown() {

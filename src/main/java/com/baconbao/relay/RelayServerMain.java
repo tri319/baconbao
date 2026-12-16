@@ -1,6 +1,11 @@
 package com.baconbao.relay;
 
 import com.baconbao.common.util.AppConfig;
+import com.baconbao.relay.db.DatabaseSchemaInitializer;
+import com.baconbao.relay.db.HostRepository;
+import com.baconbao.relay.db.SessionAuditRepository;
+import com.baconbao.relay.db.SqlServerManager;
+import com.baconbao.relay.db.UserRepository;
 import com.baconbao.relay.session.HostRegistry;
 import com.baconbao.relay.session.SessionRouter;
 import com.baconbao.relay.transport.TcpRelayHandler;
@@ -25,6 +30,7 @@ public class RelayServerMain {
     private final int requestedUdpPort;
     private final int requestedHttpPort;
     private final int requestedWsPort;
+    private final AppConfig appConfig;
     private final HostRegistry hostRegistry = new HostRegistry();
     private final SessionRouter sessionRouter = new SessionRouter();
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -33,6 +39,10 @@ public class RelayServerMain {
     private UdpRelayForwarder udpForwarder;
     private EmbeddedHttpGateway httpGateway;
     private WebSocketBridgeServer wsBridgeServer;
+    private SqlServerManager sqlServerManager;
+    private UserRepository userRepository;
+    private HostRepository hostRepository;
+    private SessionAuditRepository sessionAuditRepository;
     private ExecutorService clientPool;
     private Thread acceptThread;
 
@@ -41,10 +51,15 @@ public class RelayServerMain {
     }
 
     public RelayServerMain(int tcpPort, int udpPort, int httpPort, int wsPort) {
+        this(tcpPort, udpPort, httpPort, wsPort, null);
+    }
+
+    public RelayServerMain(int tcpPort, int udpPort, int httpPort, int wsPort, AppConfig appConfig) {
         this.requestedTcpPort = tcpPort;
         this.requestedUdpPort = udpPort;
         this.requestedHttpPort = httpPort;
         this.requestedWsPort = wsPort;
+        this.appConfig = appConfig;
     }
 
     public int getTcpPort() {
@@ -71,6 +86,10 @@ public class RelayServerMain {
         return sessionRouter;
     }
 
+    public SqlServerManager getSqlServerManager() {
+        return sqlServerManager;
+    }
+
     public boolean isRunning() {
         return running.get();
     }
@@ -79,6 +98,23 @@ public class RelayServerMain {
         if (running.get()) {
             return;
         }
+
+        AppConfig dbConfig = (appConfig != null)
+                ? appConfig
+                : new AppConfig(
+                        AppConfig.DEFAULT_RELAY_HOST,
+                        requestedTcpPort,
+                        requestedUdpPort,
+                        AppConfig.DEFAULT_LAN_DISCOVERY_PORT,
+                        requestedHttpPort,
+                        requestedWsPort);
+        this.sqlServerManager = new SqlServerManager(dbConfig);
+        if (this.sqlServerManager.isAvailable()) {
+            new DatabaseSchemaInitializer(this.sqlServerManager).initialize();
+        }
+        this.userRepository = new UserRepository(this.sqlServerManager);
+        this.hostRepository = new HostRepository(this.sqlServerManager);
+        this.sessionAuditRepository = new SessionAuditRepository(this.sqlServerManager);
 
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
@@ -142,6 +178,13 @@ public class RelayServerMain {
             clientPool.shutdownNow();
             clientPool = null;
         }
+        if (sqlServerManager != null) {
+            sqlServerManager.shutdown();
+            sqlServerManager = null;
+        }
+        userRepository = null;
+        hostRepository = null;
+        sessionAuditRepository = null;
     }
 
     private void acceptLoop() {
@@ -154,7 +197,13 @@ public class RelayServerMain {
                 Socket client = ss.accept();
                 ExecutorService pool = this.clientPool;
                 if (pool != null && !pool.isShutdown()) {
-                    pool.execute(new TcpRelayHandler(client, hostRegistry, sessionRouter));
+                    pool.execute(new TcpRelayHandler(
+                            client,
+                            hostRegistry,
+                            sessionRouter,
+                            userRepository,
+                            hostRepository,
+                            sessionAuditRepository));
                 } else {
                     client.close();
                 }
@@ -186,7 +235,7 @@ public class RelayServerMain {
             wsPort = Integer.parseInt(args[3]);
         }
 
-        RelayServerMain server = new RelayServerMain(tcpPort, udpPort, httpPort, wsPort);
+        RelayServerMain server = new RelayServerMain(tcpPort, udpPort, httpPort, wsPort, config);
         Runtime.getRuntime().addShutdownHook(new Thread(server::stop, "BaconBao-Relay-Shutdown"));
         server.start();
 
@@ -196,6 +245,10 @@ public class RelayServerMain {
         System.out.println(" UDP Streaming/Punch Port : " + server.getUdpPort());
         System.out.println(" HTTP Web Gateway Port    : " + server.getHttpPort());
         System.out.println(" WebSocket Bridge Port    : " + server.getWsPort());
+        System.out.println(" SQL Server DB Status     : "
+                + (server.getSqlServerManager() != null && server.getSqlServerManager().isAvailable()
+                        ? "ONLINE"
+                        : "FALLBACK (CSV ONLY)"));
         System.out.println("====================================================");
     }
 }

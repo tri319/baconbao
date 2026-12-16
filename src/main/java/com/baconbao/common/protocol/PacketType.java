@@ -34,6 +34,12 @@ public enum PacketType {
     HOST_THUMBNAIL((byte) 0x52),
     PERMISSION_UPDATE((byte) 0x53),
 
+    // Admin authentication & SQL Server audit history
+    ADMIN_LOGIN_REQ((byte) 0x54),
+    ADMIN_LOGIN_RES((byte) 0x55),
+    AUDIT_QUERY_REQ((byte) 0x56),
+    AUDIT_QUERY_RES((byte) 0x57),
+
     EXIT((byte) 0xFF);
 
     private static final PacketType[] CODE_MAP = new PacketType[256];

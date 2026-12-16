@@ -1,9 +1,12 @@
 package com.baconbao.client;
 
+import com.baconbao.client.ui.AdminLoginDialog;
 import com.baconbao.client.ui.LabGridPanel;
 import com.baconbao.client.ui.LabGridPanel.DashboardListener;
+import com.baconbao.client.ui.SessionHistoryDialog;
 import com.baconbao.client.ui.SessionTabPanel;
 import com.baconbao.common.model.PermissionLevel;
+import com.baconbao.common.protocol.DbQueryPayloadCodec.AdminLoginResponse;
 import com.baconbao.common.util.AppConfig;
 import com.formdev.flatlaf.FlatDarkLaf;
 import java.awt.BorderLayout;
@@ -30,6 +33,7 @@ public class ClientAppMain extends JFrame {
     private final JTabbedPane tabbedPane = new JTabbedPane();
     private final List<SessionTabPanel> openSessions = new ArrayList<>();
     private LabGridPanel labGridPanel;
+    private AdminLoginResponse authenticatedAdmin;
 
     public ClientAppMain() {
         super("BaconBao Client — Multi-Host Lab & Remote Controller");
@@ -60,6 +64,16 @@ public class ClientAppMain extends JFrame {
             @Override
             public void onConnectLanRequested(String hostIp, int port) {
                 openLanSessionTab(hostIp, port);
+            }
+
+            @Override
+            public void onAdminLoginRequested(String relayIp, int relayTcpPort) {
+                openAdminLoginDialog(relayIp, relayTcpPort);
+            }
+
+            @Override
+            public void onSqlHistoryRequested(String relayIp, int relayTcpPort) {
+                openSqlHistoryDialog(relayIp, relayTcpPort);
             }
         });
 
@@ -106,6 +120,23 @@ public class ClientAppMain extends JFrame {
         tabbedPane.setSelectedComponent(tab);
 
         tab.connectLan(hostIp, port);
+    }
+
+    private void openAdminLoginDialog(String relayIp, int relayTcpPort) {
+        AdminLoginDialog dialog = new AdminLoginDialog(this, relayIp, relayTcpPort);
+        dialog.setVisible(true);
+        dialog.getAuthenticatedAdmin().ifPresent(admin -> {
+            this.authenticatedAdmin = admin;
+            labGridPanel.setAdminSession(admin.username(), admin.role());
+        });
+    }
+
+    private void openSqlHistoryDialog(String relayIp, int relayTcpPort) {
+        String adminLabel = (authenticatedAdmin != null && authenticatedAdmin.authenticated())
+                ? authenticatedAdmin.username() + " (" + authenticatedAdmin.role() + ")"
+                : "";
+        SessionHistoryDialog dialog = new SessionHistoryDialog(this, relayIp, relayTcpPort, adminLabel);
+        dialog.setVisible(true);
     }
 
     private void updateTabTitle(SessionTabPanel tab, String newTitle) {
