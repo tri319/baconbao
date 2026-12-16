@@ -29,6 +29,11 @@ public class TileAssembler {
         void onTileReady(int tileX, int tileY, BufferedImage tileImage, boolean isKeyframe);
     }
 
+    @FunctionalInterface
+    public interface RawTileListener {
+        void onRawTileReady(int tileX, int tileY, byte[] jpegBytes, boolean isKeyframe);
+    }
+
     private record TileKey(int frameId, int tileIndex) {
     }
 
@@ -79,6 +84,7 @@ public class TileAssembler {
     }
 
     private final TileListener listener;
+    private final RawTileListener rawListener;
     private final LongSupplier clockMs;
 
     private final Map<TileKey, TileAssembly> pendingTiles = new HashMap<>();
@@ -92,6 +98,21 @@ public class TileAssembler {
 
     public TileAssembler(TileListener listener, LongSupplier clockMs) {
         this.listener = Objects.requireNonNull(listener, "listener must not be null");
+        this.rawListener = null;
+        this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
+    }
+
+    /**
+     * Creates a zero-decode {@link TileAssembler} that emits reassembled raw JPEG bytes
+     * directly (used by {@code WebSessionProxy} to avoid redundant image decode/re-encode).
+     */
+    public static TileAssembler forRawJpeg(RawTileListener rawListener) {
+        return new TileAssembler(rawListener, System::currentTimeMillis);
+    }
+
+    private TileAssembler(RawTileListener rawListener, LongSupplier clockMs) {
+        this.listener = null;
+        this.rawListener = Objects.requireNonNull(rawListener, "rawListener must not be null");
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
     }
 
@@ -147,13 +168,17 @@ public class TileAssembler {
         }
 
         if (assembledJpeg != null && assembledJpeg.length > 0) {
-            try {
-                BufferedImage tileImage = ImageIO.read(new ByteArrayInputStream(assembledJpeg));
-                if (tileImage != null) {
-                    listener.onTileReady(tileX, tileY, tileImage, keyframe);
+            if (rawListener != null) {
+                rawListener.onRawTileReady(tileX, tileY, assembledJpeg, keyframe);
+            } else if (listener != null) {
+                try {
+                    BufferedImage tileImage = ImageIO.read(new ByteArrayInputStream(assembledJpeg));
+                    if (tileImage != null) {
+                        listener.onTileReady(tileX, tileY, tileImage, keyframe);
+                    }
+                } catch (IOException ignored) {
+                    // Skip corrupted JPEG payload safely
                 }
-            } catch (IOException ignored) {
-                // Skip corrupted JPEG payload safely
             }
         }
     }

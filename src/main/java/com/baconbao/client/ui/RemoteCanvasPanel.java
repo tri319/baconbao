@@ -2,6 +2,7 @@ package com.baconbao.client.ui;
 
 import com.baconbao.client.network.TcpControlClient;
 import com.baconbao.common.model.NetworkStats;
+import com.baconbao.common.model.PermissionLevel;
 import com.baconbao.common.protocol.ControlPayloadCodec;
 import com.baconbao.common.util.CoordinateMapper;
 import java.awt.BasicStroke;
@@ -55,6 +56,7 @@ public class RemoteCanvasPanel extends JPanel {
     private Consumer<Boolean> pauseStateListener;
     private boolean connected;
     private boolean inputPaused;
+    private PermissionLevel permissionLevel = PermissionLevel.FULL_CONTROL;
 
     private BufferedImage remoteScreen;
     private NetworkStats networkStats = new NetworkStats(0.0, 0L, 0.0, 0.0, NetworkStats.MODE_LAN);
@@ -89,8 +91,18 @@ public class RemoteCanvasPanel extends JPanel {
         if (!connected) {
             releaseLocalTrackedInputs();
             clearScreen();
+            this.permissionLevel = PermissionLevel.FULL_CONTROL;
         }
         this.connected = connected;
+        repaint();
+    }
+
+    public void setPermissionLevel(PermissionLevel permissionLevel) {
+        PermissionLevel resolved = (permissionLevel == null) ? PermissionLevel.FULL_CONTROL : permissionLevel;
+        if (resolved == PermissionLevel.VIEW_ONLY) {
+            releaseLocalTrackedInputs();
+        }
+        this.permissionLevel = resolved;
         repaint();
     }
 
@@ -198,13 +210,19 @@ public class RemoteCanvasPanel extends JPanel {
         getActionMap().put("toggleInputPause", new AbstractAction() {
             @Override
             public void actionPerformed(java.awt.event.ActionEvent e) {
-                toggleInputPaused();
+                if (isShowing()) {
+                    toggleInputPaused();
+                }
             }
         });
     }
 
     private boolean isSendingEnabled() {
-        return connected && !inputPaused && controlClient != null && controlClient.isConnected();
+        return connected
+                && !inputPaused
+                && permissionLevel == PermissionLevel.FULL_CONTROL
+                && controlClient != null
+                && controlClient.isConnected();
     }
 
     private void installInputListeners() {
@@ -352,8 +370,10 @@ public class RemoteCanvasPanel extends JPanel {
                 drawGrid(g2);
                 drawCenterStatus(g2);
                 drawCursorOverlay(g2);
+            } else if (permissionLevel == PermissionLevel.VIEW_ONLY) {
+                drawTopLeftBadge(g2, "VIEW-ONLY MODE (Control Disabled)");
             } else if (inputPaused) {
-                drawPausedBanner(g2);
+                drawTopLeftBadge(g2, "INPUT PAUSED (Press F12 to Resume)");
             }
 
             if (connected) {
@@ -409,8 +429,7 @@ public class RemoteCanvasPanel extends JPanel {
         g2.drawString(subtitle, subX, titleY + 26);
     }
 
-    private void drawPausedBanner(Graphics2D g2) {
-        String text = "INPUT PAUSED (Press F12 to Resume)";
+    private void drawTopLeftBadge(Graphics2D g2, String text) {
         g2.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
         FontMetrics fm = g2.getFontMetrics();
         int boxW = fm.stringWidth(text) + 20;

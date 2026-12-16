@@ -27,6 +27,13 @@ public enum PacketType {
     PING((byte) 0x40),
     PONG((byte) 0x41),
     STREAM_CONTROL((byte) 0x42),
+
+    // Multi-host lab & hot permission
+    LAB_LIST_REQ((byte) 0x50),
+    LAB_LIST_RES((byte) 0x51),
+    HOST_THUMBNAIL((byte) 0x52),
+    PERMISSION_UPDATE((byte) 0x53),
+
     EXIT((byte) 0xFF);
 
     private static final PacketType[] CODE_MAP = new PacketType[256];

@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 /**
- * Loads Relay and LAN discovery configuration from {@code netpulse.properties}
+ * Loads Relay, Web Gateway, and LAN discovery configuration from {@code netpulse.properties}
  * with safe defaults for local development.
  */
 public final class AppConfig {
@@ -17,17 +17,34 @@ public final class AppConfig {
     public static final int DEFAULT_RELAY_TCP_PORT = 9000;
     public static final int DEFAULT_RELAY_UDP_PORT = 9001;
     public static final int DEFAULT_LAN_DISCOVERY_PORT = 9002;
+    public static final int DEFAULT_RELAY_HTTP_PORT = 8080;
+    public static final int DEFAULT_RELAY_WS_PORT = 8081;
 
     private final String relayHost;
     private final int relayTcpPort;
     private final int relayUdpPort;
     private final int lanDiscoveryPort;
+    private final int relayHttpPort;
+    private final int relayWsPort;
 
     public AppConfig(String relayHost, int relayTcpPort, int relayUdpPort, int lanDiscoveryPort) {
+        this(relayHost, relayTcpPort, relayUdpPort, lanDiscoveryPort,
+                DEFAULT_RELAY_HTTP_PORT, DEFAULT_RELAY_WS_PORT);
+    }
+
+    public AppConfig(
+            String relayHost,
+            int relayTcpPort,
+            int relayUdpPort,
+            int lanDiscoveryPort,
+            int relayHttpPort,
+            int relayWsPort) {
         this.relayHost = (relayHost == null || relayHost.isBlank()) ? DEFAULT_RELAY_HOST : relayHost.trim();
         this.relayTcpPort = validatePort(relayTcpPort, DEFAULT_RELAY_TCP_PORT);
         this.relayUdpPort = validatePort(relayUdpPort, DEFAULT_RELAY_UDP_PORT);
         this.lanDiscoveryPort = validatePort(lanDiscoveryPort, DEFAULT_LAN_DISCOVERY_PORT);
+        this.relayHttpPort = validatePort(relayHttpPort, DEFAULT_RELAY_HTTP_PORT);
+        this.relayWsPort = validatePort(relayWsPort, DEFAULT_RELAY_WS_PORT);
     }
 
     public String getRelayHost() {
@@ -44,6 +61,14 @@ public final class AppConfig {
 
     public int getLanDiscoveryPort() {
         return lanDiscoveryPort;
+    }
+
+    public int getRelayHttpPort() {
+        return relayHttpPort;
+    }
+
+    public int getRelayWsPort() {
+        return relayWsPort;
     }
 
     /**
@@ -74,7 +99,9 @@ public final class AppConfig {
         int tcpPort = parsePort(props.getProperty("relay.tcp.port"), DEFAULT_RELAY_TCP_PORT);
         int udpPort = parsePort(props.getProperty("relay.udp.port"), DEFAULT_RELAY_UDP_PORT);
         int discoveryPort = parsePort(props.getProperty("lan.discovery.port"), DEFAULT_LAN_DISCOVERY_PORT);
-        return new AppConfig(host, tcpPort, udpPort, discoveryPort);
+        int httpPort = parsePort(props.getProperty("relay.http.port"), DEFAULT_RELAY_HTTP_PORT);
+        int wsPort = parsePort(props.getProperty("relay.ws.port"), DEFAULT_RELAY_WS_PORT);
+        return new AppConfig(host, tcpPort, udpPort, discoveryPort, httpPort, wsPort);
     }
 
     private static int parsePort(String raw, int fallback) {

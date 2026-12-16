@@ -1,25 +1,10 @@
 package com.baconbao.host.network;
 
-import com.baconbao.common.protocol.ControlPayloadCodec;
-import com.baconbao.common.protocol.ControlPayloadCodec.KeyEventPayload;
-import com.baconbao.common.protocol.ControlPayloadCodec.MouseButtonPayload;
-import com.baconbao.common.protocol.ControlPayloadCodec.MouseMovePayload;
-import com.baconbao.common.protocol.PacketType;
-import com.baconbao.common.protocol.StreamControlCodec;
-import com.baconbao.common.protocol.StreamControlCodec.KeyframeRequest;
-import com.baconbao.common.protocol.StreamControlCodec.StartStream;
-import com.baconbao.common.protocol.StreamControlCodec.StatsReport;
-import com.baconbao.common.protocol.StreamControlCodec.StopStream;
-import com.baconbao.common.protocol.StreamControlCodec.StreamControlMessage;
 import com.baconbao.common.protocol.TcpCodec;
 import com.baconbao.common.protocol.TcpPacket;
+import com.baconbao.common.util.FileTransferManager.TransferListener;
+import com.baconbao.common.util.FileTransferManager.TransferOutcome;
 import com.baconbao.host.control.RobotInputExecutor;
-import com.baconbao.host.stream.AdaptiveController;
-import com.baconbao.host.stream.AdaptiveController.QualityLevel;
-import com.baconbao.host.stream.ScreenCapturer;
-import com.baconbao.host.stream.TileDifferencer;
-import com.baconbao.host.stream.UdpStreamSender;
-import java.awt.AWTException;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
@@ -30,8 +15,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Locale;
+import java.nio.file.Path;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -59,24 +45,40 @@ public class LanDirectServer {
     private final ServerListener listener;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Object writeLock = new Object();
-    private final AdaptiveController adaptiveController = new AdaptiveController();
-    private final TileDifferencer tileDifferencer = new TileDifferencer();
+    private final HostControlDispatcher dispatcher;
 
     private volatile int port;
     private volatile ServerSocket serverSocket;
     private volatile Socket activeClientSocket;
     private volatile InetAddress activeClientAddress;
     private volatile DataOutputStream activeOut;
-    private UdpStreamSender udpStreamSender;
     private Thread acceptThread;
 
     public LanDirectServer(RobotInputExecutor robotExecutor, ServerListener listener) {
         this.robotExecutor = Objects.requireNonNull(robotExecutor, "robotExecutor must not be null");
         this.listener = Objects.requireNonNull(listener, "listener must not be null");
+        this.dispatcher = new HostControlDispatcher(robotExecutor, this::sendPacket, listener::onLog);
     }
 
     public boolean isRunning() {
         return running.get();
+    }
+
+    public boolean hasActiveClient() {
+        Socket client = this.activeClientSocket;
+        return client != null && !client.isClosed();
+    }
+
+    public void setTransferListener(TransferListener transferListener) {
+        dispatcher.setTransferListener(transferListener);
+    }
+
+    public void setFullFrameMode(boolean fullFrameMode) {
+        dispatcher.setFullFrameMode(fullFrameMode);
+    }
+
+    public CompletableFuture<TransferOutcome> sendFile(Path file) {
+        return dispatcher.sendFile(file);
     }
 
     /**
@@ -113,7 +115,8 @@ public class LanDirectServer {
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        stopUdpStream();
+        dispatcher.stopSessionServices();
+        dispatcher.stopStream();
         closeQuietly(activeClientSocket);
         closeQuietly(serverSocket);
         activeClientSocket = null;
@@ -157,12 +160,17 @@ public class LanDirectServer {
                 activeOut = out;
             }
 
+            dispatcher.startSessionServices();
             listener.onStateChanged(ServerState.CONNECTED, remoteIp);
             listener.onLog("Client connected from " + remoteIp + " (TCP_NODELAY=true)");
 
             while (running.get() && !socket.isClosed()) {
                 TcpPacket packet = TcpCodec.read(in);
-                if (!dispatchPacket(packet)) {
+                boolean keepRunning = dispatcher.dispatch(packet, clientUdpPort -> {
+                    InetAddress addr = activeClientAddress;
+                    return addr == null ? null : new InetSocketAddress(addr, clientUdpPort);
+                });
+                if (!keepRunning) {
                     listener.onLog("Client " + remoteIp + " sent EXIT — closing session cleanly");
                     break;
                 }
@@ -176,7 +184,8 @@ public class LanDirectServer {
                 listener.onLog("Session error with " + remoteIp + ": " + ex.getMessage());
             }
         } finally {
-            stopUdpStream();
+            dispatcher.stopSessionServices();
+            dispatcher.stopStream();
             synchronized (writeLock) {
                 activeOut = null;
             }
@@ -189,98 +198,6 @@ public class LanDirectServer {
             if (running.get()) {
                 listener.onStateChanged(ServerState.LISTENING, "Port " + port);
             }
-        }
-    }
-
-    private boolean dispatchPacket(TcpPacket packet) throws IOException {
-        try {
-            switch (packet.getType()) {
-                case MOUSE_MOVE -> {
-                    MouseMovePayload move = ControlPayloadCodec.decodeMouseMove(packet.getPayload());
-                    robotExecutor.moveMouse(move.normX(), move.normY());
-                }
-                case MOUSE_BUTTON -> {
-                    MouseButtonPayload button = ControlPayloadCodec.decodeMouseButton(packet.getPayload());
-                    robotExecutor.mouseButton(button.button(), button.pressed());
-                }
-                case MOUSE_WHEEL -> {
-                    int delta = ControlPayloadCodec.decodeMouseWheel(packet.getPayload());
-                    robotExecutor.mouseWheel(delta);
-                }
-                case KEY_EVENT -> {
-                    KeyEventPayload key = ControlPayloadCodec.decodeKeyEvent(packet.getPayload());
-                    robotExecutor.keyEvent(key.vkCode(), key.pressed());
-                }
-                case PING -> {
-                    long timestampNanos = ControlPayloadCodec.decodeTimestamp(packet.getPayload());
-                    sendPacket(new TcpPacket(
-                            PacketType.PONG,
-                            ControlPayloadCodec.encodeTimestamp(timestampNanos)));
-                }
-                case STREAM_CONTROL -> handleStreamControl(packet.getPayload());
-                case EXIT -> {
-                    return false;
-                }
-                default -> listener.onLog("Ignored packet type: " + packet.getType());
-            }
-        } catch (IllegalArgumentException ex) {
-            listener.onLog("Ignored malformed " + packet.getType() + " payload: " + ex.getMessage());
-        }
-        return true;
-    }
-
-    private void handleStreamControl(byte[] payload) throws IOException {
-        StreamControlMessage message = StreamControlCodec.decode(payload);
-        if (message instanceof StartStream start) {
-            InetAddress clientAddr = activeClientAddress;
-            if (clientAddr == null) {
-                return;
-            }
-            ensureUdpStreamSender().start(start.sessionId(), clientAddr, start.clientUdpPort());
-            listener.onLog("UDP screen stream started -> " + clientAddr.getHostAddress()
-                    + ":" + start.clientUdpPort() + " (session=" + start.sessionId() + ")");
-        } else if (message instanceof StopStream) {
-            stopUdpStream();
-            listener.onLog("UDP screen stream stopped by client");
-        } else if (message instanceof KeyframeRequest) {
-            if (udpStreamSender != null) {
-                udpStreamSender.requestKeyframe();
-            }
-            listener.onLog("Keyframe requested by client");
-        } else if (message instanceof StatsReport stats) {
-            QualityLevel prev = adaptiveController.getCurrentLevel();
-            QualityLevel next = adaptiveController.updateStats(stats.rttMs(), stats.packetLossPct());
-            if (prev != next) {
-                listener.onLog(String.format(
-                        Locale.ROOT,
-                        "Adaptive quality %s -> %s (RTT=%.1fms, Loss=%.1f%%)",
-                        prev,
-                        next,
-                        stats.rttMs(),
-                        stats.packetLossPct()));
-            }
-        }
-    }
-
-    private synchronized UdpStreamSender ensureUdpStreamSender() throws IOException {
-        if (udpStreamSender == null) {
-            try {
-                udpStreamSender = new UdpStreamSender(
-                        new ScreenCapturer(),
-                        tileDifferencer,
-                        adaptiveController,
-                        this::sendPacket,
-                        listener::onLog);
-            } catch (AWTException ex) {
-                throw new IOException("Unable to initialize ScreenCapturer: " + ex.getMessage(), ex);
-            }
-        }
-        return udpStreamSender;
-    }
-
-    private synchronized void stopUdpStream() {
-        if (udpStreamSender != null) {
-            udpStreamSender.stop();
         }
     }
 

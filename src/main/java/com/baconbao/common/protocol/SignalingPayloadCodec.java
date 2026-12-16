@@ -20,7 +20,10 @@ public final class SignalingPayloadCodec {
     private SignalingPayloadCodec() {
     }
 
-    public record RegisterHost(String hostId, String hostName) {
+    public record RegisterHost(String hostId, String hostName, String labGroup) {
+        public RegisterHost(String hostId, String hostName) {
+            this(hostId, hostName, "LAB-01");
+        }
     }
 
     public record RegisterAck(boolean success, String hostId, String publicIp, String message) {
@@ -52,10 +55,15 @@ public final class SignalingPayloadCodec {
     }
 
     public static byte[] encodeRegisterHost(String hostId, String hostName) {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+        return encodeRegisterHost(hostId, hostName, "LAB-01");
+    }
+
+    public static byte[] encodeRegisterHost(String hostId, String hostName, String labGroup) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(96);
         try (DataOutputStream out = new DataOutputStream(baos)) {
             out.writeUTF(nonNull(hostId));
             out.writeUTF(nonNull(hostName));
+            out.writeUTF((labGroup == null || labGroup.isBlank()) ? "LAB-01" : labGroup.trim());
             out.flush();
             return baos.toByteArray();
         } catch (IOException ex) {
@@ -65,7 +73,10 @@ public final class SignalingPayloadCodec {
 
     public static RegisterHost decodeRegisterHost(byte[] payload) throws IOException {
         try (DataInputStream in = newStream(payload)) {
-            return new RegisterHost(in.readUTF(), in.readUTF());
+            String hostId = in.readUTF();
+            String hostName = in.readUTF();
+            String labGroup = (in.available() > 0) ? in.readUTF() : "LAB-01";
+            return new RegisterHost(hostId, hostName, labGroup);
         }
     }
 

@@ -1,0 +1,18 @@
+# Maven build artifacts
+target/
+dependency-reduced-pom.xml
+
+# Runtime logs & benchmark outputs
+netpulse_audit.csv
+benchmark_*.csv
+*.log
+
+# NetBeans / IDE local metadata
+nbproject/private/
+.idea/
+*.iml
+.vscode/
+
+# OS metadata
+.DS_Store
+Thumbs.db

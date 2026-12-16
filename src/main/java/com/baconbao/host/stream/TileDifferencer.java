@@ -19,6 +19,18 @@ public class TileDifferencer {
     private int[] prevPixels;
     private int prevWidth = -1;
     private int prevHeight = -1;
+    private volatile boolean fullFrameMode = false;
+
+    public boolean isFullFrameMode() {
+        return fullFrameMode;
+    }
+
+    /**
+     * When enabled, forces every frame to send all tiles (used for Full-Frame vs Dirty-Tile benchmarks).
+     */
+    public void setFullFrameMode(boolean fullFrameMode) {
+        this.fullFrameMode = fullFrameMode;
+    }
 
     /**
      * Metadata and image slice for a changed screen tile.
@@ -61,7 +73,8 @@ public class TileDifferencer {
         int height = frame.getHeight();
         int[] currentPixels = extractRgbPixels(frame, width, height);
 
-        boolean fullRefresh = forceKeyframe
+        boolean fullRefresh = fullFrameMode
+                || forceKeyframe
                 || prevPixels == null
                 || prevWidth != width
                 || prevHeight != height;

@@ -1,12 +1,16 @@
 package com.baconbao.client.network;
 
+import com.baconbao.common.model.PermissionLevel;
 import com.baconbao.common.protocol.ControlPayloadCodec;
+import com.baconbao.common.protocol.LabPayloadCodec;
 import com.baconbao.common.protocol.PacketType;
+import com.baconbao.common.protocol.SignalingPayloadCodec;
+import com.baconbao.common.protocol.SignalingPayloadCodec.P2pCandidate;
 import com.baconbao.common.protocol.StreamControlCodec;
 import com.baconbao.common.protocol.StreamControlCodec.ScreenInfo;
 import com.baconbao.common.protocol.StreamControlCodec.StreamControlMessage;
-import com.baconbao.common.protocol.TcpCodec;
 import com.baconbao.common.protocol.TcpPacket;
+import com.baconbao.common.security.SecureTcpChannel;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
@@ -15,6 +19,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.security.GeneralSecurityException;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -23,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.DoubleSupplier;
+import javax.crypto.SecretKey;
 
 /**
  * TCP control client for BaconBao.
@@ -47,10 +53,23 @@ public class TcpControlClient {
         default void onScreenInfo(int scaledWidth, int scaledHeight, int tileSize) {
         }
 
+        default void onP2pCandidate(int sessionId, String peerIp, int peerPort) {
+        }
+
+        default void onClipboardSync(byte[] payload) {
+        }
+
+        default void onFilePacket(TcpPacket packet) {
+        }
+
+        default void onPermissionUpdated(PermissionLevel permissionLevel) {
+        }
+
         void onDisconnected(String reason);
     }
 
     private final ClientListener listener;
+    private final SecureTcpChannel secureChannel = new SecureTcpChannel();
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean streamingActive = new AtomicBoolean(false);
     private final AtomicReference<int[]> pendingMouseMove = new AtomicReference<>();
@@ -86,6 +105,38 @@ public class TcpControlClient {
     }
 
     /**
+     * Enables AES-256-GCM E2EE using a session key derived from the Relay PIN and {@code sessionId}.
+     */
+    public void enableEncryption(String pin, int sessionId) throws IOException {
+        try {
+            SecretKey key = SecureTcpChannel.deriveSessionKey(pin, sessionId);
+            secureChannel.enableEncryption(key);
+        } catch (GeneralSecurityException ex) {
+            throw new IOException("Failed to derive E2EE session key", ex);
+        }
+    }
+
+    public void disableEncryption() {
+        secureChannel.disableEncryption();
+    }
+
+    public void sendPacket(TcpPacket packet) {
+        sendPacketSafe(packet);
+    }
+
+    /**
+     * Sends a live {@code PERMISSION_UPDATE} packet to the Host during an active session.
+     */
+    public void sendPermissionUpdate(PermissionLevel level) {
+        if (!connected.get() || level == null) {
+            return;
+        }
+        sendPacketSafe(new TcpPacket(
+                PacketType.PERMISSION_UPDATE,
+                LabPayloadCodec.encodePermissionUpdate(level)));
+    }
+
+    /**
      * Connects to the remote Host TCP server with a 5-second timeout and {@code TCP_NODELAY=true}.
      */
     public void connect(String host, int port) throws IOException {
@@ -105,22 +156,40 @@ public class TcpControlClient {
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
 
-            this.socket = sock;
-            this.in = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
-            this.out = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
-            this.pendingMouseMove.set(null);
-            this.packetsSent.set(0);
-            this.latestRttMs = 0.0;
-            this.streamingActive.set(false);
-            this.connected.set(true);
-
-            listener.onConnected(host.trim(), port);
-            startSchedulers();
-            startReaderThread();
+            DataInputStream input = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
+            DataOutputStream output = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
+            attachExistingSession(sock, input, output, host.trim(), port);
         } catch (IOException ex) {
             closeQuietly(sock);
             throw ex;
         }
+    }
+
+    /**
+     * Attaches an already-authenticated TCP Relay socket and streams into this control client.
+     */
+    public void attachExistingSession(
+            Socket sock,
+            DataInputStream input,
+            DataOutputStream output,
+            String remoteLabel,
+            int remotePort) {
+        Objects.requireNonNull(sock, "socket must not be null");
+        Objects.requireNonNull(input, "input must not be null");
+        Objects.requireNonNull(output, "output must not be null");
+
+        this.socket = sock;
+        this.in = input;
+        this.out = output;
+        this.pendingMouseMove.set(null);
+        this.packetsSent.set(0);
+        this.latestRttMs = 0.0;
+        this.streamingActive.set(false);
+        this.connected.set(true);
+
+        listener.onConnected(remoteLabel, remotePort);
+        startSchedulers();
+        startReaderThread();
     }
 
     /**
@@ -224,12 +293,12 @@ public class TcpControlClient {
             synchronized (writeLock) {
                 if (out != null) {
                     if (wasStreaming) {
-                        TcpCodec.write(out, new TcpPacket(
+                        secureChannel.write(out, new TcpPacket(
                                 PacketType.STREAM_CONTROL,
                                 StreamControlCodec.encodeStopStream()));
                         packetsSent.incrementAndGet();
                     }
-                    TcpCodec.write(out, new TcpPacket(PacketType.EXIT));
+                    secureChannel.write(out, new TcpPacket(PacketType.EXIT));
                     packetsSent.incrementAndGet();
                 }
             }
@@ -269,7 +338,7 @@ public class TcpControlClient {
     private void readLoop() {
         try {
             while (connected.get() && socket != null && !socket.isClosed()) {
-                TcpPacket packet = TcpCodec.read(in);
+                TcpPacket packet = secureChannel.read(in);
                 if (packet.getType() == PacketType.PONG) {
                     long sentNanos = ControlPayloadCodec.decodeTimestamp(packet.getPayload());
                     double rttMs = Math.max(0.0, (System.nanoTime() - sentNanos) / 1_000_000.0);
@@ -280,6 +349,21 @@ public class TcpControlClient {
                     if (msg instanceof ScreenInfo info) {
                         listener.onScreenInfo(info.scaledWidth(), info.scaledHeight(), info.tileSize());
                     }
+                } else if (packet.getType() == PacketType.P2P_CANDIDATE) {
+                    P2pCandidate candidate = SignalingPayloadCodec.decodeP2pCandidate(packet.getPayload());
+                    listener.onP2pCandidate(
+                            candidate.sessionId(),
+                            candidate.peerPublicIp(),
+                            candidate.peerPublicUdpPort());
+                } else if (packet.getType() == PacketType.CLIPBOARD_SYNC) {
+                    listener.onClipboardSync(packet.getPayload());
+                } else if (packet.getType() == PacketType.FILE_OFFER
+                        || packet.getType() == PacketType.FILE_CHUNK
+                        || packet.getType() == PacketType.FILE_ACK) {
+                    listener.onFilePacket(packet);
+                } else if (packet.getType() == PacketType.PERMISSION_UPDATE) {
+                    PermissionLevel level = LabPayloadCodec.decodePermissionUpdate(packet.getPayload());
+                    listener.onPermissionUpdated(level);
                 } else if (packet.getType() == PacketType.EXIT) {
                     closeOnErrorOrRemoteExit("Host ended the session");
                     return;
@@ -334,7 +418,7 @@ public class TcpControlClient {
                 if (!connected.get() || out == null) {
                     return;
                 }
-                TcpCodec.write(out, packet);
+                secureChannel.write(out, packet);
                 total = packetsSent.incrementAndGet();
             }
             listener.onPacketsSentUpdated(total);
@@ -354,6 +438,7 @@ public class TcpControlClient {
     }
 
     private void shutdownResources() {
+        secureChannel.disableEncryption();
         if (scheduler != null) {
             scheduler.shutdownNow();
         }

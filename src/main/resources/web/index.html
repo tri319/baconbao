@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>BaconBao Web Control</title>
+  <style>
+    :root {
+      --bg: #12141a;
+      --surface: #1b1f29;
+      --surface-2: #242a37;
+      --border: #31394a;
+      --text: #e6ebf5;
+      --muted: #93a0b8;
+      --accent: #4c8bf5;
+      --success: #4caf50;
+      --warn: #ffa726;
+      --danger: #ef5350;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+    }
+    #loginScreen {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      padding: 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+    }
+    .brand {
+      font-size: 22px;
+      font-weight: 700;
+      margin: 0 0 6px;
+      color: #7ab3ff;
+    }
+    .subtitle {
+      font-size: 13px;
+      color: var(--muted);
+      margin: 0 0 20px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 11px 12px;
+      margin-bottom: 14px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      font-size: 16px;
+      outline: none;
+    }
+    input:focus {
+      border-color: var(--accent);
+    }
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: var(--surface-2);
+    }
+    .btn-primary {
+      width: 100%;
+      padding: 12px;
+      font-size: 15px;
+      background: var(--accent);
+    }
+    .btn-primary:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    #loginStatus {
+      margin-top: 12px;
+      font-size: 13px;
+      min-height: 18px;
+      color: var(--warn);
+      text-align: center;
+    }
+    #remoteScreen {
+      display: none;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+    }
+    #toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 10px;
+      background: rgba(24, 28, 37, 0.96);
+      border-bottom: 1px solid var(--border);
+      z-index: 10;
+    }
+    #hud {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--bg);
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .actions .btn {
+      padding: 6px 10px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+    }
+    .btn-active {
+      background: var(--accent) !important;
+      border-color: var(--accent) !important;
+    }
+    .btn-danger {
+      background: #9e2a2b !important;
+    }
+    #canvasWrap {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: #0b0d11;
+      position: relative;
+    }
+    #remoteCanvas {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      touch-action: none;
+      outline: none;
+      background: #14171f;
+      box-shadow: 0 0 24px rgba(0, 0, 0, 0.6);
+    }
+    #mobileKeyInput {
+      position: fixed;
+      left: -9999px;
+      top: 0;
+      width: 1px;
+      height: 1px;
+      opacity: 0.01;
+    }
+  </style>
+</head>
+<body>
+  <div id="loginScreen">
+    <div class="card">
+      <h1 class="brand">BaconBao Web Control</h1>
+      <p class="subtitle">Điều khiển từ xa trực tiếp trên trình duyệt — Zero Install</p>
+      <form id="connectForm">
+        <label for="hostIdInput">Host ID (9 chữ số)</label>
+        <input id="hostIdInput" type="text" inputmode="numeric" placeholder="123456789" required />
+
+        <label for="pinInput">PIN Phiên (6 chữ số)</label>
+        <input id="pinInput" type="password" inputmode="numeric" maxlength="12" placeholder="••••••" required />
+
+        <label for="clientNameInput">Tên thiết bị của bạn</label>
+        <input id="clientNameInput" type="text" value="Mobile Web" />
+
+        <button id="connectBtn" class="btn btn-primary" type="submit">Kết nối</button>
+        <div id="loginStatus"></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="remoteScreen">
+    <div id="toolbar">
+      <div id="hud">FPS: -- | Ping: -- ms | Bitrate: -- KB/s | --</div>
+      <div class="actions">
+        <button class="btn" id="kbdBtn" type="button">⌨ Bàn phím</button>
+        <button class="btn" id="dragBtn" type="button">Drag: OFF</button>
+        <button class="btn" id="rclickBtn" type="button">Click phải</button>
+        <button class="btn" id="escBtn" type="button">Esc</button>
+        <button class="btn" id="enterBtn" type="button">Enter</button>
+        <button class="btn" id="keyframeBtn" type="button">Keyframe</button>
+        <button class="btn btn-danger" id="disconnectBtn" type="button">Ngắt kết nối</button>
+      </div>
+    </div>
+    <div id="canvasWrap">
+      <canvas id="remoteCanvas" width="1280" height="720" tabindex="0"></canvas>
+    </div>
+    <input id="mobileKeyInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+  </div>
+
+  <script>
+    (() => {
+      const loginScreen = document.getElementById('loginScreen');
+      const remoteScreen = document.getElementById('remoteScreen');
+      const connectForm = document.getElementById('connectForm');
+      const hostIdInput = document.getElementById('hostIdInput');
+      const pinInput = document.getElementById('pinInput');
+      const clientNameInput = document.getElementById('clientNameInput');
+      const connectBtn = document.getElementById('connectBtn');
+      const loginStatus = document.getElementById('loginStatus');
+
+      const canvas = document.getElementById('remoteCanvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const hud = document.getElementById('hud');
+      const kbdBtn = document.getElementById('kbdBtn');
+      const dragBtn = document.getElementById('dragBtn');
+      const rclickBtn = document.getElementById('rclickBtn');
+      const escBtn = document.getElementById('escBtn');
+      const enterBtn = document.getElementById('enterBtn');
+      const keyframeBtn = document.getElementById('keyframeBtn');
+      const disconnectBtn = document.getElementById('disconnectBtn');
+      const mobileKeyInput = document.getElementById('mobileKeyInput');
+
+      const params = new URLSearchParams(window.location.search);
+      const qHostId = params.get('hostId');
+      if (qHostId) {
+        hostIdInput.value = qHostId.replace(/\s+/g, '');
+        pinInput.focus();
+      }
+
+      let ws = null;
+      let isConnected = false;
+      let permission = 'FULL_CONTROL';
+      let dragMode = false;
+      let lastNormX = 32768;
+      let lastNormY = 32768;
+      let lastMoveSentAt = 0;
+      let latestStats = { fps: 0, rttMs: 0, bitrateKBps: 0 };
+
+      function sendJson(obj) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(obj));
+        }
+      }
+
+      function updateHud() {
+        hud.textContent =
+          `FPS: ${Math.round(latestStats.fps)} | Ping: ${latestStats.rttMs} ms | Bitrate: ${latestStats.bitrateKBps.toFixed(1)} KB/s | ${permission}`;
+      }
+
+      function toNormCoords(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) {
+          return { nx: 0, ny: 0 };
+        }
+        const rx = Math.max(0, Math.min(rect.width - 1, clientX - rect.left));
+        const ry = Math.max(0, Math.min(rect.height - 1, clientY - rect.top));
+        const nx = Math.round((rx * 65535) / (rect.width - 1));
+        const ny = Math.round((ry * 65535) / (rect.height - 1));
+        lastNormX = Math.max(0, Math.min(65535, nx));
+        lastNormY = Math.max(0, Math.min(65535, ny));
+        return { nx: lastNormX, ny: lastNormY };
+      }
+
+      function sendMouseMoveThrottled(clientX, clientY, force) {
+        const { nx, ny } = toNormCoords(clientX, clientY);
+        const now = performance.now();
+        if (force || now - lastMoveSentAt >= 16) {
+          lastMoveSentAt = now;
+          sendJson({ type: 'MOUSE_MOVE', nx, ny });
+        }
+      }
+
+      function showLogin(msg) {
+        isConnected = false;
+        remoteScreen.style.display = 'none';
+        loginScreen.style.display = 'flex';
+        connectBtn.disabled = false;
+        loginStatus.textContent = msg || '';
+      }
+
+      function showRemote() {
+        loginScreen.style.display = 'none';
+        remoteScreen.style.display = 'flex';
+        updateHud();
+        canvas.focus();
+      }
+
+      connectForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const hostId = hostIdInput.value.replace(/\s+/g, '');
+        const pin = pinInput.value.trim();
+        const clientName = clientNameInput.value.trim() || 'Mobile Web';
+        if (!hostId || !pin) {
+          loginStatus.textContent = 'Vui lòng nhập đầy đủ Host ID và PIN.';
+          return;
+        }
+
+        connectBtn.disabled = true;
+        loginStatus.textContent = 'Đang kết nối tới Gateway...';
+
+        let wsPort = 8081;
+        try {
+          const cfgResp = await fetch('/api/config', { cache: 'no-store' });
+          if (cfgResp.ok) {
+            const cfg = await cfgResp.json();
+            if (cfg.wsPort) wsPort = cfg.wsPort;
+          }
+        } catch (_) {}
+
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${wsProto}//${window.location.hostname}:${wsPort}`);
+        ws.binaryType = 'arraybuffer';
+
+        ws.onopen = () => {
+          loginStatus.textContent = 'Đang chờ chủ máy xác nhận cấp quyền...';
+          sendJson({ type: 'CONNECT', hostId, pin, clientName });
+        };
+
+        ws.onmessage = (event) => {
+          if (event.data instanceof ArrayBuffer) {
+            if (event.data.byteLength <= 4) return;
+            const view = new DataView(event.data);
+            const tileX = view.getUint16(0, false);
+            const tileY = view.getUint16(2, false);
+            const blob = new Blob([event.data.slice(4)], { type: 'image/jpeg' });
+            createImageBitmap(blob).then((bmp) => {
+              ctx.drawImage(bmp, tileX, tileY);
+              bmp.close();
+            }).catch(() => {});
+            return;
+          }
+
+          let msg;
+          try {
+            msg = JSON.parse(event.data);
+          } catch (_) {
+            return;
+          }
+
+          if (msg.type === 'SESSION_OK') {
+            isConnected = true;
+            permission = msg.permission || 'FULL_CONTROL';
+            if (msg.screenW > 0 && msg.screenH > 0) {
+              canvas.width = msg.screenW;
+              canvas.height = msg.screenH;
+            }
+            showRemote();
+          } else if (msg.type === 'SESSION_ERR') {
+            if (ws) ws.close();
+            showLogin(msg.reason || 'Kết nối bị từ chối');
+          } else if (msg.type === 'SCREEN_INFO') {
+            if (msg.width > 0 && msg.height > 0 &&
+                (canvas.width !== msg.width || canvas.height !== msg.height)) {
+              canvas.width = msg.width;
+              canvas.height = msg.height;
+            }
+          } else if (msg.type === 'STATS') {
+            latestStats = {
+              fps: msg.fps || 0,
+              rttMs: msg.rttMs || 0,
+              bitrateKBps: msg.bitrateKBps || 0
+            };
+            updateHud();
+          }
+        };
+
+        ws.onerror = () => {
+          if (!isConnected) showLogin('Không thể kết nối WebSocket Gateway');
+        };
+
+        ws.onclose = () => {
+          if (isConnected) showLogin('Phiên điều khiển đã kết thúc');
+        };
+      });
+
+      // Desktop Mouse Events
+      canvas.addEventListener('mousemove', (e) => {
+        if (isConnected) sendMouseMoveThrottled(e.clientX, e.clientY, false);
+      });
+      canvas.addEventListener('mousedown', (e) => {
+        if (!isConnected) return;
+        e.preventDefault();
+        canvas.focus();
+        sendMouseMoveThrottled(e.clientX, e.clientY, true);
+        const btn = e.button === 0 ? 1 : (e.button === 1 ? 2 : 3);
+        sendJson({ type: 'MOUSE_BTN', btn, down: true });
+      });
+      canvas.addEventListener('mouseup', (e) => {
+        if (!isConnected) return;
+        e.preventDefault();
+        const btn = e.button === 0 ? 1 : (e.button === 1 ? 2 : 3);
+        sendJson({ type: 'MOUSE_BTN', btn, down: false });
+      });
+      canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+      canvas.addEventListener('wheel', (e) => {
+        if (!isConnected) return;
+        e.preventDefault();
+        const delta = e.deltaY > 0 ? 1 : -1;
+        sendJson({ type: 'MOUSE_WHEEL', delta });
+      }, { passive: false });
+
+      // Mobile Touch Events (Tap = Left Click, Long-Press = Right Click, Drag Mode)
+      let touchTimer = null;
+      let touchStartX = 0;
+      let touchStartY = 0;
+      let touchStartTime = 0;
+      let touchMoved = false;
+      let longPressFired = false;
+
+      canvas.addEventListener('touchstart', (e) => {
+        if (!isConnected || e.touches.length === 0) return;
+        e.preventDefault();
+        const t = e.touches[0];
+        touchStartX = t.clientX;
+        touchStartY = t.clientY;
+        touchStartTime = performance.now();
+        touchMoved = false;
+        longPressFired = false;
+
+        sendMouseMoveThrottled(t.clientX, t.clientY, true);
+
+        if (dragMode) {
+          sendJson({ type: 'MOUSE_BTN', btn: 1, down: true });
+        } else {
+          clearTimeout(touchTimer);
+          touchTimer = setTimeout(() => {
+            if (!touchMoved && isConnected) {
+              longPressFired = true;
+              sendMouseMoveThrottled(touchStartX, touchStartY, true);
+              sendJson({ type: 'MOUSE_BTN', btn: 3, down: true });
+              sendJson({ type: 'MOUSE_BTN', btn: 3, down: false });
+            }
+          }, 500);
+        }
+      }, { passive: false });
+
+      canvas.addEventListener('touchmove', (e) => {
+        if (!isConnected || e.touches.length === 0) return;
+        e.preventDefault();
+        const t = e.touches[0];
+        if (Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY) > 12) {
+          touchMoved = true;
+          clearTimeout(touchTimer);
+        }
+        sendMouseMoveThrottled(t.clientX, t.clientY, false);
+      }, { passive: false });
+
+      canvas.addEventListener('touchend', (e) => {
+        if (!isConnected) return;
+        e.preventDefault();
+        clearTimeout(touchTimer);
+        if (dragMode) {
+          sendJson({ type: 'MOUSE_BTN', btn: 1, down: false });
+        } else if (!longPressFired && !touchMoved && (performance.now() - touchStartTime) < 500) {
+          sendJson({ type: 'MOUSE_BTN', btn: 1, down: true });
+          sendJson({ type: 'MOUSE_BTN', btn: 1, down: false });
+        }
+      }, { passive: false });
+
+      canvas.addEventListener('touchcancel', () => {
+        clearTimeout(touchTimer);
+        if (dragMode && isConnected) {
+          sendJson({ type: 'MOUSE_BTN', btn: 1, down: false });
+        }
+      });
+
+      // Keyboard mapping (Desktop + Mobile virtual keyboard)
+      function mapKeyEventToVk(e) {
+        if (e.keyCode && e.keyCode !== 229) return e.keyCode;
+        switch (e.key) {
+          case 'Backspace': return 8;
+          case 'Tab': return 9;
+          case 'Enter': return 10;
+          case 'Shift': return 16;
+          case 'Control': return 17;
+          case 'Alt': return 18;
+          case 'Escape': return 27;
+          case ' ': return 32;
+          case 'ArrowLeft': return 37;
+          case 'ArrowUp': return 38;
+          case 'ArrowRight': return 39;
+          case 'ArrowDown': return 40;
+          case 'Delete': return 127;
+          default:
+            if (e.key && e.key.length === 1) {
+              return e.key.toUpperCase().charCodeAt(0);
+            }
+            return 0;
+        }
+      }
+
+      function sendKeyPress(vk, withShift) {
+        if (withShift) sendJson({ type: 'KEY', vk: 16, down: true });
+        sendJson({ type: 'KEY', vk, down: true });
+        sendJson({ type: 'KEY', vk, down: false });
+        if (withShift) sendJson({ type: 'KEY', vk: 16, down: false });
+      }
+
+      const SHIFT_SYMBOLS = {
+        '!': 49, '@': 50, '#': 51, '$': 52, '%': 53, '^': 54, '&': 55, '*': 56, '(': 57, ')': 48,
+        '_': 45, '+': 61, '{': 91, '}': 93, '|': 92, ':': 59, '"': 222, '<': 44, '>': 46, '?': 47, '~': 192
+      };
+      const PLAIN_SYMBOLS = {
+        '-': 45, '=': 61, '[': 91, ']': 93, '\\': 92, ';': 59, '\'': 222, ',': 44, '.': 46, '/': 47, '`': 192
+      };
+
+      window.addEventListener('keydown', (e) => {
+        if (!isConnected) return;
+        const vk = mapKeyEventToVk(e);
+        if (vk > 0) {
+          if (e.target === canvas || e.target === document.body) {
+            e.preventDefault();
+          }
+          sendJson({ type: 'KEY', vk: vk === 13 ? 10 : vk, down: true });
+        }
+      });
+
+      window.addEventListener('keyup', (e) => {
+        if (!isConnected) return;
+        const vk = mapKeyEventToVk(e);
+        if (vk > 0) {
+          if (e.target === canvas || e.target === document.body) {
+            e.preventDefault();
+          }
+          sendJson({ type: 'KEY', vk: vk === 13 ? 10 : vk, down: false });
+        }
+      });
+
+      mobileKeyInput.addEventListener('input', () => {
+        if (!isConnected) return;
+        const val = mobileKeyInput.value;
+        mobileKeyInput.value = '';
+        for (const ch of val) {
+          if (ch >= 'a' && ch <= 'z') {
+            sendKeyPress(ch.toUpperCase().charCodeAt(0), false);
+          } else if (ch >= 'A' && ch <= 'Z') {
+            sendKeyPress(ch.charCodeAt(0), true);
+          } else if (ch >= '0' && ch <= '9') {
+            sendKeyPress(ch.charCodeAt(0), false);
+          } else if (ch === ' ') {
+            sendKeyPress(32, false);
+          } else if (SHIFT_SYMBOLS[ch]) {
+            sendKeyPress(SHIFT_SYMBOLS[ch], true);
+          } else if (PLAIN_SYMBOLS[ch]) {
+            sendKeyPress(PLAIN_SYMBOLS[ch], false);
+          }
+        }
+      });
+
+      // Toolbar Controls
+      kbdBtn.addEventListener('click', () => {
+        mobileKeyInput.focus();
+      });
+      dragBtn.addEventListener('click', () => {
+        dragMode = !dragMode;
+        dragBtn.textContent = dragMode ? 'Drag: ON' : 'Drag: OFF';
+        dragBtn.classList.toggle('btn-active', dragMode);
+      });
+      rclickBtn.addEventListener('click', () => {
+        sendJson({ type: 'MOUSE_MOVE', nx: lastNormX, ny: lastNormY });
+        sendJson({ type: 'MOUSE_BTN', btn: 3, down: true });
+        sendJson({ type: 'MOUSE_BTN', btn: 3, down: false });
+      });
+      escBtn.addEventListener('click', () => sendKeyPress(27, false));
+      enterBtn.addEventListener('click', () => sendKeyPress(10, false));
+      keyframeBtn.addEventListener('click', () => sendJson({ type: 'KEYFRAME' }));
+      disconnectBtn.addEventListener('click', () => {
+        sendJson({ type: 'DISCONNECT' });
+        if (ws) ws.close();
+        showLogin('Đã ngắt kết nối');
+      });
+    })();
+  </script>
+</body>
+</html>

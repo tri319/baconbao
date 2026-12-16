@@ -1,5 +1,8 @@
 package com.baconbao.relay.transport;
 
+import com.baconbao.common.model.PermissionLevel;
+import com.baconbao.common.protocol.LabPayloadCodec;
+import com.baconbao.common.protocol.LabPayloadCodec.HostThumbnail;
 import com.baconbao.common.protocol.PacketType;
 import com.baconbao.common.protocol.SignalingPayloadCodec;
 import com.baconbao.common.protocol.SignalingPayloadCodec.RegisterHost;
@@ -7,6 +10,7 @@ import com.baconbao.common.protocol.SignalingPayloadCodec.SessionDecision;
 import com.baconbao.common.protocol.SignalingPayloadCodec.SessionRequest;
 import com.baconbao.common.protocol.TcpCodec;
 import com.baconbao.common.protocol.TcpPacket;
+import com.baconbao.common.util.AuditLogger;
 import com.baconbao.relay.session.HostRegistry;
 import com.baconbao.relay.session.HostRegistry.HostEntry;
 import com.baconbao.relay.session.SessionRouter;
@@ -40,6 +44,7 @@ public class TcpRelayHandler implements Runnable {
     private volatile String registeredHostId;
     private volatile RelaySession activeSession;
     private volatile TcpRelayHandler peerHandler;
+    private volatile long sessionStartedAtMs;
 
     public TcpRelayHandler(Socket socket, HostRegistry hostRegistry, SessionRouter sessionRouter) {
         this.socket = Objects.requireNonNull(socket, "socket must not be null");
@@ -85,6 +90,10 @@ public class TcpRelayHandler implements Runnable {
 
             while (isOpen()) {
                 TcpPacket packet = TcpCodec.read(in);
+                if (packet.getType() == PacketType.HOST_THUMBNAIL) {
+                    handleHostThumbnail(packet.getPayload());
+                    continue;
+                }
                 TcpRelayHandler peer = this.peerHandler;
 
                 if (peer != null) {
@@ -115,6 +124,21 @@ public class TcpRelayHandler implements Runnable {
             return registeredHostId != null;
         }
 
+        if (packet.getType() == PacketType.PERMISSION_UPDATE && activeSession != null) {
+            try {
+                PermissionLevel level = LabPayloadCodec.decodePermissionUpdate(packet.getPayload());
+                AuditLogger.shared().log(
+                        String.valueOf(activeSession.getSessionId()),
+                        "RELAY",
+                        socket.getInetAddress().getHostAddress(),
+                        "RELAY",
+                        level.name(),
+                        "PERMISSION_CHANGED",
+                        "Hot permission updated to " + level);
+            } catch (IOException ignored) {
+            }
+        }
+
         try {
             peer.sendPacket(packet);
         } catch (IOException ex) {
@@ -129,6 +153,8 @@ public class TcpRelayHandler implements Runnable {
             case REGISTER_HOST -> handleRegisterHost(packet.getPayload());
             case SESSION_REQ -> handleSessionRequest(packet);
             case SESSION_DECISION -> handleSessionDecision(packet.getPayload());
+            case LAB_LIST_REQ -> handleLabListRequest(packet.getPayload());
+            case HOST_THUMBNAIL -> handleHostThumbnail(packet.getPayload());
             case EXIT -> {
                 return false;
             }
@@ -141,7 +167,7 @@ public class TcpRelayHandler implements Runnable {
 
     private void handleRegisterHost(byte[] payload) throws IOException {
         RegisterHost reg = SignalingPayloadCodec.decodeRegisterHost(payload);
-        boolean success = hostRegistry.register(reg.hostId(), reg.hostName(), this);
+        boolean success = hostRegistry.register(reg.hostId(), reg.hostName(), reg.labGroup(), this);
         if (success) {
             this.registeredHostId = reg.hostId();
         }
@@ -150,6 +176,18 @@ public class TcpRelayHandler implements Runnable {
         sendPacket(new TcpPacket(
                 PacketType.REGISTER_ACK,
                 SignalingPayloadCodec.encodeRegisterAck(success, reg.hostId(), publicIp, msg)));
+    }
+
+    private void handleLabListRequest(byte[] payload) throws IOException {
+        String labGroup = LabPayloadCodec.decodeLabListRequest(payload);
+        byte[] response = LabPayloadCodec.encodeLabListResponse(hostRegistry.listSummaries(labGroup));
+        sendPacket(new TcpPacket(PacketType.LAB_LIST_RES, response));
+    }
+
+    private void handleHostThumbnail(byte[] payload) throws IOException {
+        HostThumbnail thumb = LabPayloadCodec.decodeHostThumbnail(payload);
+        String targetId = (registeredHostId != null) ? registeredHostId : thumb.hostId();
+        hostRegistry.updateThumbnail(targetId, thumb.screenW(), thumb.screenH(), thumb.jpegBytes());
     }
 
     private void handleSessionRequest(TcpPacket packet) throws IOException {
@@ -228,21 +266,53 @@ public class TcpRelayHandler implements Runnable {
     private void bindSession(RelaySession session, TcpRelayHandler peer) {
         this.activeSession = session;
         this.peerHandler = peer;
+        this.sessionStartedAtMs = System.currentTimeMillis();
+        if (registeredHostId != null) {
+            hostRegistry.setBusy(registeredHostId, true);
+            AuditLogger.shared().log(
+                    String.valueOf(session.getSessionId()),
+                    "RELAY",
+                    registeredHostId,
+                    "RELAY",
+                    "SESSION",
+                    "SESSION_START",
+                    "Session started via Relay");
+        }
     }
 
     private void unbindSessionPair() {
         RelaySession session = this.activeSession;
         TcpRelayHandler peer = this.peerHandler;
+        long startedAt = this.sessionStartedAtMs;
 
         this.activeSession = null;
         this.peerHandler = null;
+        this.sessionStartedAtMs = 0L;
 
+        if (registeredHostId != null) {
+            hostRegistry.setBusy(registeredHostId, false);
+        }
         if (peer != null) {
             peer.activeSession = null;
             peer.peerHandler = null;
+            peer.sessionStartedAtMs = 0L;
+            if (peer.registeredHostId != null) {
+                hostRegistry.setBusy(peer.registeredHostId, false);
+            }
         }
         if (session != null) {
             sessionRouter.removeSession(session.getSessionId());
+            long durationSec = (startedAt > 0L)
+                    ? Math.max(0L, (System.currentTimeMillis() - startedAt) / 1000L)
+                    : 0L;
+            AuditLogger.shared().log(
+                    String.valueOf(session.getSessionId()),
+                    "RELAY",
+                    socket.getInetAddress().getHostAddress(),
+                    "RELAY",
+                    "SESSION",
+                    "SESSION_END",
+                    "Duration: " + durationSec + "s");
         }
     }
 

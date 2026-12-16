@@ -5,6 +5,8 @@ import com.baconbao.relay.session.HostRegistry;
 import com.baconbao.relay.session.SessionRouter;
 import com.baconbao.relay.transport.TcpRelayHandler;
 import com.baconbao.relay.transport.UdpRelayForwarder;
+import com.baconbao.relay.web.EmbeddedHttpGateway;
+import com.baconbao.relay.web.WebSocketBridgeServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -21,18 +23,28 @@ public class RelayServerMain {
 
     private final int requestedTcpPort;
     private final int requestedUdpPort;
+    private final int requestedHttpPort;
+    private final int requestedWsPort;
     private final HostRegistry hostRegistry = new HostRegistry();
     private final SessionRouter sessionRouter = new SessionRouter();
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     private ServerSocket tcpServerSocket;
     private UdpRelayForwarder udpForwarder;
+    private EmbeddedHttpGateway httpGateway;
+    private WebSocketBridgeServer wsBridgeServer;
     private ExecutorService clientPool;
     private Thread acceptThread;
 
     public RelayServerMain(int tcpPort, int udpPort) {
+        this(tcpPort, udpPort, -1, -1);
+    }
+
+    public RelayServerMain(int tcpPort, int udpPort, int httpPort, int wsPort) {
         this.requestedTcpPort = tcpPort;
         this.requestedUdpPort = udpPort;
+        this.requestedHttpPort = httpPort;
+        this.requestedWsPort = wsPort;
     }
 
     public int getTcpPort() {
@@ -41,6 +53,14 @@ public class RelayServerMain {
 
     public int getUdpPort() {
         return udpForwarder != null ? udpForwarder.getLocalPort() : requestedUdpPort;
+    }
+
+    public int getHttpPort() {
+        return httpGateway != null ? httpGateway.getPort() : requestedHttpPort;
+    }
+
+    public int getWsPort() {
+        return wsBridgeServer != null ? wsBridgeServer.getPort() : requestedWsPort;
     }
 
     public HostRegistry getHostRegistry() {
@@ -76,6 +96,20 @@ public class RelayServerMain {
         this.running.set(true);
 
         forwarder.start();
+
+        if (requestedWsPort >= 0) {
+            wsBridgeServer = new WebSocketBridgeServer(
+                    requestedWsPort, this::getTcpPort, this::getUdpPort);
+            wsBridgeServer.start();
+        }
+        if (requestedHttpPort >= 0) {
+            int resolvedWsPort = (wsBridgeServer != null && wsBridgeServer.getPort() > 0)
+                    ? wsBridgeServer.getPort()
+                    : requestedWsPort;
+            httpGateway = new EmbeddedHttpGateway(requestedHttpPort, resolvedWsPort);
+            httpGateway.start();
+        }
+
         acceptThread = new Thread(this::acceptLoop, "BaconBao-Relay-Accept");
         acceptThread.setDaemon(false);
         acceptThread.start();
@@ -84,6 +118,14 @@ public class RelayServerMain {
     public synchronized void stop() {
         if (!running.compareAndSet(true, false)) {
             return;
+        }
+        if (httpGateway != null) {
+            httpGateway.stop();
+            httpGateway = null;
+        }
+        if (wsBridgeServer != null) {
+            wsBridgeServer.shutdownAll();
+            wsBridgeServer = null;
         }
         if (udpForwarder != null) {
             udpForwarder.stop();
@@ -128,6 +170,8 @@ public class RelayServerMain {
         AppConfig config = AppConfig.load();
         int tcpPort = config.getRelayTcpPort();
         int udpPort = config.getRelayUdpPort();
+        int httpPort = config.getRelayHttpPort();
+        int wsPort = config.getRelayWsPort();
 
         if (args.length >= 1) {
             tcpPort = Integer.parseInt(args[0]);
@@ -135,8 +179,14 @@ public class RelayServerMain {
         if (args.length >= 2) {
             udpPort = Integer.parseInt(args[1]);
         }
+        if (args.length >= 3) {
+            httpPort = Integer.parseInt(args[2]);
+        }
+        if (args.length >= 4) {
+            wsPort = Integer.parseInt(args[3]);
+        }
 
-        RelayServerMain server = new RelayServerMain(tcpPort, udpPort);
+        RelayServerMain server = new RelayServerMain(tcpPort, udpPort, httpPort, wsPort);
         Runtime.getRuntime().addShutdownHook(new Thread(server::stop, "BaconBao-Relay-Shutdown"));
         server.start();
 
@@ -144,6 +194,8 @@ public class RelayServerMain {
         System.out.println(" BaconBao Public Relay Server is RUNNING");
         System.out.println(" TCP Signaling/Relay Port : " + server.getTcpPort());
         System.out.println(" UDP Streaming/Punch Port : " + server.getUdpPort());
+        System.out.println(" HTTP Web Gateway Port    : " + server.getHttpPort());
+        System.out.println(" WebSocket Bridge Port    : " + server.getWsPort());
         System.out.println("====================================================");
     }
 }
