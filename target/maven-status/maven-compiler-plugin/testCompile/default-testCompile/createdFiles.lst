@@ -1,0 +1,8 @@
+com\baconbao\common\CoordinateMapperTest.class
+com\baconbao\client\TileAssemblerTest$ReadyEvent.class
+com\baconbao\common\ControlPayloadCodecTest.class
+com\baconbao\common\TcpCodecTest.class
+com\baconbao\client\TileAssemblerTest.class
+com\baconbao\common\AesGcmCipherTest.class
+com\baconbao\common\UdpCodecTest.class
+com\baconbao\host\TileDifferencerTest.class
