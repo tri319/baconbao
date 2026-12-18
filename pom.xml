@@ -4,17 +4,17 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>com.deskanywhere</groupId>
-    <artifactId>deskanywhere</artifactId>
-    <version>1.1.0</version>
+    <groupId>com.dieukhientuxa</groupId>
+    <artifactId>dieukhientuxa</artifactId>
+    <version>2.0.0</version>
     <packaging>jar</packaging>
-    <name>DeskAnywhere - Remote Control Over Network (PC, Mobile &amp; 3NF SQL)</name>
-    <description>Đề tài số 7: Điều khiển máy tính từ xa qua mạng (TCP/UDP, Mobile WebSocket &amp; SQL Server 3NF)</description>
+    <name>DieuKhienTuXa</name>
+    <description>Đề tài số 7: Điều khiển máy tính từ xa qua mạng (TCP/UDP, E2EE AES-256, Mobile WebSocket &amp; SQL Server 3NF)</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <maven.compiler.release>21</maven.compiler.release>
-        <exec.mainClass>com.deskanywhere.DeskAnywhereApp</exec.mainClass>
+        <maven.compiler.release>22</maven.compiler.release>
+        <exec.mainClass>com.dieukhientuxa.UngDungChinh</exec.mainClass>
     </properties>
 
     <dependencies>
@@ -39,11 +39,39 @@
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.13.0</version>
                 <configuration>
-                    <release>21</release>
+                    <release>22</release>
                     <encoding>UTF-8</encoding>
-                    <compilerArgs>
-                        <arg>--enable-preview</arg>
-                    </compilerArgs>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.2</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>com.dieukhientuxa.UngDungChinh</mainClass>
+                        </manifest>
+                        <manifestEntries>
+                            <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.5.0</version>
+                <configuration>
+                    <executable>java</executable>
+                    <arguments>
+                        <argument>--enable-native-access=ALL-UNNAMED</argument>
+                        <argument>-Dfile.encoding=UTF-8</argument>
+                        <argument>-Djava.net.preferIPv4Stack=true</argument>
+                        <argument>-classpath</argument>
+                        <classpath/>
+                        <argument>com.dieukhientuxa.UngDungChinh</argument>
+                    </arguments>
                 </configuration>
             </plugin>
         </plugins>
