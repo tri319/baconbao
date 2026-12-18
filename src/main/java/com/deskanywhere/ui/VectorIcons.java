@@ -35,7 +35,9 @@ public final class VectorIcons {
         CHAT,
         DISCONNECT,
         PAUSE,
-        PLAY
+        PLAY,
+        PHONE,
+        DATABASE
     }
 
     private VectorIcons() {
@@ -222,6 +224,24 @@ public final class VectorIcons {
                         tri.lineTo(4.5f, 13f);
                         tri.closePath();
                         g2.draw(tri);
+                    }
+                    case PHONE -> {
+                        g2.draw(new RoundRectangle2D.Float(4f, 1.5f, 8f, 13f, 2.2f, 2.2f));
+                        g2.draw(new Line2D.Float(6.8f, 3.3f, 9.2f, 3.3f));
+                        g2.fillOval(7, 11, 2, 2);
+                    }
+                    case DATABASE -> {
+                        g2.drawOval(2, 2, 12, 4);
+                        Path2D body = new Path2D.Float();
+                        body.moveTo(2f, 4f);
+                        body.lineTo(2f, 12f);
+                        body.quadTo(8f, 15.2f, 14f, 12f);
+                        body.lineTo(14f, 4f);
+                        g2.draw(body);
+                        Path2D mid = new Path2D.Float();
+                        mid.moveTo(2f, 8f);
+                        mid.quadTo(8f, 11.2f, 14f, 8f);
+                        g2.draw(mid);
                     }
                 }
             } finally {

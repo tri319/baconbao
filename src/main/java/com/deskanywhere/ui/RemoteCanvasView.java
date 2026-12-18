@@ -213,8 +213,8 @@ public final class RemoteCanvasView extends JPanel {
             if (img == null) {
                 UiTheme.enableAntialiasing(g2);
                 g2.setFont(UiTheme.FONT_BODY);
-                g2.setColor(UiTheme.TEXT_SECONDARY);
-                String waiting = "Đang đồng bộ luồng hình ảnh UDP đầu tiên từ máy chủ...";
+                g2.setColor(new Color(203, 213, 225));
+                String waiting = "Đang tải hình ảnh màn hình từ máy đối tác...";
                 FontMetrics fm = g2.getFontMetrics();
                 g2.drawString(waiting, (panelW - fm.stringWidth(waiting)) / 2, panelH / 2);
                 return;
@@ -246,11 +246,11 @@ public final class RemoteCanvasView extends JPanel {
                 int bx = (panelW - bw) / 2;
                 int by = 16;
 
-                g2.setColor(new Color(22, 24, 28, 232));
-                g2.fillRoundRect(bx, by, bw, bh, 8, 8);
-                g2.setColor(UiTheme.STATUS_STANDBY);
-                g2.drawRoundRect(bx, by, bw, bh, 8, 8);
-                g2.setColor(UiTheme.TEXT_PRIMARY);
+                g2.setColor(new Color(15, 23, 42, 230));
+                g2.fillRoundRect(bx, by, bw, bh, 9, 9);
+                g2.setColor(new Color(251, 191, 36));
+                g2.drawRoundRect(bx, by, bw, bh, 9, 9);
+                g2.setColor(Color.WHITE);
                 g2.drawString(msg, bx + 14, by + 21);
             }
         } finally {

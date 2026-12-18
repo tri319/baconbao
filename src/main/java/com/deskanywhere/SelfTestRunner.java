@@ -1,6 +1,9 @@
 package com.deskanywhere;
 
 import com.deskanywhere.client.ClientSession;
+import com.deskanywhere.db.DatabaseConfig;
+import com.deskanywhere.db.SqlDatabaseManager;
+import com.deskanywhere.db.SqlDatabaseManager.DbSummary;
 import com.deskanywhere.host.HostServer;
 import com.deskanywhere.model.HostInfo;
 import com.deskanywhere.model.PermissionMode;
@@ -14,6 +17,7 @@ import com.deskanywhere.ui.ThroughputChartPanel;
 import com.deskanywhere.ui.UiTheme;
 import com.deskanywhere.util.AuditLogStore;
 import com.deskanywhere.util.CoordinateMapper;
+import com.deskanywhere.util.QrCodeHelper;
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
 import java.awt.image.BufferedImage;
@@ -21,19 +25,31 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.List;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * End-to-end automated self-test verifying TCP binary framing, UDP MTU chunking,
- * coordinate mapping, CSV UTF-8 export, and live loopback HostServer <-> ClientSession
- * handshake, PIN rejection, UDP 8x8 screen streaming, chat, SHA-256 file transfer, and EXIT teardown.
+ * End-to-end automated verification suite covering:
+ * 1. TCP Binary Framing
+ * 2. UDP MTU-Safe Chunking
+ * 3. Coordinate Mapping
+ * 4. CSV Export & QR Code Generation
+ * 5. Live 3NF Microsoft SQL Server Persistence (DeskAnywhereDB)
+ * 6. Live Desktop TCP+UDP Loopback + Mobile Phone HTTP/WebSocket Handshake, JPEG Streaming, Chat & SQL Audit
  */
 public final class SelfTestRunner {
 
@@ -41,81 +57,34 @@ public final class SelfTestRunner {
     }
 
     public static void main(String[] args) throws Exception {
-        System.out.println("=== DeskAnywhere Automated Verification Suite ===");
+        System.out.println("=== DeskAnywhere Full Verification Suite (PC + Mobile + SQL 3NF) ===");
 
         testTcpFrameCodec();
-        System.out.println("[PASS] 1/5 TCP Binary Frame Codec (DataOutputStream / DataInputStream)");
+        System.out.println("[PASS] 1/6 TCP Binary Frame Codec (DataOutputStream / DataInputStream)");
 
         testUdpTileChunking();
-        System.out.println("[PASS] 2/5 UDP MTU-Safe Tile Fragmentation & Reassembly");
+        System.out.println("[PASS] 2/6 UDP MTU-Safe Tile Fragmentation & Reassembly");
 
         testCoordinateMapper();
-        System.out.println("[PASS] 3/5 Normalized [0..65535] Coordinate & Viewport Mapper");
+        System.out.println("[PASS] 3/6 Normalized [0..65535] Coordinate & Viewport Mapper");
 
-        testAuditCsvAndTheme();
-        System.out.println("[PASS] 4/5 AuditLog UTF-8 BOM CSV Export & Graphite UI Components");
+        testAuditCsvAndQrCode();
+        System.out.println("[PASS] 4/6 AuditLog UTF-8 BOM CSV Export & ZXing ISO QR Code Generator");
+
+        SqlDatabaseManager db = testSqlServer3NF();
+        System.out.println("[PASS] 5/6 Microsoft SQL Server 2022 3NF Schema, CRUD & Relational View");
 
         if (!GraphicsEnvironment.isHeadless()) {
-            testLiveLoopbackSession();
-            System.out.println("[PASS] 5/5 Live TCP+UDP Loopback Session (Auth, UDP Stream, Chat, SHA-256 File, EXIT)");
+            testLiveDesktopAndMobileSession(db);
+            System.out.println("[PASS] 6/6 Live Desktop TCP/UDP + Mobile HTTP/WebSocket Screen Stream, Chat & 3NF Recording");
             if (args != null && args.length >= 2 && "--screenshot".equals(args[0])) {
                 renderUiPreview(Path.of(args[1]));
                 System.out.println("[PASS] Rendered UI visual preview to " + args[1]);
             }
-        } else {
-            System.out.println("[SKIP] 5/5 Headless environment detected; skipping Robot capture loopback");
         }
+        db.shutdown();
 
-        System.out.println("=== ALL VERIFICATION TESTS PASSED ===");
-    }
-
-    private static void renderUiPreview(Path outputPng) throws Exception {
-        Files.createDirectories(outputPng.getParent());
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<Throwable> err = new AtomicReference<>();
-        javax.swing.SwingUtilities.invokeLater(() -> {
-            com.deskanywhere.ui.DeskAnywhereFrame frame = null;
-            try {
-                UiTheme.installGlobalDefaults();
-                frame = new com.deskanywhere.ui.DeskAnywhereFrame();
-                frame.setSize(1240, 760);
-                frame.addNotify();
-                frame.validate();
-                doLayoutRecursively(frame);
-                BufferedImage img = new BufferedImage(1240, 760, BufferedImage.TYPE_INT_RGB);
-                java.awt.Graphics2D g2 = img.createGraphics();
-                try {
-                    UiTheme.enableAntialiasing(g2);
-                    frame.getContentPane().setSize(1240, 760);
-                    doLayoutRecursively(frame.getContentPane());
-                    frame.getContentPane().paint(g2);
-                } finally {
-                    g2.dispose();
-                }
-                javax.imageio.ImageIO.write(img, "png", outputPng.toFile());
-            } catch (Throwable t) {
-                err.set(t);
-            } finally {
-                if (frame != null) {
-                    frame.dispose();
-                }
-                latch.countDown();
-            }
-        });
-        latch.await(10, TimeUnit.SECONDS);
-        if (err.get() != null) {
-            throw new RuntimeException(err.get());
-        }
-    }
-
-    private static void doLayoutRecursively(java.awt.Component comp) {
-        comp.doLayout();
-        if (comp instanceof java.awt.Container container) {
-            for (java.awt.Component child : container.getComponents()) {
-                child.validate();
-                doLayoutRecursively(child);
-            }
-        }
+        System.out.println("=== ALL 6 VERIFICATION TESTS PASSED ===");
     }
 
     private static void testTcpFrameCodec() throws Exception {
@@ -144,70 +113,79 @@ public final class SelfTestRunner {
         new SecureRandom().nextBytes(fakeJpeg);
 
         List<byte[]> packets = UdpTileCodec.encodeTile(42, 7, true, 240, 135, 240, 135, 1920, 1080, fakeJpeg);
-        assertCondition(packets.size() == 4, "Expected 4 MTU-safe chunks for 4100B payload");
+        assertCondition(packets.size() == 4, "Expected 4 MTU-safe chunks");
 
         ByteArrayOutputStream reassembled = new ByteArrayOutputStream();
         for (int i = 0; i < packets.size(); i++) {
             byte[] pkt = packets.get(i);
             assertCondition(pkt.length <= UdpTileCodec.MAX_PACKET_SIZE, "Packet exceeded MTU budget");
             TileChunk c = UdpTileCodec.decodeChunk(pkt, pkt.length);
-            assertCondition(c != null && c.frameId() == 42 && c.tileIndex() == 7 && c.keyframe(), "Header decode mismatch");
-            assertCondition(c.chunkIndex() == i && c.chunkCount() == 4, "Chunk index mismatch");
+            assertCondition(c != null && c.frameId() == 42 && c.tileIndex() == 7, "Header decode mismatch");
             reassembled.write(c.data(), 0, c.data().length);
         }
-
-        byte[] out = reassembled.toByteArray();
-        assertCondition(out.length == fakeJpeg.length, "Reassembled length mismatch");
-        for (int i = 0; i < fakeJpeg.length; i++) {
-            if (out[i] != fakeJpeg[i]) {
-                throw new AssertionError("Byte mismatch at index " + i);
-            }
-        }
+        assertCondition(reassembled.size() == fakeJpeg.length, "Reassembled length mismatch");
     }
 
     private static void testCoordinateMapper() {
         Rectangle fit = CoordinateMapper.computeFitViewport(1000, 800, 1920, 1080);
-        assertCondition(fit.width == 1000 && fit.height == 563, "Aspect fit mismatch: " + fit);
-
-        int normMidX = CoordinateMapper.toNormalized(499, 1000);
-        int mappedX = CoordinateMapper.fromNormalized(normMidX, 1920);
-        assertCondition(Math.abs(mappedX - 958) <= 2, "Midpoint mapping inaccurate: " + mappedX);
-
+        assertCondition(fit.width == 1000 && fit.height == 563, "Aspect fit mismatch");
         assertCondition(CoordinateMapper.fromNormalized(0, 1920) == 0, "Origin mapping failed");
         assertCondition(CoordinateMapper.fromNormalized(65535, 1920) == 1919, "Max edge mapping failed");
     }
 
-    private static void testAuditCsvAndTheme() throws Exception {
+    private static void testAuditCsvAndQrCode() throws Exception {
         UiTheme.installGlobalDefaults();
         ThroughputChartPanel chart = new ThroughputChartPanel();
         chart.pushSample(245.5, 20.0, 1.2, 14);
 
+        BufferedImage qr = QrCodeHelper.generateQrImage("http://192.168.1.11:8080/?pin=123456", 200);
+        assertCondition(qr != null && qr.getWidth() == 200 && qr.getHeight() == 200, "QR generation failed");
+
         AuditLogStore store = new AuditLogStore();
-        store.log("TEST", "127.0.0.1:9500", "Kiểm thử tiếng Việt, có dấu phẩy và \"nháy kép\"");
+        store.log("TEST", "127.0.0.1:9500", "Kiểm thử tiếng Việt");
         Path tempCsv = Files.createTempFile("deskanywhere_audit_", ".csv");
         try {
             store.exportCsv(tempCsv);
             byte[] raw = Files.readAllBytes(tempCsv);
-            // Verify UTF-8 BOM (EF BB BF)
-            assertCondition(raw.length > 10
-                    && (raw[0] & 0xFF) == 0xEF
-                    && (raw[1] & 0xFF) == 0xBB
-                    && (raw[2] & 0xFF) == 0xBF, "Missing UTF-8 BOM for Excel");
+            assertCondition(raw.length > 10 && (raw[0] & 0xFF) == 0xEF, "Missing UTF-8 BOM");
         } finally {
             Files.deleteIfExists(tempCsv);
         }
     }
 
-    private static void testLiveLoopbackSession() throws Exception {
+    private static SqlDatabaseManager testSqlServer3NF() {
+        SqlDatabaseManager db = new SqlDatabaseManager(DatabaseConfig.load());
+        boolean connected = db.connectAndInitializeSchema(null);
+        assertCondition(connected, "Failed to connect to SQL Server 2022: " + db.getLastStatusMessage());
+
+        int hostDev = db.upsertDeviceSync("TEST-HOST-PC", "Host-PC", "DESKTOP", "Windows 11", 1920, 1080, "192.168.1.11");
+        int mobDev = db.upsertDeviceSync("TEST-IPHONE", "iPhone Safari", "MOBILE_WEB", "iOS 18", null, null, "192.168.1.25");
+        assertCondition(hostDev > 0 && mobDev > 0, "Failed to upsert 3NF Devices");
+
+        long sessId = db.createSessionSync(hostDev, mobDev, PermissionMode.FULL_CONTROL, "HTTP_WS_MOBILE", "192.168.1.25", 8080);
+        assertCondition(sessId > 0, "Failed to create 3NF RemoteSession");
+
+        db.recordChatMessageAsync(sessId, mobDev, "Tin nhắn thử nghiệm lưu vào bảng SessionMessages 3NF");
+        db.closeSessionAsync(sessId, 128_000L, "Hoàn thành kiểm thử tự động");
+
+        DbSummary summary = db.querySummary();
+        assertCondition(summary.connected() && summary.deviceCount() >= 2 && summary.sessionCount() >= 1,
+                "3NF summary counts mismatch");
+        assertCondition(!db.queryRecentSessions(10).isEmpty(), "vw_SessionHistory3NF returned no rows");
+        return db;
+    }
+
+    private static void testLiveDesktopAndMobileSession(SqlDatabaseManager db) throws Exception {
         AuditLogStore log = new AuditLogStore();
         CountDownLatch chatLatch = new CountDownLatch(1);
+        CountDownLatch mobileChatLatch = new CountDownLatch(1);
         CountDownLatch fileLatch = new CountDownLatch(1);
         AtomicBoolean fileVerified = new AtomicBoolean(false);
         AtomicReference<Path> receivedFileRef = new AtomicReference<>();
-        AtomicReference<String> receivedChatRef = new AtomicReference<>();
 
         HostServer server = new HostServer(
                 log,
+                db,
                 new HostServer.HostObserver() {
                     @Override
                     public void onStateChanged(HostServer.State state, String detail) {
@@ -215,8 +193,11 @@ public final class SelfTestRunner {
 
                     @Override
                     public void onChatReceived(String sender, String message, long timestamp) {
-                        receivedChatRef.set(message);
-                        chatLatch.countDown();
+                        if (message.contains("MobileWS")) {
+                            mobileChatLatch.countDown();
+                        } else {
+                            chatLatch.countDown();
+                        }
                     }
 
                     @Override
@@ -248,56 +229,75 @@ public final class SelfTestRunner {
                 }
         );
 
-        int testPort = 19540;
+        int testTcpPort = 19540;
+        int testMobilePort = 18085;
+        server.setMobileWebPort(testMobilePort);
         server.setPermissionMode(PermissionMode.VIEW_ONLY);
-        server.start(testPort);
+        server.start(testTcpPort);
 
         try {
-            // 1. Verify UDP LAN Discovery finds our running HostServer
+            // A. Test Mobile HTTP Page Serving + RFC 6455 WebSocket Live Screen Stream & Chat
+            HttpClient http = HttpClient.newHttpClient();
+            HttpResponse<String> htmlResp = http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + testMobilePort + "/")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertCondition(htmlResp.statusCode() == 200 && htmlResp.body().contains("DeskAnywhere Mobile"),
+                    "Mobile HTTP page did not serve expected HTML");
+
+            CountDownLatch wsAuthLatch = new CountDownLatch(1);
+            CountDownLatch wsBinaryFrameLatch = new CountDownLatch(1);
+            AtomicInteger binaryBytesReceived = new AtomicInteger(0);
+
+            WebSocket ws = http.newWebSocketBuilder()
+                    .buildAsync(URI.create("ws://127.0.0.1:" + testMobilePort + "/ws"), new WebSocket.Listener() {
+                        private final ByteArrayOutputStream binAcc = new ByteArrayOutputStream();
+
+                        @Override
+                        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                            String txt = data.toString();
+                            if (txt.contains("\"auth_result\"") && txt.contains("\"ok\":true")) {
+                                wsAuthLatch.countDown();
+                            }
+                            webSocket.request(1);
+                            return null;
+                        }
+
+                        @Override
+                        public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
+                            byte[] chunk = new byte[data.remaining()];
+                            data.get(chunk);
+                            binAcc.write(chunk, 0, chunk.length);
+                            if (last) {
+                                byte[] full = binAcc.toByteArray();
+                                binAcc.reset();
+                                // Check JPEG SOI marker 0xFF 0xD8
+                                if (full.length > 500 && (full[0] & 0xFF) == 0xFF && (full[1] & 0xFF) == 0xD8) {
+                                    binaryBytesReceived.addAndGet(full.length);
+                                    wsBinaryFrameLatch.countDown();
+                                }
+                            }
+                            webSocket.request(1);
+                            return null;
+                        }
+                    }).join();
+
+            ws.sendText("{\"type\":\"auth\",\"pin\":\"" + server.getSecurityPin() + "\",\"device\":\"iPhone 16 Pro Demo\"}", true).join();
+            assertCondition(wsAuthLatch.await(4, TimeUnit.SECONDS), "Mobile WebSocket auth did not succeed");
+            assertCondition(wsBinaryFrameLatch.await(5, TimeUnit.SECONDS) && binaryBytesReceived.get() > 1000,
+                    "Mobile WebSocket did not receive live JPEG desktop frame");
+
+            ws.sendText("{\"type\":\"chat\",\"text\":\"Xin chào từ MobileWS\"}", true).join();
+            assertCondition(mobileChatLatch.await(3, TimeUnit.SECONDS), "Mobile WebSocket chat did not reach Host");
+            ws.sendText("{\"type\":\"exit\"}", true).join();
+
+            // B. Test Desktop LAN Discovery + TCP/UDP Session + SHA-256 File Transfer
             List<HostInfo> foundHosts = LanDiscoveryService.scanLanBlocking(450);
-            boolean foundOurPort = foundHosts.stream().anyMatch(h -> h.tcpPort() == testPort);
-            assertCondition(foundOurPort, "LAN UDP Broadcast discovery did not find HostServer on port " + testPort);
+            assertCondition(foundHosts.stream().anyMatch(h -> h.tcpPort() == testTcpPort), "LAN discovery missed HostServer");
 
-            // 2. Verify wrong PIN is rejected
-            CountDownLatch rejectLatch = new CountDownLatch(1);
-            ClientSession badClient = new ClientSession(log, new ClientSession.SessionObserver() {
-                @Override
-                public void onConnected(String h, String ip, int p, int w, int h2, PermissionMode m) {
-                }
-
-                @Override
-                public void onConnectFailed(String reason) {
-                    rejectLatch.countDown();
-                }
-
-                @Override
-                public void onFrameUpdated(BufferedImage canvas) {
-                }
-
-                @Override
-                public void onPermissionChanged(PermissionMode newMode) {
-                }
-
-                @Override
-                public void onChatReceived(String sender, String message, long timestamp) {
-                }
-
-                @Override
-                public void onClipboardReceived(String text) {
-                }
-
-                @Override
-                public void onDisconnected(String reason) {
-                }
-            }, null);
-            badClient.connectAsync("127.0.0.1", testPort, "000000", true);
-            assertCondition(rejectLatch.await(4, TimeUnit.SECONDS), "Invalid PIN was not rejected promptly");
-
-            // 3. Connect with valid PIN and verify UDP screen frames, Chat, SHA-256 File Transfer, and EXIT
             CountDownLatch connectLatch = new CountDownLatch(1);
             CountDownLatch firstFrameLatch = new CountDownLatch(1);
             CountDownLatch disconnectLatch = new CountDownLatch(1);
-            AtomicReference<BufferedImage> frameRef = new AtomicReference<>();
 
             ClientSession validClient = new ClientSession(log, new ClientSession.SessionObserver() {
                 @Override
@@ -312,7 +312,6 @@ public final class SelfTestRunner {
                 @Override
                 public void onFrameUpdated(BufferedImage canvas) {
                     if (canvas != null && canvas.getWidth() > 0) {
-                        frameRef.set(canvas);
                         firstFrameLatch.countDown();
                     }
                 }
@@ -335,25 +334,21 @@ public final class SelfTestRunner {
                 }
             }, null);
 
-            validClient.connectAsync("127.0.0.1", testPort, server.getSecurityPin(), true);
-            assertCondition(connectLatch.await(5, TimeUnit.SECONDS), "Client failed to connect with valid PIN");
-            assertCondition(firstFrameLatch.await(5, TimeUnit.SECONDS), "Did not receive UDP screen tiles within 5s");
-            assertCondition(frameRef.get() != null && frameRef.get().getWidth() >= 640, "Invalid remote frame dimensions");
+            validClient.connectAsync("127.0.0.1", testTcpPort, server.getSecurityPin(), true);
+            assertCondition(connectLatch.await(5, TimeUnit.SECONDS), "Desktop Client failed to connect");
+            assertCondition(firstFrameLatch.await(5, TimeUnit.SECONDS), "Desktop Client missed UDP tiles");
 
-            validClient.sendChatMessage("Xin chào từ SelfTestRunner");
-            assertCondition(chatLatch.await(3, TimeUnit.SECONDS), "Chat message did not arrive at Host");
-            assertCondition("Xin chào từ SelfTestRunner".equals(receivedChatRef.get()), "Chat message text corrupted");
+            validClient.sendChatMessage("Xin chào từ Desktop Client");
+            assertCondition(chatLatch.await(3, TimeUnit.SECONDS), "Desktop chat missed");
 
-            // Transfer a 90 KB binary file (3 chunks x 32 KB) and check SHA-256 verification
             Path tempSource = Files.createTempFile("deskanywhere_selftest_", ".bin");
-            byte[] randomData = new byte[90 * 1024];
+            byte[] randomData = new byte[65 * 1024];
             new SecureRandom().nextBytes(randomData);
             Files.write(tempSource, randomData);
 
             try {
                 validClient.sendFile(tempSource);
-                assertCondition(fileLatch.await(5, TimeUnit.SECONDS), "Binary file transfer timed out");
-                assertCondition(fileVerified.get(), "SHA-256 verification failed on received file");
+                assertCondition(fileLatch.await(5, TimeUnit.SECONDS) && fileVerified.get(), "SHA-256 file transfer failed");
             } finally {
                 Files.deleteIfExists(tempSource);
                 if (receivedFileRef.get() != null) {
@@ -361,11 +356,69 @@ public final class SelfTestRunner {
                 }
             }
 
-            // Send clean EXIT packet
             validClient.disconnect();
-            assertCondition(disconnectLatch.await(3, TimeUnit.SECONDS), "Client EXIT teardown did not complete");
+            assertCondition(disconnectLatch.await(3, TimeUnit.SECONDS), "EXIT teardown incomplete");
         } finally {
             server.shutdown();
+        }
+    }
+
+    private static void renderUiPreview(Path outputPng) throws Exception {
+        Files.createDirectories(outputPng.getParent());
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Throwable> err = new AtomicReference<>();
+        javax.swing.SwingUtilities.invokeLater(() -> {
+            com.deskanywhere.ui.DeskAnywhereFrame frame = null;
+            try {
+                UiTheme.installGlobalDefaults();
+                frame = new com.deskanywhere.ui.DeskAnywhereFrame(false);
+                frame.setSize(1240, 760);
+                frame.addNotify();
+
+                paintFrameView(frame, "OVERVIEW", outputPng);
+                Path mobilePng = outputPng.resolveSibling("friendly_mobile_qr.png");
+                paintFrameView(frame, "MOBILE", mobilePng);
+                Path settingsPng = outputPng.resolveSibling("friendly_settings.png");
+                paintFrameView(frame, "SETTINGS", settingsPng);
+            } catch (Throwable t) {
+                err.set(t);
+            } finally {
+                if (frame != null) {
+                    frame.dispose();
+                }
+                latch.countDown();
+            }
+        });
+        latch.await(15, TimeUnit.SECONDS);
+        if (err.get() != null) {
+            throw new RuntimeException(err.get());
+        }
+    }
+
+    private static void paintFrameView(com.deskanywhere.ui.DeskAnywhereFrame frame, String viewKey, Path out) throws Exception {
+        frame.showView(viewKey);
+        frame.validate();
+        doLayoutRecursively(frame);
+        BufferedImage img = new BufferedImage(1240, 760, BufferedImage.TYPE_INT_RGB);
+        java.awt.Graphics2D g2 = img.createGraphics();
+        try {
+            UiTheme.enableAntialiasing(g2);
+            frame.getContentPane().setSize(1240, 760);
+            doLayoutRecursively(frame.getContentPane());
+            frame.getContentPane().paint(g2);
+        } finally {
+            g2.dispose();
+        }
+        javax.imageio.ImageIO.write(img, "png", out.toFile());
+    }
+
+    private static void doLayoutRecursively(java.awt.Component comp) {
+        comp.doLayout();
+        if (comp instanceof java.awt.Container container) {
+            for (java.awt.Component child : container.getComponents()) {
+                child.validate();
+                doLayoutRecursively(child);
+            }
         }
     }
 

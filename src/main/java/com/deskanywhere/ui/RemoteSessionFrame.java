@@ -169,8 +169,8 @@ public final class RemoteSessionFrame extends JFrame {
         });
         right.add(scaleToggleBtn);
 
-        streamPresetCombo.setFocusable(false);
-        streamPresetCombo.setPreferredSize(new Dimension(138, 34));
+        UiTheme.styleComboBox(streamPresetCombo, UiTheme.FONT_BODY);
+        streamPresetCombo.setPreferredSize(new Dimension(156, 34));
         streamPresetCombo.addActionListener(e -> {
             int idx = streamPresetCombo.getSelectedIndex();
             int q = switch (idx) {

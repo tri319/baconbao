@@ -6,16 +6,31 @@
 
     <groupId>com.deskanywhere</groupId>
     <artifactId>deskanywhere</artifactId>
-    <version>1.0.0</version>
+    <version>1.1.0</version>
     <packaging>jar</packaging>
-    <name>DeskAnywhere - Remote Control Over Network</name>
-    <description>Đề tài số 7: Ứng dụng điều khiển máy tính từ xa qua mạng (TCP Socket + UDP Socket)</description>
+    <name>DeskAnywhere - Remote Control Over Network (PC, Mobile &amp; 3NF SQL)</name>
+    <description>Đề tài số 7: Điều khiển máy tính từ xa qua mạng (TCP/UDP, Mobile WebSocket &amp; SQL Server 3NF)</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>21</maven.compiler.release>
         <exec.mainClass>com.deskanywhere.DeskAnywhereApp</exec.mainClass>
     </properties>
+
+    <dependencies>
+        <!-- Microsoft SQL Server JDBC Driver for 3NF Database Persistence -->
+        <dependency>
+            <groupId>com.microsoft.sqlserver</groupId>
+            <artifactId>mssql-jdbc</artifactId>
+            <version>12.8.1.jre11</version>
+        </dependency>
+        <!-- Pure-Java QR Code generator for instant Mobile Phone connection -->
+        <dependency>
+            <groupId>com.google.zxing</groupId>
+            <artifactId>core</artifactId>
+            <version>3.5.3</version>
+        </dependency>
+    </dependencies>
 
     <build>
         <plugins>
@@ -26,18 +41,6 @@
                 <configuration>
                     <release>21</release>
                     <encoding>UTF-8</encoding>
-                </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-jar-plugin</artifactId>
-                <version>3.4.1</version>
-                <configuration>
-                    <archive>
-                        <manifest>
-                            <mainClass>com.deskanywhere.DeskAnywhereApp</mainClass>
-                        </manifest>
-                    </archive>
                 </configuration>
             </plugin>
         </plugins>

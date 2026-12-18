@@ -10,9 +10,7 @@ import java.util.Locale;
 import javax.swing.JPanel;
 
 /**
- * Real-time rolling 60-sample UDP screen stream throughput & latency line chart.
- * Follows strict instrument visual hierarchy: muted horizontal grid, mono axis labels,
- * and one Signal Blue accent curve.
+ * Clean, easy-to-read real-time network speed & frame rate chart.
  */
 public final class ThroughputChartPanel extends JPanel {
 
@@ -23,11 +21,10 @@ public final class ThroughputChartPanel extends JPanel {
     private double peakKbps = 0.0;
     private double latestFps = 0.0;
     private double latestRttMs = 0.0;
-    private int latestTiles = 0;
 
     public ThroughputChartPanel() {
         setOpaque(false);
-        setPreferredSize(new Dimension(600, 176));
+        setPreferredSize(new Dimension(600, 156));
     }
 
     public void pushSample(double kbps, double fps, double rttMs, int activeTiles) {
@@ -36,7 +33,6 @@ public final class ThroughputChartPanel extends JPanel {
         this.latestKbps = Math.max(0.0, kbps);
         this.latestFps = Math.max(0.0, fps);
         this.latestRttMs = Math.max(0.0, rttMs);
-        this.latestTiles = Math.max(0, activeTiles);
 
         double max = 64.0;
         for (double v : kbpsSamples) {
@@ -57,29 +53,28 @@ public final class ThroughputChartPanel extends JPanel {
             int w = getWidth();
             int h = getHeight();
 
-            // Header row inside chart area
             g2.setFont(UiTheme.FONT_BODY_MEDIUM);
             g2.setColor(UiTheme.TEXT_PRIMARY);
-            g2.drawString("Lưu lượng truyền tải màn hình UDP (60 giây gần nhất)", 4, 16);
+            g2.drawString("Tốc độ truyền hình ảnh theo thời gian thực", 4, 18);
 
+            String rttText = latestRttMs > 0 ? String.format(Locale.ROOT, "%.1f ms", latestRttMs) : "-- ms";
             String telemetry = String.format(Locale.ROOT,
-                    "%.1f KB/s   |   %.1f FPS   |   RTT %.1f ms   |   %d/64 ô cập nhật",
-                    latestKbps, latestFps, latestRttMs, latestTiles);
-            g2.setFont(UiTheme.FONT_MONO);
+                    "Tốc độ: %.1f KB/s   •   Khung hình: %.0f FPS   •   Độ trễ: %s",
+                    latestKbps, latestFps, rttText);
+            g2.setFont(UiTheme.FONT_SMALL);
             FontMetrics fm = g2.getFontMetrics();
             g2.setColor(UiTheme.TEXT_SECONDARY);
-            g2.drawString(telemetry, Math.max(4, w - fm.stringWidth(telemetry) - 4), 16);
+            g2.drawString(telemetry, Math.max(4, w - fm.stringWidth(telemetry) - 4), 18);
 
-            int leftPad = 56;
+            int leftPad = 52;
             int rightPad = 8;
-            int topPad = 32;
-            int bottomPad = 24;
+            int topPad = 34;
+            int bottomPad = 22;
             int plotW = Math.max(40, w - leftPad - rightPad);
             int plotH = Math.max(40, h - topPad - bottomPad);
 
             double scaleMax = Math.max(100.0, Math.ceil(peakKbps / 100.0) * 100.0);
 
-            // Quiet 3-step horizontal grid + right-aligned tabular mono axis figures
             g2.setFont(UiTheme.FONT_SMALL);
             FontMetrics axisFm = g2.getFontMetrics();
             g2.setStroke(new BasicStroke(1f));
@@ -93,16 +88,14 @@ public final class ThroughputChartPanel extends JPanel {
                 double val = scaleMax * (1.0 - (double) i / gridRows);
                 String label = String.format(Locale.ROOT, "%.0f", val);
                 g2.setColor(UiTheme.TEXT_MUTED);
-                g2.drawString(label, leftPad - axisFm.stringWidth(label) - 8, gy + 4);
+                g2.drawString(label, leftPad - axisFm.stringWidth(label) - 8, gy + 5);
             }
 
-            // Bottom time markers
             g2.setColor(UiTheme.TEXT_MUTED);
-            g2.drawString("60s trước", leftPad, topPad + plotH + 18);
+            g2.drawString("60 giây trước", leftPad, topPad + plotH + 18);
             String nowLabel = "Hiện tại (KB/s)";
             g2.drawString(nowLabel, leftPad + plotW - axisFm.stringWidth(nowLabel), topPad + plotH + 18);
 
-            // Plot curve
             Path2D line = new Path2D.Double();
             Path2D area = new Path2D.Double();
             double stepX = (double) plotW / (MAX_SAMPLES - 1);
@@ -127,14 +120,13 @@ public final class ThroughputChartPanel extends JPanel {
             g2.fill(area);
 
             g2.setColor(UiTheme.ACCENT);
-            g2.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g2.setStroke(new BasicStroke(2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
             g2.draw(line);
 
-            // Terminal live point dot
             double lastRatio = Math.min(1.0, kbpsSamples[MAX_SAMPLES - 1] / scaleMax);
             int endX = leftPad + plotW;
             int endY = (int) Math.round(topPad + plotH - (lastRatio * plotH));
-            g2.fillOval(endX - 3, endY - 3, 6, 6);
+            g2.fillOval(endX - 4, endY - 4, 8, 8);
         } finally {
             g2.dispose();
         }

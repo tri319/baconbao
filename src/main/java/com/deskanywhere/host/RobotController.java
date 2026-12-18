@@ -5,8 +5,12 @@ import com.deskanywhere.protocol.TcpFrame;
 import com.deskanywhere.util.CoordinateMapper;
 import java.awt.AWTException;
 import java.awt.Dimension;
+import java.awt.MouseInfo;
+import java.awt.Point;
+import java.awt.PointerInfo;
 import java.awt.Robot;
 import java.awt.Toolkit;
+import java.awt.datatransfer.StringSelection;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.util.ArrayList;
@@ -165,6 +169,99 @@ public final class RobotController {
                     }
                 }
             } catch (IllegalArgumentException ignored) {
+            }
+        });
+    }
+
+    /**
+     * Moves cursor relatively by (dx, dy) pixels for Mobile Phone Trackpad mode.
+     */
+    public void moveMouseRelative(int dx, int dy) {
+        if (!permissionMode.canControlInput() || (dx == 0 && dy == 0)) {
+            return;
+        }
+        enqueue(() -> {
+            if (!permissionMode.canControlInput()) {
+                return;
+            }
+            PointerInfo info = MouseInfo.getPointerInfo();
+            Point cur = (info != null) ? info.getLocation() : new Point(0, 0);
+            Dimension screen = getScreenSize();
+            int nx = Math.max(0, Math.min(screen.width - 1, cur.x + dx));
+            int ny = Math.max(0, Math.min(screen.height - 1, cur.y + dy));
+            robot.mouseMove(nx, ny);
+        });
+    }
+
+    /**
+     * Performs an atomic click (or double-click) at either current cursor (normX < 0) or normalized coordinates.
+     */
+    public void clickAt(byte button, int normX, int normY, boolean doubleClick) {
+        if (!permissionMode.canControlInput()) {
+            return;
+        }
+        int mask = toMouseMask(button);
+        if (mask == 0) {
+            return;
+        }
+        enqueue(() -> {
+            if (!permissionMode.canControlInput()) {
+                return;
+            }
+            if (normX >= 0 && normY >= 0) {
+                Dimension screen = getScreenSize();
+                int x = CoordinateMapper.fromNormalized(normX, screen.width);
+                int y = CoordinateMapper.fromNormalized(normY, screen.height);
+                robot.mouseMove(x, y);
+            }
+            int taps = doubleClick ? 2 : 1;
+            for (int i = 0; i < taps; i++) {
+                robot.mousePress(mask);
+                robot.delay(18);
+                robot.mouseRelease(mask);
+                if (i + 1 < taps) {
+                    robot.delay(45);
+                }
+            }
+        });
+    }
+
+    /**
+     * Taps a single virtual key (press + release) for mobile virtual keyboard keys.
+     */
+    public void tapKey(int keyCode) {
+        if (!permissionMode.canControlInput()) {
+            return;
+        }
+        enqueue(() -> {
+            if (!permissionMode.canControlInput()) {
+                return;
+            }
+            try {
+                robot.keyPress(keyCode);
+                robot.delay(15);
+                robot.keyRelease(keyCode);
+            } catch (IllegalArgumentException ignored) {
+            }
+        });
+    }
+
+    /**
+     * Types full Unicode / Vietnamese text sent from Mobile Phone by staging text in Clipboard and invoking Ctrl+V.
+     */
+    public void pasteUnicodeText(String text) {
+        if (!permissionMode.canControlInput() || text == null || text.isEmpty()) {
+            return;
+        }
+        enqueue(() -> {
+            if (!permissionMode.canControlInput()) {
+                return;
+            }
+            try {
+                Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
+                robot.delay(20);
+                pressChord(KeyEvent.VK_CONTROL, KeyEvent.VK_V);
+            } catch (Exception ignored) {
             }
         });
     }

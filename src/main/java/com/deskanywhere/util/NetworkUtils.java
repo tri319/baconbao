@@ -67,17 +67,25 @@ public final class NetworkUtils {
                     }
                     String display = (nif.getDisplayName() + " " + nif.getName()).toLowerCase(Locale.ROOT);
                     boolean virtualAdapter = display.contains("virtual")
+                            || display.contains("vethernet")
+                            || display.contains("default switch")
                             || display.contains("vmware")
                             || display.contains("vbox")
                             || display.contains("wsl")
                             || display.contains("hyper-v")
-                            || display.contains("docker");
+                            || display.contains("docker")
+                            || display.contains("loopback");
+                    boolean isWifi = display.contains("wi-fi") || display.contains("wireless") || display.contains("wlan");
 
                     for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
                         if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
                             String ip = addr.getHostAddress();
                             if (!virtualAdapter && isPrivateLanIp(ip)) {
-                                preferred.add(ip);
+                                if (isWifi || ip.startsWith("192.168.")) {
+                                    preferred.add(0, ip);
+                                } else {
+                                    preferred.add(ip);
+                                }
                             } else {
                                 fallback.add(ip);
                             }

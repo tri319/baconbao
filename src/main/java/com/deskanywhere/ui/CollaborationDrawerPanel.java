@@ -45,7 +45,7 @@ public final class CollaborationDrawerPanel extends SurfaceCard {
     private final ModernButton openFolderBtn = new ModernButton(
             "Tệp nhận", VectorIcons.of(VectorIcons.Kind.FOLDER), ButtonVariant.SECONDARY);
     private final ModernButton syncClipBtn = new ModernButton(
-            "Đẩy Clipboard", VectorIcons.of(VectorIcons.Kind.COPY), ButtonVariant.SECONDARY);
+            "Clipboard", VectorIcons.of(VectorIcons.Kind.COPY), ButtonVariant.SECONDARY);
 
     private final JLabel transferStatusLabel = new JLabel("Chưa có tiến trình truyền tệp");
     private final CleanProgressBar progressBar = new CleanProgressBar();
@@ -84,9 +84,13 @@ public final class CollaborationDrawerPanel extends SurfaceCard {
         topPanel.add(Box.createVerticalStrut(12));
 
         // File & Clipboard buttons
-        JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
         btnRow.setOpaque(false);
         btnRow.setAlignmentX(LEFT_ALIGNMENT);
+
+        sendFileBtn.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
+        openFolderBtn.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
+        syncClipBtn.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
 
         sendFileBtn.addActionListener(e -> chooseAndSendFile());
         openFolderBtn.addActionListener(e -> openDownloadDirectory());
@@ -123,7 +127,7 @@ public final class CollaborationDrawerPanel extends SurfaceCard {
         chatHistoryArea.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
         JScrollPane chatScroll = new JScrollPane(chatHistoryArea);
-        chatScroll.setBorder(BorderFactory.createLineBorder(UiTheme.BORDER_HAIRLINE));
+        chatScroll.setBorder(BorderFactory.createLineBorder(UiTheme.BORDER_SUBTLE));
         chatScroll.getViewport().setBackground(UiTheme.BG_INPUT);
         add(chatScroll, BorderLayout.CENTER);
 

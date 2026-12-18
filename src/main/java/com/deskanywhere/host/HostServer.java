@@ -1,5 +1,7 @@
 package com.deskanywhere.host;
 
+import com.deskanywhere.db.SqlDatabaseManager;
+import com.deskanywhere.mobile.MobileWebGateway;
 import com.deskanywhere.model.PermissionMode;
 import com.deskanywhere.model.StreamStats;
 import com.deskanywhere.network.FileTransferEngine;
@@ -26,8 +28,12 @@ import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * TCP Host Server (Máy bị điều khiển) using {@link ServerSocket}, {@link DataInputStream},
- * {@link DataOutputStream}, {@link RobotController}, and UDP {@link ScreenTileStreamer}.
+ * TCP Host Server (Máy bị điều khiển) integrating:
+ * - TCP Socket Control & File Transfer ({@link ServerSocket})
+ * - UDP 8x8 Dirty-Tile Screen Streaming ({@link ScreenTileStreamer})
+ * - UDP Broadcast LAN Discovery ({@link LanDiscoveryService})
+ * - Mobile Phone HTTP + WebSocket Controller ({@link MobileWebGateway})
+ * - 3NF Microsoft SQL Server Persistence ({@link SqlDatabaseManager})
  */
 public final class HostServer {
 
@@ -53,18 +59,24 @@ public final class HostServer {
         void onChatReceived(String sender, String message, long timestamp);
 
         void onClipboardReceived(String text);
+
+        default void onMobileStateChanged(boolean connected, String mobileDescription) {
+        }
     }
 
     private final AuditLogStore auditLog;
+    private final SqlDatabaseManager dbManager;
     private final HostObserver observer;
     private final FileTransferEngine.TransferObserver transferObserver;
     private final RobotController robotController;
     private final ScreenTileStreamer tileStreamer;
     private final LanDiscoveryService discoveryService = new LanDiscoveryService();
+    private final MobileWebGateway mobileGateway;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Object sendLock = new Object();
 
     private volatile int listenPort = DEFAULT_TCP_PORT;
+    private volatile int mobileWebPort = MobileWebGateway.DEFAULT_WEB_PORT;
     private volatile String securityPin = NetworkUtils.generateSixDigitPin();
     private volatile boolean requirePin = true;
     private volatile boolean askManualApproval = false;
@@ -78,17 +90,96 @@ public final class HostServer {
     private volatile String connectedPeerName = "";
     private volatile double lastMeasuredRttMs = 0.0;
 
+    // 3NF Database tracking IDs
+    private volatile int localHostDeviceId = -1;
+    private volatile int activeClientDeviceId = -1;
+    private volatile long activeDbSessionId = -1L;
+
     private Thread acceptThread;
 
     public HostServer(
             AuditLogStore auditLog,
             HostObserver observer,
             FileTransferEngine.TransferObserver transferObserver) throws AWTException {
+        this(auditLog, null, observer, transferObserver);
+    }
+
+    public HostServer(
+            AuditLogStore auditLog,
+            SqlDatabaseManager dbManager,
+            HostObserver observer,
+            FileTransferEngine.TransferObserver transferObserver) throws AWTException {
         this.auditLog = auditLog;
+        this.dbManager = dbManager;
         this.observer = observer;
-        this.transferObserver = transferObserver;
+        this.transferObserver = wrapTransferObserverForDb(transferObserver);
         this.robotController = new RobotController();
         this.tileStreamer = new ScreenTileStreamer(robotController.getRobot());
+        this.mobileGateway = new MobileWebGateway(
+                robotController,
+                auditLog,
+                dbManager,
+                () -> this.securityPin,
+                () -> this.requirePin,
+                new MobileWebGateway.MobileObserver() {
+                    @Override
+                    public void onMobileClientChanged(boolean connected, String mobileDesc) {
+                        if (observer != null) {
+                            observer.onMobileStateChanged(connected, mobileDesc);
+                        }
+                    }
+
+                    @Override
+                    public void onMobileChatReceived(String sender, String message, long timestamp) {
+                        if (observer != null) {
+                            observer.onChatReceived(sender, message, timestamp);
+                        }
+                    }
+                }
+        );
+    }
+
+    private FileTransferEngine.TransferObserver wrapTransferObserverForDb(FileTransferEngine.TransferObserver delegate) {
+        return new FileTransferEngine.TransferObserver() {
+            @Override
+            public void onTransferStarted(int id, String fileName, long totalBytes, boolean outgoing) {
+                if (delegate != null) {
+                    delegate.onTransferStarted(id, fileName, totalBytes, outgoing);
+                }
+            }
+
+            @Override
+            public void onTransferProgress(int id, String fileName, long done, long total, boolean outgoing) {
+                if (delegate != null) {
+                    delegate.onTransferProgress(id, fileName, done, total, outgoing);
+                }
+            }
+
+            @Override
+            public void onTransferCompleted(int id, String fileName, Path savedPath, boolean verified, boolean outgoing, String note) {
+                if (delegate != null) {
+                    delegate.onTransferCompleted(id, fileName, savedPath, verified, outgoing, note);
+                }
+            }
+
+            @Override
+            public void onTransferAuditRecord(String fileName, long fileSize, String sha256Hex, boolean verified, boolean outgoing) {
+                if (dbManager != null && activeDbSessionId > 0) {
+                    int senderDevId = outgoing ? localHostDeviceId : activeClientDeviceId;
+                    dbManager.recordFileTransferAsync(activeDbSessionId, senderDevId, fileName, fileSize, sha256Hex, verified);
+                }
+                if (delegate != null) {
+                    delegate.onTransferAuditRecord(fileName, fileSize, sha256Hex, verified, outgoing);
+                }
+            }
+
+            @Override
+            public void onTransferFailed(int id, String fileName, String reason, boolean outgoing) {
+                if (delegate != null) {
+                    delegate.onTransferFailed(id, fileName, reason, outgoing);
+                }
+            }
+        };
     }
 
     public boolean isRunning() {
@@ -100,8 +191,24 @@ public final class HostServer {
         return s != null && s.isConnected() && !s.isClosed();
     }
 
+    public boolean hasAnyRemoteController() {
+        return hasConnectedClient() || mobileGateway.hasActiveMobileClient();
+    }
+
+    public MobileWebGateway getMobileGateway() {
+        return mobileGateway;
+    }
+
     public int getListenPort() {
         return listenPort;
+    }
+
+    public int getMobileWebPort() {
+        return mobileWebPort;
+    }
+
+    public void setMobileWebPort(int mobileWebPort) {
+        this.mobileWebPort = mobileWebPort;
     }
 
     public String getSecurityPin() {
@@ -148,9 +255,13 @@ public final class HostServer {
             try {
                 sendFrame(PacketType.PERMISSION_UPDATE, out -> out.writeByte(mode.getCode()));
                 auditLog.log("PERMISSION", connectedPeerName, "Đã chuyển quyền phiên sang: " + mode.getDisplayName());
+                if (dbManager != null && activeDbSessionId > 0) {
+                    dbManager.updateSessionModeAsync(activeDbSessionId, mode);
+                }
             } catch (IOException ignored) {
             }
         }
+        mobileGateway.notifyPermissionChanged(mode);
     }
 
     public void configureStreamer(int qualityPercent, int targetFps, boolean dirtyOnly, boolean forceKeyframe) {
@@ -163,6 +274,24 @@ public final class HostServer {
 
     public String getConnectedPeerName() {
         return connectedPeerName;
+    }
+
+    public void refreshLocalHostRegistrationInDb() {
+        if (dbManager != null && dbManager.isOnline()) {
+            Dimension screen = robotController.getScreenSize();
+            String hostName = NetworkUtils.getLocalHostName();
+            String primaryIp = NetworkUtils.discoverLocalIpv4Addresses().get(0);
+            this.localHostDeviceId = dbManager.upsertDeviceSync(
+                    "DESKTOP-" + hostName,
+                    hostName,
+                    "DESKTOP",
+                    System.getProperty("os.name", "Windows"),
+                    screen.width,
+                    screen.height,
+                    primaryIp
+            );
+            this.mobileGateway.setLocalHostDeviceId(this.localHostDeviceId);
+        }
     }
 
     public synchronized void start(int port) throws IOException {
@@ -180,13 +309,22 @@ public final class HostServer {
         this.serverSocket = ss;
         this.running.set(true);
 
+        refreshLocalHostRegistrationInDb();
+
         discoveryService.startResponder(
                 () -> this.listenPort,
                 () -> this.defaultPermission,
                 () -> this.requirePin
         );
 
-        auditLog.log("SERVER", "0.0.0.0:" + port, "Máy chủ TCP đã mở cổng lắng nghe " + port + " (UDP Discovery 9502)");
+        try {
+            mobileGateway.start(mobileWebPort);
+        } catch (IOException mobileEx) {
+            auditLog.log("WARN", "MobileWeb", "Cổng Web di động " + mobileWebPort + " đang bận: " + mobileEx.getMessage());
+        }
+
+        auditLog.log("SERVER", "0.0.0.0:" + port,
+                "Máy chủ TCP mở cổng " + port + " | Mobile Web :" + mobileGateway.getListenPort() + " | UDP LAN :9502");
         if (observer != null) {
             observer.onStateChanged(State.LISTENING, "Đang lắng nghe cổng " + port);
         }
@@ -201,12 +339,13 @@ public final class HostServer {
             return;
         }
         discoveryService.stopResponder();
+        mobileGateway.stop();
         disconnectActiveClient("Máy chủ dừng dịch vụ");
         closeQuietly(serverSocket);
         serverSocket = null;
         robotController.releaseAllInputs();
 
-        auditLog.log("SERVER", "LocalHost", "Đã đóng ServerSocket và giải phóng tài nguyên");
+        auditLog.log("SERVER", "LocalHost", "Đã đóng ServerSocket, Mobile Web Gateway và giải phóng tài nguyên");
         if (observer != null) {
             observer.onStateChanged(State.STOPPED, "Đã dừng");
         }
@@ -221,23 +360,32 @@ public final class HostServer {
             }
             closeQuietly(client);
         }
+        mobileGateway.disconnectActiveMobile(reason == null ? "Ngắt kết nối" : reason);
         tileStreamer.stop();
         robotController.releaseAllInputs();
     }
 
     public void sendChat(String message) {
-        if (message == null || message.isBlank() || !hasConnectedClient()) {
+        if (message == null || message.isBlank()) {
             return;
         }
         String hostName = NetworkUtils.getLocalHostName() + " (Máy chủ)";
         long now = System.currentTimeMillis();
-        try {
-            sendFrame(PacketType.CHAT_MESSAGE, out -> {
-                out.writeUTF(hostName);
-                out.writeUTF(message.trim());
-                out.writeLong(now);
-            });
-        } catch (IOException ignored) {
+        if (hasConnectedClient()) {
+            try {
+                sendFrame(PacketType.CHAT_MESSAGE, out -> {
+                    out.writeUTF(hostName);
+                    out.writeUTF(message.trim());
+                    out.writeLong(now);
+                });
+                if (dbManager != null && activeDbSessionId > 0 && localHostDeviceId > 0) {
+                    dbManager.recordChatMessageAsync(activeDbSessionId, localHostDeviceId, message.trim());
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        if (mobileGateway.hasActiveMobileClient()) {
+            mobileGateway.sendChatToMobile(hostName, message.trim());
         }
     }
 
@@ -276,7 +424,6 @@ public final class HostServer {
             try {
                 Socket incoming = ss.accept();
                 if (hasConnectedClient()) {
-                    // Politely reject concurrent controller while a session is active
                     rejectBusySocket(incoming);
                     continue;
                 }
@@ -315,6 +462,7 @@ public final class HostServer {
     private void handleClientSession(Socket socket) {
         String remoteIp = socket.getInetAddress().getHostAddress();
         String remoteEndpoint = remoteIp + ":" + socket.getPort();
+        String disconnectReason = "Kết thúc phiên";
 
         try {
             socket.setTcpNoDelay(true);
@@ -336,7 +484,7 @@ public final class HostServer {
             int clientUdpPort = helloIn.readInt();
             boolean clientRequestedViewOnly = helloIn.readBoolean();
 
-            socket.setSoTimeout(0); // switch to blocking mode after handshake
+            socket.setSoTimeout(0);
 
             if (requirePin && !securityPin.equals(clientPin)) {
                 auditLog.log("AUTH_FAIL", remoteEndpoint, "Từ chối " + clientName + ": Sai mã PIN");
@@ -383,6 +531,30 @@ public final class HostServer {
             this.robotController.setPermissionMode(grantedMode);
             this.fileEngine = new FileTransferEngine(this::sendFrame, transferObserver);
 
+            // Persist Controller Device & New Session into 3NF SQL Server
+            if (dbManager != null && dbManager.isOnline()) {
+                if (localHostDeviceId <= 0) {
+                    refreshLocalHostRegistrationInDb();
+                }
+                this.activeClientDeviceId = dbManager.upsertDeviceSync(
+                        "DESKTOP-" + clientName + "-" + remoteIp,
+                        clientName,
+                        "DESKTOP",
+                        "Desktop Client",
+                        null,
+                        null,
+                        remoteIp
+                );
+                this.activeDbSessionId = dbManager.createSessionSync(
+                        localHostDeviceId,
+                        activeClientDeviceId,
+                        grantedMode,
+                        "TCP_UDP_DESKTOP",
+                        remoteIp,
+                        listenPort
+                );
+            }
+
             InetSocketAddress initialUdpTarget = new InetSocketAddress(socket.getInetAddress(), clientUdpPort);
             int serverUdpPort = tileStreamer.start(initialUdpTarget);
             Dimension screen = robotController.getScreenSize();
@@ -404,7 +576,6 @@ public final class HostServer {
                 observer.onStateChanged(State.CONNECTED, "Đang kết nối: " + connectedPeerName);
             }
 
-            // Start periodic Host-to-Client PING so Host dashboard also shows accurate RTT
             Thread pingThread = new Thread(() -> hostPingLoop(socket), "DeskAnywhere-Host-Ping");
             pingThread.setDaemon(true);
             pingThread.start();
@@ -412,17 +583,25 @@ public final class HostServer {
             while (running.get() && !socket.isClosed()) {
                 TcpFrame frame = TcpFrame.read(in);
                 if (!processClientFrame(frame)) {
-                    auditLog.log("EXIT", connectedPeerName, "Client gửi lệnh EXIT kết thúc phiên");
+                    disconnectReason = "Client gửi lệnh EXIT kết thúc phiên";
+                    auditLog.log("EXIT", connectedPeerName, disconnectReason);
                     break;
                 }
             }
         } catch (EOFException ex) {
-            auditLog.log("DISCONNECT", remoteEndpoint, "Máy điều khiển đã đóng kết nối");
+            disconnectReason = "Máy điều khiển đã đóng kết nối";
+            auditLog.log("DISCONNECT", remoteEndpoint, disconnectReason);
         } catch (IOException ex) {
+            disconnectReason = "Ngắt kết nối: " + ex.getMessage();
             if (running.get()) {
-                auditLog.log("DISCONNECT", remoteEndpoint, "Kết thúc kết nối: " + ex.getMessage());
+                auditLog.log("DISCONNECT", remoteEndpoint, disconnectReason);
             }
         } finally {
+            long streamedBytes = tileStreamer.snapshotStats(lastMeasuredRttMs).totalBytesTransferred();
+            if (dbManager != null && activeDbSessionId > 0) {
+                dbManager.closeSessionAsync(activeDbSessionId, streamedBytes, disconnectReason);
+                activeDbSessionId = -1L;
+            }
             tileStreamer.stop();
             robotController.releaseAllInputs();
             if (fileEngine != null) {
@@ -495,6 +674,9 @@ public final class HostServer {
                 String msg = in.readUTF();
                 long ts = in.readLong();
                 auditLog.log("CHAT", sender, msg);
+                if (dbManager != null && activeDbSessionId > 0 && activeClientDeviceId > 0) {
+                    dbManager.recordChatMessageAsync(activeDbSessionId, activeClientDeviceId, msg);
+                }
                 if (observer != null) {
                     observer.onChatReceived(sender, msg, ts);
                 }

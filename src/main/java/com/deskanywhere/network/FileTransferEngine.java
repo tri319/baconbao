@@ -37,6 +37,9 @@ public final class FileTransferEngine {
 
         void onTransferCompleted(int transferId, String fileName, Path savedPath, boolean verified, boolean outgoing, String note);
 
+        default void onTransferAuditRecord(String fileName, long fileSize, String sha256Hex, boolean verified, boolean outgoing) {
+        }
+
         void onTransferFailed(int transferId, String fileName, String reason, boolean outgoing);
     }
 
@@ -114,6 +117,7 @@ public final class FileTransferEngine {
                 if (observer != null) {
                     observer.onTransferCompleted(id, fileName, file, true, true,
                             "Đã gửi hoàn tất (" + NetworkUtils.formatBytes(totalSize) + ")");
+                    observer.onTransferAuditRecord(fileName, totalSize, sha256, true, true);
                 }
             } catch (Exception ex) {
                 if (observer != null) {
@@ -179,6 +183,7 @@ public final class FileTransferEngine {
                             : "Cảnh báo: Mã băm SHA-256 không khớp";
                     if (observer != null) {
                         observer.onTransferCompleted(id, incoming.fileName, incoming.targetPath, verified, false, msg);
+                        observer.onTransferAuditRecord(incoming.fileName, incoming.receivedBytes, actualSha, verified, false);
                     }
                     sender.send(PacketType.FILE_STATUS, out -> {
                         out.writeInt(id);
