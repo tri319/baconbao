@@ -25,6 +25,7 @@ public final class VectorIcons {
         LOG,
         CONNECT,
         COPY,
+        PASTE,
         REFRESH,
         SHIELD,
         EYE,
@@ -133,6 +134,12 @@ public final class VectorIcons {
                         back.lineTo(2.5f, 11.5f);
                         back.lineTo(5f, 11.5f);
                         g2.draw(back);
+                    }
+                    case PASTE -> {
+                        g2.draw(new RoundRectangle2D.Float(3f, 3.2f, 10f, 11.3f, 2.2f, 2.2f));
+                        g2.draw(new RoundRectangle2D.Float(5.6f, 1.5f, 4.8f, 2.6f, 1.2f, 1.2f));
+                        g2.draw(new Line2D.Float(5.5f, 7.8f, 10.5f, 7.8f));
+                        g2.draw(new Line2D.Float(5.5f, 10.8f, 9.5f, 10.8f));
                     }
                     case REFRESH -> {
                         g2.draw(new Arc2D.Float(2.5f, 2.5f, 11f, 11f, 35f, 290f, Arc2D.OPEN));

@@ -237,24 +237,33 @@ public final class RemoteCanvasView extends JPanel {
             g2.drawRect(drawRect.x - 1, drawRect.y - 1, drawRect.width + 1, drawRect.height + 1);
 
             if (inputPaused) {
-                UiTheme.enableAntialiasing(g2);
-                String msg = "Đã tạm dừng gửi chuột & phím — Nhấn F9 để tiếp tục điều khiển";
-                g2.setFont(UiTheme.FONT_BODY_MEDIUM);
-                FontMetrics fm = g2.getFontMetrics();
-                int bw = fm.stringWidth(msg) + 28;
-                int bh = 32;
-                int bx = (panelW - bw) / 2;
-                int by = 16;
-
-                g2.setColor(new Color(15, 23, 42, 230));
-                g2.fillRoundRect(bx, by, bw, bh, 9, 9);
-                g2.setColor(new Color(251, 191, 36));
-                g2.drawRoundRect(bx, by, bw, bh, 9, 9);
-                g2.setColor(Color.WHITE);
-                g2.drawString(msg, bx + 14, by + 21);
+                paintTopBanner(g2, panelW,
+                        "Đã tạm dừng gửi chuột & phím — Nhấn F9 (hoặc bấm Tiếp tục điều khiển) để điều khiển",
+                        new Color(251, 191, 36));
+            } else if (session != null && !session.getPermissionMode().canControlInput()) {
+                paintTopBanner(g2, panelW,
+                        "Phiên đang ở chế độ Chỉ xem — Hãy chọn 'Toàn quyền điều khiển' trên máy chủ (hoặc bỏ tích Chỉ xem)",
+                        new Color(59, 130, 246));
             }
         } finally {
             g2.dispose();
         }
+    }
+
+    private static void paintTopBanner(Graphics2D g2, int panelW, String msg, Color borderColor) {
+        UiTheme.enableAntialiasing(g2);
+        g2.setFont(UiTheme.FONT_BODY_MEDIUM);
+        FontMetrics fm = g2.getFontMetrics();
+        int bw = fm.stringWidth(msg) + 28;
+        int bh = 32;
+        int bx = Math.max(8, (panelW - bw) / 2);
+        int by = 16;
+
+        g2.setColor(new Color(15, 23, 42, 232));
+        g2.fillRoundRect(bx, by, bw, bh, 9, 9);
+        g2.setColor(borderColor);
+        g2.drawRoundRect(bx, by, bw, bh, 9, 9);
+        g2.setColor(Color.WHITE);
+        g2.drawString(msg, bx + 14, by + 21);
     }
 }

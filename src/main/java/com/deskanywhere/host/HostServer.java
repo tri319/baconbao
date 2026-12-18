@@ -85,6 +85,7 @@ public final class HostServer {
     private volatile boolean requirePin = true;
     private volatile boolean askManualApproval = false;
     private volatile PermissionMode defaultPermission = PermissionMode.FULL_CONTROL;
+    private volatile PermissionMode activeSessionPermission = PermissionMode.FULL_CONTROL;
     private volatile ApprovalHandler approvalHandler;
 
     private volatile ServerSocket serverSocket;
@@ -269,7 +270,9 @@ public final class HostServer {
             return;
         }
         this.defaultPermission = mode;
+        this.activeSessionPermission = mode;
         this.robotController.setPermissionMode(mode);
+        discoveryService.publishPresenceNow();
         if (hasConnectedClient()) {
             try {
                 sendFrame(PacketType.PERMISSION_UPDATE, out -> out.writeByte(mode.getCode()));
@@ -281,6 +284,10 @@ public final class HostServer {
             }
         }
         mobileGateway.notifyPermissionChanged(mode);
+    }
+
+    public void notifyTunnelChanged() {
+        discoveryService.publishPresenceNow();
     }
 
     public void configureStreamer(int qualityPercent, int targetFps, boolean dirtyOnly, boolean forceKeyframe) {
@@ -333,7 +340,8 @@ public final class HostServer {
         discoveryService.startResponder(
                 () -> this.listenPort,
                 () -> this.defaultPermission,
-                () -> this.requirePin
+                () -> this.requirePin,
+                () -> this.internetTunnel.getCurrentDomain()
         );
 
         try {
@@ -592,7 +600,8 @@ public final class HostServer {
             }
             boolean isInternetTunnel = (directUdpPeerAddr == null);
             this.connectedPeerName = clientName + " (" + remoteIp + (isInternetTunnel ? " • Xuyên mạng" : "") + ")";
-            this.defaultPermission = grantedMode;
+            // Keep defaultPermission untouched so a single View-Only client never locks future peers out of Full Control
+            this.activeSessionPermission = grantedMode;
             this.robotController.setPermissionMode(grantedMode);
             this.fileEngine = new FileTransferEngine(this::sendFrame, transferObserver);
 
@@ -673,6 +682,8 @@ public final class HostServer {
                 }
                 tileStreamer.stop();
                 robotController.releaseAllInputs();
+                this.activeSessionPermission = this.defaultPermission;
+                this.robotController.setPermissionMode(this.defaultPermission);
                 if (fileEngine != null) {
                     fileEngine.shutdown();
                     fileEngine = null;

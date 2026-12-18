@@ -32,6 +32,7 @@ import java.awt.GridBagLayout;
 import java.awt.GridLayout;
 import java.awt.Insets;
 import java.awt.Toolkit;
+import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
@@ -63,6 +64,8 @@ import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.WindowConstants;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.table.DefaultTableModel;
 
 /**
@@ -98,6 +101,8 @@ public final class DeskAnywhereFrame extends JFrame {
             String.valueOf(HostServer.DEFAULT_TCP_PORT), "9500", 5, UiTheme.FONT_MONO);
     private final ModernButton toggleHostBtnOverview = new ModernButton(
             "Bật kết nối", VectorIcons.of(VectorIcons.Kind.SERVER), ButtonVariant.PRIMARY);
+    private final ModernButton copyHostBtn = new ModernButton(
+            "Sao chép", VectorIcons.of(VectorIcons.Kind.COPY), ButtonVariant.SECONDARY);
     private final ModernButton disconnectPeerBtn = new ModernButton(
             "Ngắt đối tác hiện tại", VectorIcons.of(VectorIcons.Kind.DISCONNECT), ButtonVariant.DANGER);
 
@@ -124,8 +129,11 @@ public final class DeskAnywhereFrame extends JFrame {
             String.valueOf(HostServer.DEFAULT_TCP_PORT), "9500", 5, UiTheme.FONT_MONO);
     private final ModernTextField targetPinField = new ModernTextField("", "Nhập 6 số PIN", 9, UiTheme.FONT_MONO);
     private final JCheckBox clientViewOnlyCheck = new JCheckBox("Chỉ xem màn hình đối tác (không điều khiển chuột, phím)", false);
+    private final ModernButton quickPasteBtn = new ModernButton(
+            "Dán nhanh IP & PIN", VectorIcons.of(VectorIcons.Kind.PASTE), ButtonVariant.SECONDARY);
     private final ModernButton connectBtn = new ModernButton(
             "Kết nối ngay", VectorIcons.of(VectorIcons.Kind.CONNECT), ButtonVariant.PRIMARY);
+    private boolean parsingPasteInProgress = false;
 
     private ClientSession activeClientSession;
     private RemoteSessionFrame activeSessionFrame;
@@ -625,9 +633,8 @@ public final class DeskAnywhereFrame extends JFrame {
         JPanel controls = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         controls.setOpaque(false);
 
-        ModernButton copyBtn = new ModernButton("Sao chép", VectorIcons.of(VectorIcons.Kind.COPY), ButtonVariant.SECONDARY);
-        copyBtn.addActionListener(e -> copyHostCredentials());
-        controls.add(copyBtn);
+        copyHostBtn.addActionListener(e -> copyHostCredentials());
+        controls.add(copyHostBtn);
 
         ModernButton newPinBtn = new ModernButton("Đổi PIN", VectorIcons.of(VectorIcons.Kind.REFRESH), ButtonVariant.SECONDARY);
         newPinBtn.addActionListener(e -> {
@@ -659,7 +666,7 @@ public final class DeskAnywhereFrame extends JFrame {
         JLabel title = new JLabel("Điều khiển máy tính khác");
         title.setFont(UiTheme.FONT_SECTION);
         title.setForeground(UiTheme.TEXT_PRIMARY);
-        JLabel hint = new JLabel("Nhập IP mạng LAN hoặc Mã xuyên mạng (.lhr.life) và mật khẩu PIN");
+        JLabel hint = new JLabel("Nhập địa chỉ & PIN hoặc bấm Dán nhanh");
         hint.setFont(UiTheme.FONT_SMALL);
         hint.setForeground(UiTheme.TEXT_SECONDARY);
         titles.add(title);
@@ -706,6 +713,7 @@ public final class DeskAnywhereFrame extends JFrame {
         gbc.gridy = 1;
         gbc.gridx = 0;
         gbc.insets = new Insets(0, 0, 14, 10);
+        installAutoSplitPasteListener();
         form.add(targetIpField, gbc);
 
         gbc.gridx = 1;
@@ -726,8 +734,12 @@ public final class DeskAnywhereFrame extends JFrame {
 
         card.add(form, BorderLayout.CENTER);
 
-        JPanel actions = new JPanel(new BorderLayout());
+        JPanel actions = new JPanel(new BorderLayout(10, 0));
         actions.setOpaque(false);
+        quickPasteBtn.setToolTipText("Tự động tách và điền Địa chỉ IP / Mã xuyên mạng, Cổng và Mật khẩu PIN từ nội dung bạn vừa Copy");
+        quickPasteBtn.addActionListener(e -> pasteCredentialsFromClipboard());
+        actions.add(quickPasteBtn, BorderLayout.WEST);
+
         connectBtn.addActionListener(e -> initiateClientConnection());
         actions.add(connectBtn, BorderLayout.CENTER);
 
@@ -1042,7 +1054,9 @@ public final class DeskAnywhereFrame extends JFrame {
         if (hostServer != null) {
             targetPinField.setText(hostServer.getSecurityPin());
         }
-        clientViewOnlyCheck.setSelected(true);
+        // Keep Full Control unchecked from View-Only so future 2-machine connections are never stuck in View-Only!
+        // (1-machine loopback automatically pauses cursor forwarding via F9 toggle on connect.)
+        clientViewOnlyCheck.setSelected(false);
         initiateClientConnection();
     }
 
@@ -1053,6 +1067,7 @@ public final class DeskAnywhereFrame extends JFrame {
         InternetTunnelService tunnel = hostServer.getInternetTunnel();
         if (tunnel.isActive() || !tunnel.getCurrentDomain().isBlank()) {
             tunnel.stop();
+            hostServer.notifyTunnelChanged();
             internetDomainField.setText("");
             toggleInternetBtn.setText("Bật xuyên mạng");
             toggleInternetBtn.setVariant(ButtonVariant.ACCENT);
@@ -1080,13 +1095,14 @@ public final class DeskAnywhereFrame extends JFrame {
 
             @Override
             public void onTunnelActive(String publicDomain, String httpsUrl) {
+                hostServer.notifyTunnelChanged();
                 SwingUtilities.invokeLater(() -> {
                     internetDomainField.setText(publicDomain);
                     toggleInternetBtn.setEnabled(true);
                     toggleInternetBtn.setText("Tắt xuyên mạng");
                     toggleInternetBtn.setVariant(ButtonVariant.DANGER);
                     auditLog.log("Xuyên mạng", publicDomain,
-                            "Đã bật kết nối xuyên 2 mạng khác nhau — Gửi mã " + publicDomain + " và PIN cho máy kia");
+                            "Đã bật kết nối xuyên 2 mạng khác nhau — Bấm Sao chép gửi cho máy kia");
                     if (mobileQrPanel != null) {
                         mobileQrPanel.refreshQrAndState();
                     }
@@ -1095,6 +1111,7 @@ public final class DeskAnywhereFrame extends JFrame {
 
             @Override
             public void onTunnelError(String reason) {
+                hostServer.notifyTunnelChanged();
                 SwingUtilities.invokeLater(() -> {
                     internetDomainField.setText("");
                     toggleInternetBtn.setEnabled(true);
@@ -1109,6 +1126,7 @@ public final class DeskAnywhereFrame extends JFrame {
 
             @Override
             public void onTunnelStopped() {
+                hostServer.notifyTunnelChanged();
                 SwingUtilities.invokeLater(() -> {
                     internetDomainField.setText("");
                     toggleInternetBtn.setEnabled(true);
@@ -1137,29 +1155,190 @@ public final class DeskAnywhereFrame extends JFrame {
         }
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(summary), null);
         auditLog.log("Sao chép", "Clipboard", "Đã sao chép: " + summary);
-        JOptionPane.showMessageDialog(this, "Đã sao chép thông tin kết nối:\n" + summary,
-                "Đã sao chép", JOptionPane.INFORMATION_MESSAGE);
+        flashButtonFeedback(copyHostBtn, "Đã sao chép!", "Sao chép");
+    }
+
+    private void installAutoSplitPasteListener() {
+        targetIpField.getDocument().addDocumentListener(new DocumentListener() {
+            private void checkMultiFieldPaste() {
+                if (parsingPasteInProgress) {
+                    return;
+                }
+                String txt = targetIpField.getText();
+                if (txt != null && (txt.contains("|") || txt.contains("Mã PIN") || txt.contains("?pin=")
+                        || txt.contains("Mã xuyên mạng") || txt.contains("IP:"))) {
+                    SwingUtilities.invokeLater(() -> parseAndFillConnectionFields(txt));
+                }
+            }
+
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                checkMultiFieldPaste();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+            }
+        });
+    }
+
+    private void pasteCredentialsFromClipboard() {
+        try {
+            Object clipObj = Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
+            String raw = (clipObj instanceof String s) ? s.trim() : "";
+            if (raw.isEmpty()) {
+                JOptionPane.showMessageDialog(this,
+                        "Bộ nhớ tạm (Clipboard) đang trống.\nHãy bấm nút \"Sao chép\" trên máy kia hoặc Copy tin nhắn chứa IP / Mã xuyên mạng và PIN trước.",
+                        "Chưa có nội dung Copy", JOptionPane.INFORMATION_MESSAGE);
+                return;
+            }
+            boolean parsedAny = parseAndFillConnectionFields(raw);
+            if (!parsedAny) {
+                JOptionPane.showMessageDialog(this,
+                        "Không tìm thấy Địa chỉ IP, Mã xuyên mạng hoặc Mã PIN 6 số hợp lệ trong nội dung vừa Copy:\n\""
+                                + (raw.length() > 90 ? raw.substring(0, 90) + "..." : raw) + "\"",
+                        "Không nhận diện được", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            clientViewOnlyCheck.setSelected(false);
+            flashButtonFeedback(quickPasteBtn, "Đã dán xong!", "Dán nhanh IP & PIN");
+            if (!targetIpField.getText().isBlank() && targetPinField.getText().trim().length() == 6) {
+                connectBtn.requestFocusInWindow();
+            } else if (!targetIpField.getText().isBlank()) {
+                targetPinField.requestFocusInWindow();
+            }
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this,
+                    "Không đọc được văn bản từ Clipboard. Hãy kiểm tra lại nội dung vừa Copy.",
+                    "Lỗi dán nhanh", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    public boolean parseAndFillConnectionFields(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        parsingPasteInProgress = true;
+        try {
+            String working = raw.trim();
+            String foundHost = null;
+            String foundPort = null;
+            String foundPin = null;
+
+            // 1. Check explicitly labeled PIN (?pin=123456 or PIN: 123 456)
+            java.util.regex.Matcher explicitPin = java.util.regex.Pattern
+                    .compile("(?i)(?:\\?pin=|mã\\s*pin\\s*[:=]?|pin\\s*[:=])\\s*(\\d{3}\\s*\\d{3})")
+                    .matcher(working);
+            if (explicitPin.find()) {
+                foundPin = explicitPin.group(1).replaceAll("\\s+", "");
+            }
+
+            // 2. Check Cross-Network tunnel domain
+            java.util.regex.Matcher tunnelMatcher = java.util.regex.Pattern
+                    .compile("([a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.(?:pinggy-free\\.link|pinggy\\.link|free\\.pinggy\\.net|serveousercontent\\.com|serveo\\.net|lhr\\.life|localhost\\.run|trycloudflare\\.com|ngrok[a-zA-Z0-9.-]*))")
+                    .matcher(working);
+            if (tunnelMatcher.find()) {
+                foundHost = tunnelMatcher.group(1);
+                working = working.replace(tunnelMatcher.group(0), " ");
+            } else {
+                // 3. Check IPv4 address with optional :port
+                java.util.regex.Matcher ipMatcher = java.util.regex.Pattern
+                        .compile("((?:\\d{1,3}\\.){3}\\d{1,3})(?::(\\d{2,5}))?")
+                        .matcher(working);
+                if (ipMatcher.find()) {
+                    foundHost = ipMatcher.group(1);
+                    if (ipMatcher.group(2) != null) {
+                        int p = Integer.parseInt(ipMatcher.group(2));
+                        if (p != 8080) {
+                            foundPort = String.valueOf(p);
+                        }
+                    }
+                    working = working.replace(ipMatcher.group(0), " ");
+                }
+            }
+
+            // 4. Check explicitly labeled TCP port (e.g. "Cổng: 9500")
+            java.util.regex.Matcher portMatcher = java.util.regex.Pattern
+                    .compile("(?i)(?:cổng|cong|port)\\s*[:=]?\\s*(\\d{2,5})")
+                    .matcher(working);
+            if (portMatcher.find()) {
+                foundPort = portMatcher.group(1);
+                working = working.replace(portMatcher.group(0), " ");
+            }
+
+            // 5. If PIN was not explicitly labeled, find standalone 6-digit PIN in remaining text
+            if (foundPin == null) {
+                java.util.regex.Matcher freePin = java.util.regex.Pattern
+                        .compile("(?<!\\d)(\\d{3}\\s?\\d{3})(?!\\d)")
+                        .matcher(working);
+                if (freePin.find()) {
+                    foundPin = freePin.group(1).replaceAll("\\s+", "");
+                }
+            }
+
+            boolean applied = false;
+            if (foundHost != null && !foundHost.isBlank()) {
+                targetIpField.setText(foundHost);
+                applied = true;
+            }
+            if (foundPort != null && !foundPort.isBlank()) {
+                targetPortField.setText(foundPort);
+                applied = true;
+            }
+            if (foundPin != null && foundPin.length() == 6) {
+                targetPinField.setText(foundPin);
+                applied = true;
+            }
+            return applied;
+        } finally {
+            parsingPasteInProgress = false;
+        }
+    }
+
+    private static void flashButtonFeedback(ModernButton btn, String tempText, String normalText) {
+        btn.setText(tempText);
+        Timer restore = new Timer(1800, e -> btn.setText(normalText));
+        restore.setRepeats(false);
+        restore.start();
     }
 
     private void triggerLanScan() {
-        lanScanStatusLabel.setText("Đang tìm các máy tính mở DeskAnywhere trong mạng Wi-Fi / LAN...");
-        LanDiscoveryService.scanLanAsync(700, hosts -> SwingUtilities.invokeLater(() -> {
+        lanScanStatusLabel.setText("Đang tìm các máy tính mở DeskAnywhere quanh đây (quét cả LAN & cùng Wi-Fi)...");
+        LanDiscoveryService.scanLanAsync(850, hosts -> SwingUtilities.invokeLater(() -> {
             discoveredHosts.clear();
             discoveredHosts.addAll(hosts);
             lanTableModel.setRowCount(0);
+
+            String localHostName = NetworkUtils.getLocalHostName();
+            List<String> myIps = NetworkUtils.discoverLocalIpv4Addresses();
+            int otherMachines = 0;
+
             for (HostInfo h : hosts) {
+                boolean isSelf = h.hostName().equalsIgnoreCase(localHostName)
+                        && (myIps.contains(h.ipAddress()) || "127.0.0.1".equals(h.ipAddress()));
+                if (!isSelf) {
+                    otherMachines++;
+                }
+                String displayName = isSelf ? (h.hostName() + " (Máy của bạn)") : h.hostName();
+                String latencyText = h.latencyMs() > 0 ? (h.latencyMs() + " ms") : "Cùng Wi-Fi";
                 lanTableModel.addRow(new Object[]{
-                        h.hostName(),
+                        displayName,
                         h.endpointLabel(),
                         h.resolutionLabel(),
                         h.defaultPermission().getDisplayName(),
-                        h.latencyMs() + " ms"
+                        latencyText
                 });
             }
-            if (hosts.isEmpty()) {
-                lanScanStatusLabel.setText("Chưa tìm thấy máy nào khác. Hãy đảm bảo máy đối tác đã mở DeskAnywhere chung Wi-Fi.");
+            if (otherMachines > 0) {
+                lanScanStatusLabel.setText("Tìm thấy " + otherMachines + " máy tính xung quanh — Nhấp đúp vào tên máy đối tác để kết nối ngay");
+            } else if (!hosts.isEmpty()) {
+                lanScanStatusLabel.setText("Hiện chỉ thấy máy của bạn. Hãy mở bản DeskAnywhere mới trên máy kia rồi bấm 'Quét lại ngay'");
             } else {
-                lanScanStatusLabel.setText("Tìm thấy " + hosts.size() + " máy tính — Nhấp đúp vào tên máy để kết nối ngay");
+                lanScanStatusLabel.setText("Chưa tìm thấy máy nào khác. Hãy mở DeskAnywhere trên máy đối tác rồi bấm 'Quét lại ngay'.");
             }
         }));
     }
@@ -1170,12 +1349,30 @@ public final class DeskAnywhereFrame extends JFrame {
             return;
         }
         HostInfo info = discoveredHosts.get(row);
+        if (info.tcpPort() <= 0) {
+            JOptionPane.showMessageDialog(this,
+                    "Đã tìm thấy máy \"" + info.hostName() + "\" (" + info.ipAddress() + ") đang dùng chung Wi-Fi với bạn!\n\n"
+                            + "Tuy nhiên bộ phát Wi-Fi công cộng này đang chặn kết nối LAN trực tiếp giữa 2 máy (AP Isolation).\n"
+                            + "Cách kết nối ngay:\n"
+                            + "1. Trên máy \"" + info.hostName() + "\", bấm nút \"Bật xuyên mạng\".\n"
+                            + "2. Bấm \"Quét lại ngay\" tại đây (hoặc bấm \"Sao chép\" gửi qua rồi bấm \"Dán nhanh IP & PIN\").",
+                    "Wi-Fi công cộng đang chặn LAN trực tiếp",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
         targetIpField.setText(info.ipAddress());
-        targetPortField.setText(String.valueOf(info.tcpPort()));
+        if (info.tcpPort() != 443) {
+            targetPortField.setText(String.valueOf(info.tcpPort()));
+        }
+        clientViewOnlyCheck.setSelected(false);
+
         if (hostServer != null && hostServer.isRunning()
                 && info.tcpPort() == hostServer.getListenPort()
                 && (info.ipAddress().equals(displayIpLabel.getText()) || "127.0.0.1".equals(info.ipAddress()))) {
             targetPinField.setText(hostServer.getSecurityPin());
+        } else {
+            targetPinField.setText("");
         }
         selectNav(VIEW_OVERVIEW);
         targetPinField.requestFocusInWindow();
@@ -1189,28 +1386,18 @@ public final class DeskAnywhereFrame extends JFrame {
             return;
         }
 
+        String rawHostInput = targetIpField.getText().trim();
+        if (rawHostInput.contains("|") || rawHostInput.contains("Mã PIN") || rawHostInput.contains("?pin=")
+                || rawHostInput.contains("Mã xuyên mạng") || rawHostInput.contains("IP:")) {
+            parseAndFillConnectionFields(rawHostInput);
+        }
+
         String hostIp = targetIpField.getText().trim();
         String portStr = targetPortField.getText().trim();
         String pin = targetPinField.getText().trim();
 
-        // Smart parser if user pasted full copied summary like "Mã xuyên mạng: xxxx.app.lhr.life | Mã PIN: 123456"
-        if (hostIp.contains("|") || hostIp.contains("Mã PIN:") || hostIp.contains("?pin=")) {
-            java.util.regex.Matcher pinM = java.util.regex.Pattern.compile("(\\d{6})").matcher(hostIp);
-            if (pin.isEmpty() && pinM.find()) {
-                pin = pinM.group(1);
-                targetPinField.setText(pin);
-            }
-            java.util.regex.Matcher domM = java.util.regex.Pattern
-                    .compile("([a-zA-Z0-9.-]+\\.(?:serveousercontent\\.com|serveo\\.net|lhr\\.life|trycloudflare\\.com|pinggy[a-zA-Z0-9.-]*|ngrok[a-zA-Z0-9.-]*))")
-                    .matcher(hostIp);
-            if (domM.find()) {
-                hostIp = domM.group(1);
-                targetIpField.setText(hostIp);
-            }
-        }
-
         if (hostIp.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "Vui lòng nhập địa chỉ IP hoặc Mã xuyên mạng của máy đối tác.", "Thiếu địa chỉ", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(this, "Vui lòng nhập địa chỉ IP hoặc Mã xuyên mạng của máy đối tác (hoặc bấm \"Dán nhanh IP & PIN\").", "Thiếu địa chỉ", JOptionPane.WARNING_MESSAGE);
             return;
         }
         int port = HostServer.DEFAULT_TCP_PORT;
@@ -1242,9 +1429,14 @@ public final class DeskAnywhereFrame extends JFrame {
                                 connectBtn.setText("Kết nối ngay");
                                 connectBtn.setEnabled(true);
                             });
-                            if (("127.0.0.1".equals(remoteIp) || "localhost".equalsIgnoreCase(remoteIp) || remoteIp.equals(displayIpLabel.getText()))
-                                    && hostServer != null && hostServer.isRunning() && tcpPort == hostServer.getListenPort()
-                                    && grantedMode == PermissionMode.FULL_CONTROL) {
+                            boolean isSelfLoopback = !ClientSession.isInternetTunnelAddress(remoteIp)
+                                    && hostServer != null && hostServer.isRunning()
+                                    && tcpPort == hostServer.getListenPort()
+                                    && ("127.0.0.1".equals(remoteIp)
+                                            || "localhost".equalsIgnoreCase(remoteIp)
+                                            || (remoteIp.equals(displayIpLabel.getText())
+                                                    && remoteHostName.equalsIgnoreCase(NetworkUtils.getLocalHostName())));
+                            if (isSelfLoopback && grantedMode == PermissionMode.FULL_CONTROL) {
                                 activeSessionFrame.setInputPaused(true);
                             }
                             activeSessionFrame.setVisible(true);

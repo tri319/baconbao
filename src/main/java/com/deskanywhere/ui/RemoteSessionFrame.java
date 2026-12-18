@@ -341,6 +341,7 @@ public final class RemoteSessionFrame extends JFrame {
                 newMode.canControlInput() ? UiTheme.ACCENT : UiTheme.STATUS_STANDBY
         );
         drawerPanel.appendSystemNotice("Máy chủ đổi quyền phiên sang: " + newMode.getDisplayName());
+        canvasView.repaint();
     }
 
     public void onChatArrived(String sender, String message, long timestamp) {

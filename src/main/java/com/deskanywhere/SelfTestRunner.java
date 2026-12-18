@@ -256,7 +256,7 @@ public final class SelfTestRunner {
         int testTcpPort = 19540;
         int testMobilePort = 18085;
         server.setMobileWebPort(testMobilePort);
-        server.setPermissionMode(PermissionMode.VIEW_ONLY);
+        server.setPermissionMode(PermissionMode.FULL_CONTROL);
         server.start(testTcpPort);
 
         try {
@@ -613,9 +613,14 @@ public final class SelfTestRunner {
                 }
             }, null);
 
-            crossNetworkClient.connectAsync(targetTunnelHost, 443, server.getSecurityPin(), true);
+            crossNetworkClient.connectAsync(targetTunnelHost, 443, server.getSecurityPin(), false);
             assertCondition(wsDesktopConnLatch.await(12, TimeUnit.SECONDS),
                     "Cross-network Desktop WebSocket client failed to connect to " + targetTunnelHost);
+            assertCondition(crossNetworkClient.getPermissionMode() == PermissionMode.FULL_CONTROL,
+                    "Cross-network Desktop client did NOT receive FULL_CONTROL! Got: " + crossNetworkClient.getPermissionMode());
+            assertCondition(server.getPermissionMode() == PermissionMode.FULL_CONTROL,
+                    "HostServer defaultPermission was erroneously mutated to " + server.getPermissionMode());
+            crossNetworkClient.sendMouseMove(32768, 32768);
             assertCondition(wsDesktopFrameLatch.await(12, TimeUnit.SECONDS),
                     "Cross-network Desktop WebSocket client did not receive SCREEN_TILE frames");
             crossNetworkClient.disconnect();
@@ -638,6 +643,14 @@ public final class SelfTestRunner {
                 frame = new com.deskanywhere.ui.DeskAnywhereFrame(false);
                 frame.setSize(1240, 760);
                 frame.addNotify();
+
+                // Verify Quick-Paste smart parser handles tunnel domains containing digits + spaced 6-digit PIN
+                boolean p1 = frame.parseAndFillConnectionFields(
+                        "Mã xuyên mạng: 392817ab-14-161-44-125.run.pinggy-free.link | Mã PIN: 487 798");
+                assertCondition(p1, "Quick-paste parser failed on cross-network string");
+                boolean p2 = frame.parseAndFillConnectionFields(
+                        "IP: 172.16.130.154 | Cổng: 9500 | Mã PIN: 654321");
+                assertCondition(p2, "Quick-paste parser failed on LAN string");
 
                 paintFrameView(frame, "OVERVIEW", outputPng);
                 Path mobilePng = outputPng.resolveSibling("friendly_mobile_qr.png");

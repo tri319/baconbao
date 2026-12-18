@@ -30,8 +30,12 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Locale;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Remote Controller session (Client - Máy điều khiển).
@@ -64,10 +68,13 @@ public final class ClientSession {
     private final ScreenTileReceiver tileReceiver;
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final Object writeLock = new Object();
+    private final BlockingQueue<Runnable> controlQueue = new LinkedBlockingQueue<>(512);
+    private final AtomicReference<int[]> pendingMouseMove = new AtomicReference<>();
 
     private volatile Closeable activeTransport;
     private volatile DataOutputStream outStream;
     private volatile FileTransferEngine fileEngine;
+    private volatile Thread controlDispatchThread;
     private volatile PermissionMode permissionMode = PermissionMode.FULL_CONTROL;
     private volatile String remoteHostName = "";
     private volatile String remoteEndpoint = "";
@@ -398,7 +405,10 @@ public final class ClientSession {
         this.remoteScreenH = Math.max(1, screenH);
         this.permissionMode = granted;
         this.fileEngine = new FileTransferEngine(this::sendFrame, transferObserver);
+        this.controlQueue.clear();
+        this.pendingMouseMove.set(null);
         this.connected.set(true);
+        startControlDispatcher();
 
         if (localUdpPort > 0 && srvUdpPort > 0) {
             tileReceiver.sendUdpReadyPunch(hostIpOrDomain, srvUdpPort);
@@ -527,27 +537,75 @@ public final class ClientSession {
         }
     }
 
+    private void startControlDispatcher() {
+        Thread dispatcher = new Thread(() -> {
+            while (connected.get()) {
+                try {
+                    flushPendingMouseMoveSync();
+                    Runnable task = controlQueue.poll(12, TimeUnit.MILLISECONDS);
+                    if (task != null) {
+                        flushPendingMouseMoveSync();
+                        task.run();
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (Exception ignored) {
+                }
+            }
+        }, "DeskAnywhere-Client-ControlDispatcher");
+        dispatcher.setDaemon(true);
+        dispatcher.setPriority(Thread.NORM_PRIORITY + 1);
+        this.controlDispatchThread = dispatcher;
+        dispatcher.start();
+    }
+
+    private void flushPendingMouseMoveSync() {
+        int[] coords = pendingMouseMove.getAndSet(null);
+        if (coords != null && connected.get() && permissionMode.canControlInput()) {
+            try {
+                sendFrame(PacketType.MOUSE_MOVE, out -> {
+                    out.writeInt(coords[0]);
+                    out.writeInt(coords[1]);
+                });
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void enqueueControlPacket(PacketType type, TcpFrame.PayloadWriter writer) {
+        if (!connected.get()) {
+            return;
+        }
+        controlQueue.offer(() -> {
+            try {
+                sendFrame(type, writer);
+            } catch (IOException ignored) {
+            }
+        });
+    }
+
     public void sendMouseMove(int normX, int normY) {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
         long now = System.nanoTime();
-        // Throttle move packets to ~165 Hz (6 ms) for silky-smooth cursor responsiveness
         if (now - lastMouseMoveSentNs < 6_000_000L) {
             return;
         }
         lastMouseMoveSentNs = now;
-        sendAsync(PacketType.MOUSE_MOVE, out -> {
-            out.writeInt(normX);
-            out.writeInt(normY);
-        });
+        pendingMouseMove.set(new int[]{normX, normY});
+        // Wake controlQueue.poll immediately if idle so cross-network mouse latency stays minimal
+        if (controlQueue.isEmpty()) {
+            controlQueue.offer(() -> { });
+        }
     }
 
     public void sendMouseButton(byte button, boolean pressed, int normX, int normY) {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        sendAsync(PacketType.MOUSE_BUTTON, out -> {
+        enqueueControlPacket(PacketType.MOUSE_BUTTON, out -> {
             out.writeByte(button);
             out.writeBoolean(pressed);
             out.writeInt(normX);
@@ -559,14 +617,14 @@ public final class ClientSession {
         if (!connected.get() || !permissionMode.canControlInput() || wheelRotation == 0) {
             return;
         }
-        sendAsync(PacketType.MOUSE_WHEEL, out -> out.writeInt(wheelRotation));
+        enqueueControlPacket(PacketType.MOUSE_WHEEL, out -> out.writeInt(wheelRotation));
     }
 
     public void sendKeyEvent(int keyCode, boolean pressed) {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        sendAsync(PacketType.KEY_EVENT, out -> {
+        enqueueControlPacket(PacketType.KEY_EVENT, out -> {
             out.writeInt(keyCode);
             out.writeBoolean(pressed);
         });
@@ -576,14 +634,14 @@ public final class ClientSession {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        sendAsync(PacketType.SYSTEM_SHORTCUT, out -> out.writeByte(shortcutId));
+        enqueueControlPacket(PacketType.SYSTEM_SHORTCUT, out -> out.writeByte(shortcutId));
     }
 
     public void sendStreamConfig(int qualityPercent, int targetFps, boolean dirtyOnly, boolean forceKeyframe) {
         if (!connected.get()) {
             return;
         }
-        sendAsync(PacketType.STREAM_CONFIG, out -> {
+        enqueueControlPacket(PacketType.STREAM_CONFIG, out -> {
             out.writeInt(qualityPercent);
             out.writeInt(targetFps);
             out.writeBoolean(dirtyOnly);
@@ -597,7 +655,7 @@ public final class ClientSession {
         }
         String sender = NetworkUtils.getLocalHostName() + " (Điều khiển)";
         long now = System.currentTimeMillis();
-        sendAsync(PacketType.CHAT_MESSAGE, out -> {
+        enqueueControlPacket(PacketType.CHAT_MESSAGE, out -> {
             out.writeUTF(sender);
             out.writeUTF(text.trim());
             out.writeLong(now);
@@ -611,7 +669,7 @@ public final class ClientSession {
         try {
             Object data = Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
             if (data instanceof String text && !text.isBlank()) {
-                sendAsync(PacketType.CLIPBOARD_TEXT, out -> out.writeUTF(text));
+                enqueueControlPacket(PacketType.CLIPBOARD_TEXT, out -> out.writeUTF(text));
                 auditLog.log("Clipboard", remoteEndpoint, "Đã gửi nội dung Copy (" + text.length() + " ký tự)");
             }
         } catch (Exception ignored) {
@@ -638,6 +696,13 @@ public final class ClientSession {
 
     private void teardownInternal(String reason) {
         boolean wasConnected = connected.getAndSet(false);
+        pendingMouseMove.set(null);
+        controlQueue.clear();
+        Thread disp = this.controlDispatchThread;
+        this.controlDispatchThread = null;
+        if (disp != null) {
+            disp.interrupt();
+        }
         tileReceiver.stop();
         if (fileEngine != null) {
             fileEngine.shutdown();
