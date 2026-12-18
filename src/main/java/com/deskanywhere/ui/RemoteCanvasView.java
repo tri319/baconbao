@@ -53,7 +53,7 @@ public final class RemoteCanvasView extends JPanel {
 
     public void updateFrame(BufferedImage frame) {
         this.latestFrame = frame;
-        repaint();
+        repaint(6L);
     }
 
     public void setFitToWindow(boolean fit) {

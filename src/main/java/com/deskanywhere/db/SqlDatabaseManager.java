@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -361,11 +362,20 @@ public final class SqlDatabaseManager {
         return -1L;
     }
 
+    private void submitDbTask(Runnable task) {
+        if (!dbWorker.isShutdown()) {
+            try {
+                dbWorker.execute(task);
+            } catch (RejectedExecutionException ignored) {
+            }
+        }
+    }
+
     public void updateSessionModeAsync(long sessionId, PermissionMode newMode) {
         if (!isOnline() || sessionId <= 0 || newMode == null) {
             return;
         }
-        dbWorker.execute(() -> {
+        submitDbTask(() -> {
             String sql = "UPDATE dbo.RemoteSessions SET ModeCode = ? WHERE SessionId = ?";
             try (Connection conn = openConnection(config.getDatabaseName());
                  PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -381,7 +391,7 @@ public final class SqlDatabaseManager {
         if (!isOnline() || sessionId <= 0) {
             return;
         }
-        dbWorker.execute(() -> {
+        submitDbTask(() -> {
             String sql = """
                     UPDATE dbo.RemoteSessions
                     SET EndedAt = SYSDATETIME(), TotalBytesStreamed = ?, DisconnectReason = ?
@@ -402,7 +412,7 @@ public final class SqlDatabaseManager {
         if (!isOnline() || sessionId <= 0 || senderDeviceId <= 0 || content == null || content.isBlank()) {
             return;
         }
-        dbWorker.execute(() -> {
+        submitDbTask(() -> {
             String sql = "INSERT INTO dbo.SessionMessages (SessionId, SenderDeviceId, MessageContent) VALUES (?, ?, ?)";
             try (Connection conn = openConnection(config.getDatabaseName());
                  PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -425,7 +435,7 @@ public final class SqlDatabaseManager {
         if (!isOnline() || sessionId <= 0 || senderDeviceId <= 0) {
             return;
         }
-        dbWorker.execute(() -> {
+        submitDbTask(() -> {
             String sql = """
                     INSERT INTO dbo.FileTransfers
                         (SessionId, SenderDeviceId, FileName, FileSizeBytes, Sha256Hash, IntegrityVerified)
@@ -452,7 +462,7 @@ public final class SqlDatabaseManager {
         if (!isOnline()) {
             return;
         }
-        dbWorker.execute(() -> {
+        submitDbTask(() -> {
             String sql = "INSERT INTO dbo.SystemAuditLogs (SessionId, EventCategory, PeerEndpoint, EventDetail) VALUES (?, ?, ?, ?)";
             try (Connection conn = openConnection(config.getDatabaseName());
                  PreparedStatement ps = conn.prepareStatement(sql)) {

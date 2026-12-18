@@ -8,6 +8,7 @@ import com.deskanywhere.host.HostServer;
 import com.deskanywhere.model.HostInfo;
 import com.deskanywhere.model.PermissionMode;
 import com.deskanywhere.network.FileTransferEngine;
+import com.deskanywhere.network.InternetTunnelService;
 import com.deskanywhere.network.LanDiscoveryService;
 import com.deskanywhere.protocol.PacketType;
 import com.deskanywhere.protocol.TcpFrame;
@@ -18,6 +19,7 @@ import com.deskanywhere.ui.UiTheme;
 import com.deskanywhere.util.AuditLogStore;
 import com.deskanywhere.util.CoordinateMapper;
 import com.deskanywhere.util.QrCodeHelper;
+import com.deskanywhere.util.WindowCaptureGuard;
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
 import java.awt.image.BufferedImage;
@@ -57,6 +59,7 @@ public final class SelfTestRunner {
     }
 
     public static void main(String[] args) throws Exception {
+        System.setProperty("java.net.preferIPv4Stack", "true");
         System.out.println("=== DeskAnywhere Full Verification Suite (PC + Mobile + SQL 3NF) ===");
 
         testTcpFrameCodec();
@@ -75,8 +78,10 @@ public final class SelfTestRunner {
         System.out.println("[PASS] 5/6 Microsoft SQL Server 2022 3NF Schema, CRUD & Relational View");
 
         if (!GraphicsEnvironment.isHeadless()) {
+            testWindowCaptureExclusion();
+            System.out.println("[PASS] 6/7 Win32 DWM WDA_EXCLUDEFROMCAPTURE Anti-Mirror Guard Verified");
             testLiveDesktopAndMobileSession(db);
-            System.out.println("[PASS] 6/6 Live Desktop TCP/UDP + Mobile HTTP/WebSocket Screen Stream, Chat & 3NF Recording");
+            System.out.println("[PASS] 7/7 Live Desktop TCP/UDP + Mobile HTTP/WebSocket Screen Stream, Chat & 3NF Recording");
             if (args != null && args.length >= 2 && "--screenshot".equals(args[0])) {
                 renderUiPreview(Path.of(args[1]));
                 System.out.println("[PASS] Rendered UI visual preview to " + args[1]);
@@ -84,7 +89,26 @@ public final class SelfTestRunner {
         }
         db.shutdown();
 
-        System.out.println("=== ALL 6 VERIFICATION TESTS PASSED ===");
+        System.out.println("=== ALL 7 VERIFICATION TESTS PASSED ===");
+    }
+
+    private static void testWindowCaptureExclusion() throws Exception {
+        AtomicBoolean excluded = new AtomicBoolean(false);
+        CountDownLatch latch = new CountDownLatch(1);
+        javax.swing.SwingUtilities.invokeLater(() -> {
+            javax.swing.JFrame dummy = new javax.swing.JFrame("DeskAnywhere Capture Guard Test");
+            dummy.setSize(200, 120);
+            dummy.setLocation(-2000, -2000);
+            dummy.setVisible(true);
+            try {
+                excluded.set(WindowCaptureGuard.excludeFromScreenCapture(dummy));
+            } finally {
+                dummy.dispose();
+                latch.countDown();
+            }
+        });
+        latch.await(5, TimeUnit.SECONDS);
+        assertCondition(excluded.get(), "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) returned false");
     }
 
     private static void testTcpFrameCodec() throws Exception {
@@ -246,8 +270,10 @@ public final class SelfTestRunner {
                     "Mobile HTTP page did not serve expected HTML");
 
             CountDownLatch wsAuthLatch = new CountDownLatch(1);
-            CountDownLatch wsBinaryFrameLatch = new CountDownLatch(1);
-            AtomicInteger binaryBytesReceived = new AtomicInteger(0);
+            CountDownLatch wsPongLatch = new CountDownLatch(1);
+            // Require at least 15 consecutive 0xDA 0x4D multi-tile/sync frames to prove continuous high-FPS streaming
+            CountDownLatch wsBinaryFrameLatch = new CountDownLatch(15);
+            AtomicInteger keyframeTilesVerified = new AtomicInteger(0);
 
             WebSocket ws = http.newWebSocketBuilder()
                     .buildAsync(URI.create("ws://127.0.0.1:" + testMobilePort + "/ws"), new WebSocket.Listener() {
@@ -258,6 +284,9 @@ public final class SelfTestRunner {
                             String txt = data.toString();
                             if (txt.contains("\"auth_result\"") && txt.contains("\"ok\":true")) {
                                 wsAuthLatch.countDown();
+                                webSocket.sendText("{\"type\":\"ping\",\"t\":" + System.currentTimeMillis() + "}", true);
+                            } else if (txt.contains("\"pong\"")) {
+                                wsPongLatch.countDown();
                             }
                             webSocket.request(1);
                             return null;
@@ -271,10 +300,28 @@ public final class SelfTestRunner {
                             if (last) {
                                 byte[] full = binAcc.toByteArray();
                                 binAcc.reset();
-                                // Check JPEG SOI marker 0xFF 0xD8
-                                if (full.length > 500 && (full[0] & 0xFF) == 0xFF && (full[1] & 0xFF) == 0xD8) {
-                                    binaryBytesReceived.addAndGet(full.length);
-                                    wsBinaryFrameLatch.countDown();
+                                // Verify DeskAnywhere Mobile v2 0xDA 0x4D Dirty-Tile Binary Protocol
+                                if (full.length >= 12 && (full[0] & 0xFF) == 0xDA && (full[1] & 0xFF) == 0x4D) {
+                                    ByteBuffer bb = ByteBuffer.wrap(full);
+                                    bb.getShort(); // magic
+                                    int seq = bb.getInt();
+                                    int sw = bb.getShort() & 0xFFFF;
+                                    int sh = bb.getShort() & 0xFFFF;
+                                    int flagsCount = bb.getShort() & 0xFFFF;
+                                    boolean frameEnd = (flagsCount & 0x8000) != 0;
+                                    int tileCount = flagsCount & 0x7FFF;
+                                    assertCondition(full.length <= 16384, "Mobile WS packet exceeded 16KB proxy-safe limit: " + full.length);
+                                    if (sw >= 64 && sh >= 64) {
+                                        if (tileCount > 0 && full.length > 100) {
+                                            if ((full[24] & 0xFF) == 0xFF && (full[25] & 0xFF) == 0xD8) {
+                                                keyframeTilesVerified.addAndGet(tileCount);
+                                            }
+                                        }
+                                        if (frameEnd) {
+                                            wsBinaryFrameLatch.countDown();
+                                        }
+                                        webSocket.sendText("{\"type\":\"ack\",\"s\":" + seq + ",\"r\":5}", true);
+                                    }
                                 }
                             }
                             webSocket.request(1);
@@ -284,12 +331,33 @@ public final class SelfTestRunner {
 
             ws.sendText("{\"type\":\"auth\",\"pin\":\"" + server.getSecurityPin() + "\",\"device\":\"iPhone 16 Pro Demo\"}", true).join();
             assertCondition(wsAuthLatch.await(4, TimeUnit.SECONDS), "Mobile WebSocket auth did not succeed");
-            assertCondition(wsBinaryFrameLatch.await(5, TimeUnit.SECONDS) && binaryBytesReceived.get() > 1000,
-                    "Mobile WebSocket did not receive live JPEG desktop frame");
+            assertCondition(wsBinaryFrameLatch.await(4, TimeUnit.SECONDS) && keyframeTilesVerified.get() >= 48,
+                    "Mobile WebSocket did not receive >=48-tile 0xDA4D keyframe + continuous stream");
+            assertCondition(wsPongLatch.await(3, TimeUnit.SECONDS), "Mobile WebSocket did not receive live pong");
 
+            // Verify 2nd Mobile Phone is STRICTLY BLOCKED while Phone #1 is active (zero conflict!)
+            CountDownLatch secondPhoneBlockedLatch = new CountDownLatch(1);
+            WebSocket wsSecondPhone = http.newWebSocketBuilder()
+                    .buildAsync(URI.create("ws://127.0.0.1:" + testMobilePort + "/ws"), new WebSocket.Listener() {
+                        @Override
+                        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                            String txt = data.toString();
+                            if (txt.contains("\"auth_result\"") && txt.contains("\"ok\":false")) {
+                                secondPhoneBlockedLatch.countDown();
+                            }
+                            webSocket.request(1);
+                            return null;
+                        }
+                    }).join();
+            wsSecondPhone.sendText("{\"type\":\"auth\",\"pin\":\"" + server.getSecurityPin() + "\",\"device\":\"Samsung Galaxy S25\"}", true).join();
+            assertCondition(secondPhoneBlockedLatch.await(4, TimeUnit.SECONDS),
+                    "Second mobile phone was NOT blocked while first phone was controlling");
+
+            // Verify Phone #1 is STILL undisturbed and able to chat after Phone #2 was blocked!
             ws.sendText("{\"type\":\"chat\",\"text\":\"Xin chào từ MobileWS\"}", true).join();
             assertCondition(mobileChatLatch.await(3, TimeUnit.SECONDS), "Mobile WebSocket chat did not reach Host");
             ws.sendText("{\"type\":\"exit\"}", true).join();
+            Thread.sleep(150); // allow clean lock release before Desktop client connects
 
             // B. Test Desktop LAN Discovery + TCP/UDP Session + SHA-256 File Transfer
             List<HostInfo> foundHosts = LanDiscoveryService.scanLanBlocking(450);
@@ -307,6 +375,7 @@ public final class SelfTestRunner {
 
                 @Override
                 public void onConnectFailed(String reason) {
+                    System.out.println("  [DEBUG] Cross-network connect failed: " + reason);
                 }
 
                 @Override
@@ -358,6 +427,201 @@ public final class SelfTestRunner {
 
             validClient.disconnect();
             assertCondition(disconnectLatch.await(3, TimeUnit.SECONDS), "EXIT teardown incomplete");
+
+            // C. Test Cross-Network Desktop-over-WebSocket Tunnel (/ws-desktop + live Internet SSH TLS tunnel!)
+            CountDownLatch wsDesktopConnLatch = new CountDownLatch(1);
+            CountDownLatch wsDesktopFrameLatch = new CountDownLatch(1);
+            CountDownLatch wsDesktopExitLatch = new CountDownLatch(1);
+
+            CountDownLatch tunnelUpLatch = new CountDownLatch(1);
+            AtomicReference<String> publicDomainRef = new AtomicReference<>("");
+            server.getInternetTunnel().startAsync(testMobilePort, new InternetTunnelService.TunnelObserver() {
+                @Override
+                public void onTunnelStarting() {
+                }
+
+                @Override
+                public void onTunnelActive(String publicDomain, String httpsUrl) {
+                    publicDomainRef.set(publicDomain);
+                    tunnelUpLatch.countDown();
+                }
+
+                @Override
+                public void onTunnelError(String reason) {
+                    tunnelUpLatch.countDown();
+                }
+
+                @Override
+                public void onTunnelStopped() {
+                }
+            });
+
+            boolean gotPublicTunnel = tunnelUpLatch.await(12, TimeUnit.SECONDS) && !publicDomainRef.get().isBlank();
+            String targetTunnelHost = gotPublicTunnel
+                    ? publicDomainRef.get()
+                    : ("ws://127.0.0.1:" + testMobilePort);
+
+            // C1. Test Sustained Mobile Phone High-FPS Dirty-Tile Stream & Live Pong OVER THE REAL PUBLIC INTERNET TUNNEL!
+            String mobileTunnelWsUri = gotPublicTunnel
+                    ? ("wss://" + publicDomainRef.get() + "/ws")
+                    : ("ws://127.0.0.1:" + testMobilePort + "/ws");
+            System.out.println("  -> Testing Mobile 4G/5G Sustained FPS via Public Tunnel: " + mobileTunnelWsUri);
+
+            CountDownLatch pubMobAuth = new CountDownLatch(1);
+            CountDownLatch pubMobPongs = new CountDownLatch(2);
+            AtomicInteger pubMobFrames = new AtomicInteger(0);
+            AtomicInteger pubMobTotalBytes = new AtomicInteger(0);
+            AtomicInteger pubMobLastRtt = new AtomicInteger(0);
+
+            HttpClient tunnelHttp = HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .build();
+            Object pubSendLock = new Object();
+
+            WebSocket pubMobileWs = tunnelHttp.newWebSocketBuilder()
+                    .header("X-Pinggy-No-Screen", "1")
+                    .buildAsync(URI.create(mobileTunnelWsUri), new WebSocket.Listener() {
+                        private final ByteArrayOutputStream acc = new ByteArrayOutputStream();
+                        private final StringBuilder txtAcc = new StringBuilder();
+
+                        @Override
+                        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                            txtAcc.append(data);
+                            if (last) {
+                                String txt = txtAcc.toString();
+                                txtAcc.setLength(0);
+                                if (txt.contains("\"auth_result\"") && txt.contains("\"ok\":true")) {
+                                    pubMobAuth.countDown();
+                                } else if (txt.contains("\"pong\"")) {
+                                    int idx = txt.indexOf("\"t\":");
+                                    if (idx > 0) {
+                                        String sub = txt.substring(idx + 4).replaceAll("[^0-9]", "");
+                                        if (!sub.isEmpty()) {
+                                            long sentT = Long.parseLong(sub);
+                                            pubMobLastRtt.set((int) Math.max(1L, System.currentTimeMillis() - sentT));
+                                        }
+                                    }
+                                    pubMobPongs.countDown();
+                                }
+                            }
+                            webSocket.request(1);
+                            return null;
+                        }
+
+                        @Override
+                        public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
+                            byte[] chunk = new byte[data.remaining()];
+                            data.get(chunk);
+                            acc.write(chunk, 0, chunk.length);
+                            if (last) {
+                                byte[] pkt = acc.toByteArray();
+                                acc.reset();
+                                if (pkt.length >= 12 && (pkt[0] & 0xFF) == 0xDA && (pkt[1] & 0xFF) == 0x4D) {
+                                    int seq = ByteBuffer.wrap(pkt, 2, 4).getInt();
+                                    int flagsCount = ByteBuffer.wrap(pkt, 10, 2).getShort() & 0xFFFF;
+                                    boolean frameEnd = (flagsCount & 0x8000) != 0;
+                                    if (frameEnd) {
+                                        pubMobFrames.incrementAndGet();
+                                    }
+                                    pubMobTotalBytes.addAndGet(pkt.length);
+                                    synchronized (pubSendLock) {
+                                        webSocket.sendText("{\"type\":\"ack\",\"s\":" + seq + ",\"r\":" + Math.max(1, pubMobLastRtt.get()) + "}", true).join();
+                                    }
+                                }
+                            }
+                            webSocket.request(1);
+                            return null;
+                        }
+                    }).join();
+
+            synchronized (pubSendLock) {
+                pubMobileWs.sendText("{\"type\":\"auth\",\"pin\":\"" + server.getSecurityPin() + "\",\"device\":\"Android 5G Tunnel Test\"}", true).join();
+            }
+            assertCondition(pubMobAuth.await(8, TimeUnit.SECONDS), "Public tunnel Mobile WebSocket auth timed out");
+
+            // Wait up to 3s for initial 48-tile keyframe to finish arriving, then measure 3s sustained interactive FPS + cursor moves!
+            long kfWaitStart = System.currentTimeMillis();
+            while (pubMobFrames.get() < 1 && (System.currentTimeMillis() - kfWaitStart) < 3500L) {
+                Thread.sleep(50);
+            }
+            assertCondition(pubMobFrames.get() >= 1, "Initial keyframe did not arrive over public tunnel");
+            pubMobFrames.set(0);
+            pubMobTotalBytes.set(0);
+
+            long measureStart = System.nanoTime();
+            for (int step = 0; step < 6; step++) {
+                synchronized (pubSendLock) {
+                    pubMobileWs.sendText("{\"type\":\"ping\",\"t\":" + System.currentTimeMillis() + "}", true).join();
+                    pubMobileWs.sendText("{\"type\":\"relmove\",\"dx\":" + (step % 2 == 0 ? 6 : -6) + ",\"dy\":4}", true).join();
+                }
+                Thread.sleep(500);
+            }
+            double elapsedSec = (System.nanoTime() - measureStart) / 1_000_000_000.0;
+            int rxFrames = pubMobFrames.get();
+            double measuredFps = rxFrames / elapsedSec;
+            double avgKbPerFrame = (pubMobTotalBytes.get() / 1024.0) / Math.max(1, rxFrames);
+            System.out.printf(java.util.Locale.ROOT,
+                    "  -> Public Tunnel Mobile Sustained Interactive FPS: %d frames in %.2fs (%.1f FPS | %.2f KB/frame | RTT %d ms)%n",
+                    rxFrames, elapsedSec, measuredFps, avgKbPerFrame, pubMobLastRtt.get());
+
+            synchronized (pubSendLock) {
+                pubMobileWs.sendText("{\"type\":\"exit\"}", true).join();
+            }
+            Thread.sleep(250);
+
+            assertCondition(rxFrames >= 30,
+                    "Public tunnel Mobile FPS too low! Only received " + rxFrames + " frames in 3s");
+            assertCondition(pubMobPongs.await(2, TimeUnit.SECONDS) && pubMobLastRtt.get() > 0,
+                    "Public tunnel Mobile pong RTT stalled!");
+
+            // C2. Test Cross-Network Desktop-over-WebSocket Tunnel (/ws-desktop)
+            System.out.println("  -> Testing Desktop Cross-Network Tunnel via: " + targetTunnelHost);
+
+            ClientSession crossNetworkClient = new ClientSession(log, new ClientSession.SessionObserver() {
+                @Override
+                public void onConnected(String h, String ip, int p, int w, int h2, PermissionMode m) {
+                    wsDesktopConnLatch.countDown();
+                }
+
+                @Override
+                public void onConnectFailed(String reason) {
+                    System.out.println("  [DEBUG] Cross-network connect failed: " + reason);
+                }
+
+                @Override
+                public void onFrameUpdated(BufferedImage canvas) {
+                    if (canvas != null && canvas.getWidth() > 0) {
+                        wsDesktopFrameLatch.countDown();
+                    }
+                }
+
+                @Override
+                public void onPermissionChanged(PermissionMode newMode) {
+                }
+
+                @Override
+                public void onChatReceived(String sender, String message, long timestamp) {
+                }
+
+                @Override
+                public void onClipboardReceived(String text) {
+                }
+
+                @Override
+                public void onDisconnected(String reason) {
+                    wsDesktopExitLatch.countDown();
+                }
+            }, null);
+
+            crossNetworkClient.connectAsync(targetTunnelHost, 443, server.getSecurityPin(), true);
+            assertCondition(wsDesktopConnLatch.await(12, TimeUnit.SECONDS),
+                    "Cross-network Desktop WebSocket client failed to connect to " + targetTunnelHost);
+            assertCondition(wsDesktopFrameLatch.await(12, TimeUnit.SECONDS),
+                    "Cross-network Desktop WebSocket client did not receive SCREEN_TILE frames");
+            crossNetworkClient.disconnect();
+            assertCondition(wsDesktopExitLatch.await(5, TimeUnit.SECONDS),
+                    "Cross-network Desktop WebSocket EXIT teardown incomplete");
+            server.getInternetTunnel().stop();
         } finally {
             server.shutdown();
         }

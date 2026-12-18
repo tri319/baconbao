@@ -8,6 +8,7 @@ import com.deskanywhere.model.HostInfo;
 import com.deskanywhere.model.PermissionMode;
 import com.deskanywhere.model.StreamStats;
 import com.deskanywhere.network.FileTransferEngine;
+import com.deskanywhere.network.InternetTunnelService;
 import com.deskanywhere.network.LanDiscoveryService;
 import com.deskanywhere.ui.UiTheme.ButtonVariant;
 import com.deskanywhere.ui.UiTheme.ModernButton;
@@ -89,6 +90,10 @@ public final class DeskAnywhereFrame extends JFrame {
     private final StatusBadge cardHostBadge = new StatusBadge("Đang tắt", UiTheme.TEXT_MUTED);
     private final JLabel displayIpLabel = new JLabel();
     private final JLabel displayPinLabel = new JLabel();
+    private final ModernTextField internetDomainField = new ModernTextField(
+            "", "Nhấn \"Bật xuyên mạng\" nếu 2 máy khác Wi-Fi", 20, UiTheme.FONT_MONO);
+    private final ModernButton toggleInternetBtn = new ModernButton(
+            "Bật xuyên mạng", VectorIcons.of(VectorIcons.Kind.GLOBE), ButtonVariant.ACCENT);
     private final ModernTextField hostPortField = new ModernTextField(
             String.valueOf(HostServer.DEFAULT_TCP_PORT), "9500", 5, UiTheme.FONT_MONO);
     private final ModernButton toggleHostBtnOverview = new ModernButton(
@@ -106,9 +111,9 @@ public final class DeskAnywhereFrame extends JFrame {
             "Tốc độ cao — Cho mạng Wi-Fi yếu"
     });
     private final JComboBox<String> hostFpsCombo = new JComboBox<>(new String[]{
-            "20 hình/giây (Ổn định)",
-            "30 hình/giây (Rất mượt)",
-            "12 hình/giây (Tiết kiệm pin & mạng)"
+            "36 hình/giây (Mượt — Khuyên dùng)",
+            "60 hình/giây (Siêu mượt LAN)",
+            "20 hình/giây (Tiết kiệm mạng)"
     });
     private CollaborationDrawerPanel hostCollabPanel;
     private MobileQrPanel mobileQrPanel;
@@ -318,7 +323,8 @@ public final class DeskAnywhereFrame extends JFrame {
             auditLog.log("Lỗi hệ thống", "Robot", "Không thể khởi tạo điều khiển chuột/phím: " + ex.getMessage());
         }
 
-        mobileQrPanel = new MobileQrPanel(hostServer, this::startHostServer);
+        mobileQrPanel = new MobileQrPanel(hostServer, this::startHostServer, this::toggleInternetTunnel);
+        internetDomainField.setEditable(false);
 
         // Silently connect and persist all 3NF records into local Microsoft SQL Server in the background
         Thread dbInitThread = new Thread(() -> {
@@ -580,7 +586,18 @@ public final class DeskAnywhereFrame extends JFrame {
         credBox.add(displayPinLabel, gbc);
 
         midStack.add(credBox);
-        midStack.add(Box.createVerticalStrut(12));
+        midStack.add(Box.createVerticalStrut(10));
+
+        // Cross-network Internet address row (for 2 machines on 2 different networks / AP-isolated Wi-Fi)
+        JPanel internetRow = new JPanel(new BorderLayout(8, 0));
+        internetRow.setOpaque(false);
+        internetRow.setAlignmentX(LEFT_ALIGNMENT);
+        internetDomainField.setPreferredSize(new Dimension(220, 38));
+        internetRow.add(internetDomainField, BorderLayout.CENTER);
+        toggleInternetBtn.addActionListener(e -> toggleInternetTunnel());
+        internetRow.add(toggleInternetBtn, BorderLayout.EAST);
+        midStack.add(internetRow);
+        midStack.add(Box.createVerticalStrut(10));
 
         // Inline friendly permission selector right inside the Host card
         JPanel permLine = new JPanel(new BorderLayout(10, 0));
@@ -642,7 +659,7 @@ public final class DeskAnywhereFrame extends JFrame {
         JLabel title = new JLabel("Điều khiển máy tính khác");
         title.setFont(UiTheme.FONT_SECTION);
         title.setForeground(UiTheme.TEXT_PRIMARY);
-        JLabel hint = new JLabel("Nhập địa chỉ IP và mật khẩu PIN của máy đối tác");
+        JLabel hint = new JLabel("Nhập IP mạng LAN hoặc Mã xuyên mạng (.lhr.life) và mật khẩu PIN");
         hint.setFont(UiTheme.FONT_SMALL);
         hint.setForeground(UiTheme.TEXT_SECONDARY);
         titles.add(title);
@@ -666,7 +683,7 @@ public final class DeskAnywhereFrame extends JFrame {
         gbc.gridy = 0;
         gbc.weightx = 0.54;
         gbc.insets = new Insets(0, 0, 6, 10);
-        JLabel ipLbl = new JLabel("Địa chỉ IP đối tác");
+        JLabel ipLbl = new JLabel("IP LAN hoặc Mã xuyên mạng");
         ipLbl.setFont(UiTheme.FONT_SMALL);
         ipLbl.setForeground(UiTheme.TEXT_SECONDARY);
         form.add(ipLbl, gbc);
@@ -1009,9 +1026,9 @@ public final class DeskAnywhereFrame extends JFrame {
         };
         int fIdx = hostFpsCombo.getSelectedIndex();
         int fps = switch (fIdx) {
-            case 1 -> 30;
-            case 2 -> 12;
-            default -> 20;
+            case 1 -> 60;
+            case 2 -> 20;
+            default -> 36;
         };
         hostServer.configureStreamer(quality, fps, dirtyTilesCheck.isSelected(), true);
     }
@@ -1029,13 +1046,95 @@ public final class DeskAnywhereFrame extends JFrame {
         initiateClientConnection();
     }
 
+    private void toggleInternetTunnel() {
+        if (hostServer == null) {
+            return;
+        }
+        InternetTunnelService tunnel = hostServer.getInternetTunnel();
+        if (tunnel.isActive() || !tunnel.getCurrentDomain().isBlank()) {
+            tunnel.stop();
+            internetDomainField.setText("");
+            toggleInternetBtn.setText("Bật xuyên mạng");
+            toggleInternetBtn.setVariant(ButtonVariant.ACCENT);
+            toggleInternetBtn.setEnabled(true);
+            auditLog.log("Xuyên mạng", "Internet", "Đã tắt địa chỉ kết nối xuyên mạng");
+            if (mobileQrPanel != null) {
+                mobileQrPanel.refreshQrAndState();
+            }
+            return;
+        }
+
+        if (!hostServer.isRunning()) {
+            startHostServer();
+        }
+        int webPort = hostServer.getMobileGateway().getListenPort();
+        tunnel.startAsync(webPort, new InternetTunnelService.TunnelObserver() {
+            @Override
+            public void onTunnelStarting() {
+                SwingUtilities.invokeLater(() -> {
+                    toggleInternetBtn.setEnabled(false);
+                    toggleInternetBtn.setText("Đang tạo mã...");
+                    internetDomainField.setText("Đang cấp địa chỉ xuyên mạng...");
+                });
+            }
+
+            @Override
+            public void onTunnelActive(String publicDomain, String httpsUrl) {
+                SwingUtilities.invokeLater(() -> {
+                    internetDomainField.setText(publicDomain);
+                    toggleInternetBtn.setEnabled(true);
+                    toggleInternetBtn.setText("Tắt xuyên mạng");
+                    toggleInternetBtn.setVariant(ButtonVariant.DANGER);
+                    auditLog.log("Xuyên mạng", publicDomain,
+                            "Đã bật kết nối xuyên 2 mạng khác nhau — Gửi mã " + publicDomain + " và PIN cho máy kia");
+                    if (mobileQrPanel != null) {
+                        mobileQrPanel.refreshQrAndState();
+                    }
+                });
+            }
+
+            @Override
+            public void onTunnelError(String reason) {
+                SwingUtilities.invokeLater(() -> {
+                    internetDomainField.setText("");
+                    toggleInternetBtn.setEnabled(true);
+                    toggleInternetBtn.setText("Bật xuyên mạng");
+                    toggleInternetBtn.setVariant(ButtonVariant.ACCENT);
+                    auditLog.log("Lỗi xuyên mạng", "Internet", reason);
+                    if (mobileQrPanel != null) {
+                        mobileQrPanel.refreshQrAndState();
+                    }
+                });
+            }
+
+            @Override
+            public void onTunnelStopped() {
+                SwingUtilities.invokeLater(() -> {
+                    internetDomainField.setText("");
+                    toggleInternetBtn.setEnabled(true);
+                    toggleInternetBtn.setText("Bật xuyên mạng");
+                    toggleInternetBtn.setVariant(ButtonVariant.ACCENT);
+                    if (mobileQrPanel != null) {
+                        mobileQrPanel.refreshQrAndState();
+                    }
+                });
+            }
+        });
+    }
+
     private void copyHostCredentials() {
         if (hostServer == null) {
             return;
         }
-        String summary = "IP: " + displayIpLabel.getText()
-                + " | Cổng: " + hostPortField.getText().trim()
-                + " | Mã PIN: " + hostServer.getSecurityPin();
+        String tunnelDomain = hostServer.getInternetTunnel().getCurrentDomain();
+        String summary;
+        if (tunnelDomain != null && !tunnelDomain.isBlank()) {
+            summary = "Mã xuyên mạng: " + tunnelDomain + " | Mã PIN: " + hostServer.getSecurityPin();
+        } else {
+            summary = "IP: " + displayIpLabel.getText()
+                    + " | Cổng: " + hostPortField.getText().trim()
+                    + " | Mã PIN: " + hostServer.getSecurityPin();
+        }
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(summary), null);
         auditLog.log("Sao chép", "Clipboard", "Đã sao chép: " + summary);
         JOptionPane.showMessageDialog(this, "Đã sao chép thông tin kết nối:\n" + summary,
@@ -1093,16 +1192,35 @@ public final class DeskAnywhereFrame extends JFrame {
         String hostIp = targetIpField.getText().trim();
         String portStr = targetPortField.getText().trim();
         String pin = targetPinField.getText().trim();
+
+        // Smart parser if user pasted full copied summary like "Mã xuyên mạng: xxxx.app.lhr.life | Mã PIN: 123456"
+        if (hostIp.contains("|") || hostIp.contains("Mã PIN:") || hostIp.contains("?pin=")) {
+            java.util.regex.Matcher pinM = java.util.regex.Pattern.compile("(\\d{6})").matcher(hostIp);
+            if (pin.isEmpty() && pinM.find()) {
+                pin = pinM.group(1);
+                targetPinField.setText(pin);
+            }
+            java.util.regex.Matcher domM = java.util.regex.Pattern
+                    .compile("([a-zA-Z0-9.-]+\\.(?:serveousercontent\\.com|serveo\\.net|lhr\\.life|trycloudflare\\.com|pinggy[a-zA-Z0-9.-]*|ngrok[a-zA-Z0-9.-]*))")
+                    .matcher(hostIp);
+            if (domM.find()) {
+                hostIp = domM.group(1);
+                targetIpField.setText(hostIp);
+            }
+        }
+
         if (hostIp.isEmpty()) {
-            JOptionPane.showMessageDialog(this, "Vui lòng nhập địa chỉ IP của máy đối tác.", "Thiếu địa chỉ IP", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(this, "Vui lòng nhập địa chỉ IP hoặc Mã xuyên mạng của máy đối tác.", "Thiếu địa chỉ", JOptionPane.WARNING_MESSAGE);
             return;
         }
-        int port;
-        try {
-            port = Integer.parseInt(portStr);
-        } catch (NumberFormatException ex) {
-            JOptionPane.showMessageDialog(this, "Cổng kết nối phải là con số (ví dụ 9500).", "Sai cổng", JOptionPane.WARNING_MESSAGE);
-            return;
+        int port = HostServer.DEFAULT_TCP_PORT;
+        if (!ClientSession.isInternetTunnelAddress(hostIp)) {
+            try {
+                port = Integer.parseInt(portStr);
+            } catch (NumberFormatException ex) {
+                JOptionPane.showMessageDialog(this, "Cổng kết nối phải là con số (ví dụ 9500).", "Sai cổng", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
         }
 
         connectBtn.setEnabled(false);
@@ -1240,6 +1358,15 @@ public final class DeskAnywhereFrame extends JFrame {
     }
 
     private void refreshTelemetry() {
+        // Dynamically update displayed IP if user enables Windows Mobile Hotspot or plugs in an Ethernet cable
+        String currentPrimaryIp = NetworkUtils.discoverLocalIpv4Addresses().get(0);
+        if (!currentPrimaryIp.equals(displayIpLabel.getText())) {
+            displayIpLabel.setText(currentPrimaryIp);
+            if (mobileQrPanel != null) {
+                mobileQrPanel.refreshQrAndState();
+            }
+        }
+
         ClientSession client = this.activeClientSession;
         if (client != null && client.isConnected()) {
             StreamStats s = client.snapshotStats();
@@ -1259,9 +1386,9 @@ public final class DeskAnywhereFrame extends JFrame {
         }
 
         if (hostServer != null && hostServer.getMobileGateway().hasActiveMobileClient()) {
+            StreamStats ms = hostServer.getMobileGateway().snapshotStats();
             statSessionLabel.setText("Điện thoại đang điều khiển: " + hostServer.getMobileGateway().getActiveMobileName());
-            statSpeedLabel.setText("Kết nối di động trực tuyến");
-            throughputChart.pushSample(0.0, 15.0, 2.0, 0);
+            updateMetricLabels(ms);
             return;
         }
 

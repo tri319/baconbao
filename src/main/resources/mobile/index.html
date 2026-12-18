@@ -70,7 +70,7 @@
   .status-pill {
     display: flex; align-items: center; gap: 7px; background: var(--bg-elevated);
     border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; font-size: 12px;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 52vw;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 50vw;
   }
   .status-pill .dot { background: var(--live); flex-shrink: 0; }
   .metrics { color: var(--text-2); font-size: 12px; white-space: nowrap; }
@@ -135,7 +135,7 @@
       <span class="dot"></span>
       <h1>DeskAnywhere Mobile</h1>
     </div>
-    <p class="sub">Điều khiển máy tính từ điện thoại qua mạng nội bộ (HTTP &amp; WebSocket)</p>
+    <p class="sub">Điều khiển máy tính từ điện thoại qua Wi-Fi hoặc 4G/5G (HTTP &amp; WebSocket)</p>
 
     <div class="field-group">
       <label for="devInput">Tên điện thoại hiển thị trên máy chủ</label>
@@ -158,12 +158,12 @@
       <span class="dot" id="liveDot"></span>
       <span id="hostTitle">Máy tính</span>
     </div>
-    <div class="metrics mono" id="hudText">0 FPS | -- ms</div>
+    <div class="metrics mono" id="hudText">-- FPS | -- ms</div>
     <button class="btn-sm btn-danger" onclick="disconnectWs()">Thoát</button>
   </div>
 
   <div id="stage">
-    <canvas id="screenCanvas" width="1280" height="720"></canvas>
+    <canvas id="screenCanvas" width="960" height="540"></canvas>
     <div id="modeBanner" class="mode-hint">Chế độ Bàn di chuột (Trackpad): Vuốt để di chuyển, chạm để nhấp</div>
   </div>
 
@@ -178,11 +178,11 @@
 
   <!-- System shortcuts & scroll tray -->
   <div id="shortcutTray" class="tray">
+    <button id="qualBtn" class="btn-sm active" onclick="toggleQualityPreset()">Siêu mượt</button>
     <button class="btn-sm" onclick="sendWheel(-3)">Cuộn lên</button>
     <button class="btn-sm" onclick="sendWheel(3)">Cuộn xuống</button>
     <button class="btn-sm" onclick="sendShortcut(1)">Alt + Tab</button>
     <button class="btn-sm" onclick="sendShortcut(2)">Màn hình nền</button>
-    <button class="btn-sm" onclick="sendShortcut(3)">Task Mgr</button>
     <button class="btn-sm" onclick="sendShortcut(4)">Ctrl+C</button>
     <button class="btn-sm" onclick="sendShortcut(5)">Ctrl+V</button>
   </div>
@@ -208,12 +208,24 @@
 let ws = null;
 let trackpadMode = true;
 let viewOnly = false;
+let smoothPreset = true;
 let framesCount = 0;
+let lastHudTick = performance.now();
 let lastRtt = 0;
 let moreState = 0; // 0: none, 1: shortcuts, 2: chat
+let drainingTiles = false;
+const tileBatchQueue = [];
 
 const canvas = document.getElementById('screenCanvas');
-const ctx = canvas.getContext('2d');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+// Release exclusive lock immediately if user closes or refreshes mobile tab
+window.addEventListener('pagehide', () => {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'exit' }));
+    ws.close();
+  }
+});
 
 // Pre-fill PIN from URL query (?pin=123456) and guess mobile device name
 (function init() {
@@ -244,29 +256,23 @@ function connectWs() {
   const dev = document.getElementById('devInput').value.trim() || 'Mobile Web';
   const errBox = document.getElementById('errBox');
   errBox.textContent = '';
+  tileBatchQueue.length = 0;
+  framesCount = 0;
+  lastRtt = 0;
 
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   ws = new WebSocket(proto + location.host + '/ws');
-  ws.binaryType = 'blob';
+  ws.binaryType = 'arraybuffer';
 
   ws.onopen = () => {
     sendJson({ type: 'auth', pin: pin, device: dev });
   };
 
-  ws.onmessage = async (ev) => {
+  ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
       handleJsonMsg(JSON.parse(ev.data));
-    } else {
-      framesCount++;
-      try {
-        const bmp = await createImageBitmap(ev.data);
-        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-          canvas.width = bmp.width;
-          canvas.height = bmp.height;
-        }
-        ctx.drawImage(bmp, 0, 0);
-        bmp.close();
-      } catch (_) {}
+    } else if (ev.data instanceof ArrayBuffer) {
+      handleBinaryTilePacket(ev.data);
     }
   };
 
@@ -275,10 +281,144 @@ function connectWs() {
   };
 
   ws.onclose = () => {
+    tileBatchQueue.length = 0;
     if (document.getElementById('workspace').style.display === 'flex') {
       returnToLogin('Phiên điều khiển đã kết thúc');
     }
   };
+}
+
+function handleBinaryTilePacket(buf) {
+  if (buf.byteLength < 12) return;
+  const view = new DataView(buf);
+
+  // DeskAnywhere Mobile v2 8x6 Dirty-Tile Delta Packet (Magic 0xDA 0x4D, <=12KB sub-batches)
+  if (view.getUint8(0) === 0xDA && view.getUint8(1) === 0x4D) {
+    const seq = view.getInt32(2, false);
+    const sw = view.getUint16(6, false);
+    const sh = view.getUint16(8, false);
+    const rawFlagsCount = view.getUint16(10, false);
+    const isFrameEnd = (rawFlagsCount & 0x8000) !== 0;
+    const tileCount = rawFlagsCount & 0x7FFF;
+
+    // Send dual-window sequence ACK immediately before decoding so server paces smoothly over 5G
+    sendJson({ type: 'ack', s: seq, r: Math.round(lastRtt) });
+
+    if (tileCount === 0) {
+      if (isFrameEnd) framesCount++;
+      return;
+    }
+
+    let off = 12;
+    const tiles = [];
+    for (let i = 0; i < tileCount && off + 12 <= buf.byteLength; i++) {
+      const tx = view.getUint16(off, false);
+      const ty = view.getUint16(off + 2, false);
+      const tw = view.getUint16(off + 4, false);
+      const th = view.getUint16(off + 6, false);
+      const jLen = view.getInt32(off + 8, false);
+      off += 12;
+      if (jLen <= 0 || off + jLen > buf.byteLength) break;
+      const slice = new Uint8Array(buf, off, jLen);
+      tiles.push({ tx, ty, tw, th, blob: new Blob([slice], { type: 'image/jpeg' }) });
+      off += jLen;
+    }
+
+    if (tiles.length > 0) {
+      tileBatchQueue.push({ sw, sh, tiles, isFrameEnd });
+      if (!drainingTiles) {
+        drainTileBatches();
+      }
+    }
+    return;
+  }
+
+  // Legacy full-frame JPEG fallback
+  sendJson({ type: 'ack', s: 0, r: Math.round(lastRtt) });
+  tileBatchQueue.push({
+    sw: 0,
+    sh: 0,
+    isFrameEnd: true,
+    tiles: [{ tx: 0, ty: 0, tw: 0, th: 0, full: true, blob: new Blob([buf], { type: 'image/jpeg' }) }]
+  });
+  if (!drainingTiles) {
+    drainTileBatches();
+  }
+}
+
+async function drainTileBatches() {
+  drainingTiles = true;
+  try {
+    while (tileBatchQueue.length > 0) {
+      const batch = tileBatchQueue.shift();
+      if (batch.sw > 0 && batch.sh > 0 && (canvas.width !== batch.sw || canvas.height !== batch.sh)) {
+        canvas.width = batch.sw;
+        canvas.height = batch.sh;
+      }
+
+      if (window.createImageBitmap) {
+        const bitmaps = await Promise.all(batch.tiles.map(t => createImageBitmap(t.blob)));
+        for (let i = 0; i < bitmaps.length; i++) {
+          const t = batch.tiles[i];
+          const bmp = bitmaps[i];
+          if (t.full) {
+            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+              canvas.width = bmp.width;
+              canvas.height = bmp.height;
+            }
+            ctx.drawImage(bmp, 0, 0);
+          } else {
+            ctx.drawImage(bmp, t.tx, t.ty, t.tw, t.th);
+          }
+          bmp.close();
+        }
+      } else {
+        for (let i = 0; i < batch.tiles.length; i++) {
+          await drawTileFallback(batch.tiles[i]);
+        }
+      }
+      if (batch.isFrameEnd !== false) {
+        framesCount++;
+      }
+    }
+  } catch (_) {
+  } finally {
+    drainingTiles = false;
+  }
+}
+
+function drawTileFallback(tile) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(tile.blob);
+    const img = new Image();
+    img.onload = () => {
+      if (tile.full) {
+        if (canvas.width !== img.width || canvas.height !== img.height) {
+          canvas.width = img.width;
+          canvas.height = img.height;
+        }
+        ctx.drawImage(img, 0, 0);
+      } else {
+        ctx.drawImage(img, tile.tx, tile.ty, tile.tw, tile.th);
+      }
+      URL.revokeObjectURL(url);
+      resolve();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve();
+    };
+    img.src = url;
+  });
+}
+
+function toggleQualityPreset() {
+  smoothPreset = !smoothPreset;
+  const btn = document.getElementById('qualBtn');
+  btn.textContent = smoothPreset ? 'Siêu mượt' : 'Rõ nét HD';
+  btn.classList.toggle('active', smoothPreset);
+  sendJson({ type: 'quality', preset: smoothPreset ? 'smooth' : 'hd' });
+  flashBanner(smoothPreset ? 'Đã bật chế độ Siêu mượt (Ô lưới 8x6 tốc độ cao)' : 'Đã bật chế độ Rõ nét HD');
 }
 
 function handleJsonMsg(msg) {
@@ -292,6 +432,9 @@ function handleJsonMsg(msg) {
     document.getElementById('hostTitle').textContent = msg.host + (viewOnly ? ' (Chỉ xem)' : '');
     document.getElementById('loginScreen').style.display = 'none';
     document.getElementById('workspace').style.display = 'flex';
+    lastHudTick = performance.now();
+    // Measure RTT immediately upon authentication
+    sendJson({ type: 'ping', t: Date.now() });
     flashBanner(viewOnly ? 'Đang ở chế độ Chỉ xem màn hình' : 'Chế độ Trackpad: Vuốt để di chuột, chạm để nhấp');
   } else if (msg.type === 'perm') {
     viewOnly = !!msg.viewOnly;
@@ -303,6 +446,7 @@ function handleJsonMsg(msg) {
     }
   } else if (msg.type === 'pong') {
     lastRtt = Math.max(1, Date.now() - msg.t);
+    updateHudDisplay(false);
   } else if (msg.type === 'exit') {
     returnToLogin(msg.reason || 'Máy chủ đã ngắt kết nối');
   }
@@ -326,12 +470,24 @@ function sendJson(obj) {
   }
 }
 
+let displayedFps = 0;
+function updateHudDisplay(resetWindow) {
+  if (resetWindow) {
+    const now = performance.now();
+    const elapsedSec = Math.max(0.25, (now - lastHudTick) / 1000);
+    displayedFps = Math.round(framesCount / elapsedSec);
+    framesCount = 0;
+    lastHudTick = now;
+  }
+  const rttText = lastRtt > 0 ? (lastRtt + ' ms') : '... ms';
+  document.getElementById('hudText').textContent = displayedFps + ' FPS | ' + rttText;
+}
+
 // HUD FPS & Ping updater
 setInterval(() => {
   if (ws && ws.readyState === WebSocket.OPEN) {
     sendJson({ type: 'ping', t: Date.now() });
-    document.getElementById('hudText').textContent = framesCount + ' FPS | ' + (lastRtt || '<2') + ' ms';
-    framesCount = 0;
+    updateHudDisplay(true);
   }
 }, 1000);
 
@@ -381,7 +537,7 @@ stage.addEventListener('touchmove', (e) => {
       const gain = 1.75;
       accumDx += dx * gain;
       accumDy += dy * gain;
-      if (now - lastMoveSent >= 16) {
+      if (now - lastMoveSent >= 12) {
         const ix = Math.trunc(accumDx);
         const iy = Math.trunc(accumDy);
         if (ix !== 0 || iy !== 0) {
@@ -391,7 +547,7 @@ stage.addEventListener('touchmove', (e) => {
           lastMoveSent = now;
         }
       }
-    } else if (now - lastMoveSent >= 18) {
+    } else if (now - lastMoveSent >= 14) {
       const c = canvasNormCoords(t.clientX, t.clientY);
       if (c) {
         sendJson({ type: 'move', nx: c.nx, ny: c.ny });

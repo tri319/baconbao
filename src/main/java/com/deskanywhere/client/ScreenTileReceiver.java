@@ -39,6 +39,11 @@ public final class ScreenTileReceiver {
     private volatile int activeTilesLastFrame;
     private volatile int remoteW;
     private volatile int remoteH;
+    private volatile int lastDirectFrameId = -1;
+    private volatile int directTilesInFrame = 0;
+    private volatile long directWindowStartNs = System.nanoTime();
+    private volatile long directWindowBytes = 0;
+    private volatile int directWindowFrames = 0;
 
     private Thread receiveThread;
 
@@ -194,6 +199,53 @@ public final class ScreenTileReceiver {
                     break;
                 }
             }
+        }
+    }
+
+    /**
+     * Applies a complete JPEG dirty-tile received over TCP / WebSocket cross-network tunnel,
+     * updating the master canvas and real-time FPS/KB/s telemetry identically to UDP tiles.
+     */
+    public void acceptDirectTcpTile(
+            int frameId,
+            int tileIndex,
+            int tileX,
+            int tileY,
+            int tileW,
+            int tileH,
+            int screenW,
+            int screenH,
+            byte[] jpegBytes) {
+        if (jpegBytes == null || jpegBytes.length == 0) {
+            return;
+        }
+        int wireBytes = jpegBytes.length + 24;
+        totalBytesReceived.addAndGet(wireBytes);
+        directWindowBytes += wireBytes;
+
+        if (frameId != lastDirectFrameId) {
+            if (lastDirectFrameId != -1) {
+                activeTilesLastFrame = directTilesInFrame;
+                totalFramesObserved.incrementAndGet();
+                directWindowFrames++;
+            }
+            lastDirectFrameId = frameId;
+            directTilesInFrame = 0;
+        }
+        directTilesInFrame++;
+
+        TileChunk synthetic = new TileChunk(
+                frameId, tileIndex, false, tileX, tileY, tileW, tileH, screenW, screenH, 0, 1, jpegBytes);
+        applyTileToCanvas(synthetic, jpegBytes);
+
+        long nowNs = System.nanoTime();
+        double elapsedSec = (nowNs - directWindowStartNs) / 1_000_000_000.0;
+        if (elapsedSec >= 0.75) {
+            currentFps = directWindowFrames / elapsedSec;
+            currentKbps = (directWindowBytes / 1024.0) / elapsedSec;
+            directWindowBytes = 0;
+            directWindowFrames = 0;
+            directWindowStartNs = nowNs;
         }
     }
 

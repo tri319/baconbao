@@ -8,6 +8,7 @@ import com.deskanywhere.ui.UiTheme.ButtonVariant;
 import com.deskanywhere.ui.UiTheme.KeycapBadge;
 import com.deskanywhere.ui.UiTheme.ModernButton;
 import com.deskanywhere.ui.UiTheme.StatusBadge;
+import com.deskanywhere.util.WindowCaptureGuard;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
@@ -55,7 +56,7 @@ public final class RemoteSessionFrame extends JFrame {
     private final ModernButton scaleToggleBtn = new ModernButton(
             "Tỷ lệ: Vừa khung", null, ButtonVariant.SECONDARY);
     private final JComboBox<String> streamPresetCombo = new JComboBox<>(new String[]{
-            "Cân bằng (65%)", "Sắc nét (82%)", "Tốc độ (45%)"
+            "Mượt 40 FPS (60%)", "Sắc nét (82%)", "Siêu mượt 60 FPS"
     });
     private final ModernButton drawerToggleBtn = new ModernButton(
             "Chat & Tệp", VectorIcons.of(VectorIcons.Kind.CHAT), ButtonVariant.SECONDARY);
@@ -113,9 +114,18 @@ public final class RemoteSessionFrame extends JFrame {
 
             @Override
             public void windowOpened(WindowEvent e) {
+                WindowCaptureGuard.excludeFromScreenCapture(RemoteSessionFrame.this);
                 canvasView.requestFocusInWindow();
             }
         });
+    }
+
+    @Override
+    public void setVisible(boolean b) {
+        super.setVisible(b);
+        if (b) {
+            WindowCaptureGuard.excludeFromScreenCapture(this);
+        }
     }
 
     private void handleOutgoingChat(String msg) {
@@ -175,10 +185,14 @@ public final class RemoteSessionFrame extends JFrame {
             int idx = streamPresetCombo.getSelectedIndex();
             int q = switch (idx) {
                 case 1 -> 82;
-                case 2 -> 45;
-                default -> 65;
+                case 2 -> 48;
+                default -> 60;
             };
-            int fps = (idx == 2) ? 25 : 20;
+            int fps = switch (idx) {
+                case 1 -> 30;
+                case 2 -> 60;
+                default -> 40;
+            };
             session.sendStreamConfig(q, fps, true, true);
             canvasView.requestFocusInWindow();
         });
@@ -189,7 +203,7 @@ public final class RemoteSessionFrame extends JFrame {
         refreshBtn.setPreferredSize(new Dimension(38, 36));
         refreshBtn.setFocusable(false);
         refreshBtn.addActionListener(e -> {
-            session.sendStreamConfig(65, 20, true, true);
+            session.sendStreamConfig(60, 40, true, true);
             canvasView.requestFocusInWindow();
         });
         right.add(refreshBtn);
@@ -281,9 +295,11 @@ public final class RemoteSessionFrame extends JFrame {
         setUndecorated(fullscreen);
         if (fullscreen && gd.isFullScreenSupported()) {
             gd.setFullScreenWindow(this);
+            WindowCaptureGuard.excludeFromScreenCapture(this);
         } else {
             gd.setFullScreenWindow(null);
             setVisible(true);
+            WindowCaptureGuard.excludeFromScreenCapture(this);
         }
         canvasView.requestFocusInWindow();
     }

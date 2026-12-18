@@ -15,7 +15,7 @@
    - Phát **UDP Broadcast cổng `9502`** tự động tìm máy chủ trong cùng mạng LAN.
 3. **Kênh Điều khiển từ Điện thoại (iOS Safari / Android Chrome) — `HTTP + RFC 6455 WebSocket` (Cổng `8080`):**
    - Tích hợp sẵn cổng HTTP phục vụ giao diện Web di động cảm ứng và nâng cấp kết nối lên **WebSocket chuẩn RFC 6455** ngay trên cùng cổng `8080`.
-   - Hỗ trợ quét **Mã QR** từ màn hình PC, 2 chế độ cảm ứng (**Bàn di chuột Trackpad** & **Chạm trực tiếp**), nhấp trái/phải/đúp, cuộn trang, gõ văn bản **tiếng Việt có dấu**, phím tắt hệ thống và Chat trực tiếp với PC.
+   - Hỗ trợ quét **Mã QR** từ màn hình PC (cả chung Wi-Fi lẫn **khác mạng 4G/5G** qua kênh TLS WebSocket xuyên mạng), truyền hình ảnh theo **lưới 8x6 Dirty-Tile Delta (`0xDA 0x4D`)** kèm điều tiết cửa sổ kép (frames + bytes ACK), khóa độc quyền **chỉ cho phép 1 thiết bị điều khiển tại một thời điểm** chống xung đột, 2 chế độ cảm ứng (**Trackpad** & **Chạm thẳng**), gõ **tiếng Việt có dấu**, phím tắt hệ thống và Chat trực tiếp với PC.
 
 ---
 
@@ -45,9 +45,9 @@ Tệp kịch bản T-SQL: `sql/DeskAnywhere_3NF_SQLServer.sql`
 ## 3. Hướng dẫn Chạy & Demo
 
 1. **Khởi chạy ứng dụng:** Nhấp đúp `Chay_DeskAnywhere.bat` (hoặc mở dự án trong **Apache NetBeans 22** và nhấn `F6`).
-2. **Demo Điện thoại điều khiển Máy tính (Chung Wi-Fi hoặc Hotspot 4G):**
-   - Kết nối Điện thoại và Laptop vào cùng 1 mạng Wi-Fi (hoặc lấy Điện thoại phát điểm truy cập cá nhân 4G cho Laptop bắt).
-   - Trên Laptop: Mở mục **QR Điện thoại (Wi-Fi)** -> bấm **Bật Máy chủ & Mã QR** (nếu Windows Firewall hỏi quyền truy cập mạng cho Java, chọn **Allow access**).
+2. **Demo Điện thoại điều khiển Máy tính (Chung Wi-Fi hoặc 4G/5G Khác mạng):**
+   - Trên Laptop: Mở mục **Kết nối Điện thoại** (ứng dụng đã tự động mở cổng `8080`). Nếu Điện thoại dùng 4G/5G khác mạng với Laptop, nhấn nút **Bật QR 4G / Khác mạng**.
    - Trên Điện thoại: Mở Camera quét mã QR trên màn hình Laptop -> nhấn **Kết nối vào máy tính** -> rê ngón tay trên màn hình (chế độ Trackpad) để điều khiển chuột PC, mở **Bàn phím** để gõ tiếng Việt lên PC, hoặc nhắn tin Chat.
-3. **Xem dữ liệu lưu trực tiếp trong SQL Server 3NF:**
-   - Mở mục **CSDL SQL (Chuẩn 3NF)** trên thanh bên trái -> bấm **Tải lại** để xem trực tiếp các phiên điều khiển từ cả Máy tính lẫn Điện thoại vừa được ghi vào SQL Server 2022 (`DeskAnywhereDB`).
+   - Khi đang có 1 thiết bị điều khiển, mọi thiết bị thứ 2 cố tình truy cập sẽ tự động bị chặn để tránh xung đột chuột/phím.
+3. **Xem dữ liệu lưu tự động trong SQL Server 3NF:**
+   - Toàn bộ thiết bị, phiên điều khiển (PC & Điện thoại), tin nhắn và lịch sử truyền tệp được lưu ngầm tự động vào cơ sở dữ liệu **SQL Server (`DeskAnywhereDB`)** để kiểm tra trực tiếp trong **SQL Server Management Studio (SSMS)** qua các bảng chuẩn 3NF và `dbo.vw_SessionHistory3NF`.

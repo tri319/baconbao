@@ -80,9 +80,12 @@ public final class NetworkUtils {
                     for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
                         if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
                             String ip = addr.getHostAddress();
-                            if (!virtualAdapter && isPrivateLanIp(ip)) {
-                                if (isWifi || ip.startsWith("192.168.")) {
+                            if (!virtualAdapter && (isPrivateLanIp(ip) || isDirectCableLinkLocal(ip))) {
+                                if (ip.startsWith("192.168.137.")) {
+                                    // Windows Mobile Hotspot direct peer network gets top priority
                                     preferred.add(0, ip);
+                                } else if (isWifi || ip.startsWith("192.168.")) {
+                                    preferred.add(ip);
                                 } else {
                                     preferred.add(ip);
                                 }
@@ -134,6 +137,11 @@ public final class NetworkUtils {
 
     private static boolean isPrivateLanIp(String ip) {
         return ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.");
+    }
+
+    private static boolean isDirectCableLinkLocal(String ip) {
+        // APIPA 169.254.x.x assigned when 2 PCs connect directly via RJ45 Ethernet cable without a router
+        return ip.startsWith("169.254.");
     }
 
     public static String computeSha256(Path file) throws IOException {

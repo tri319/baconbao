@@ -49,6 +49,14 @@ public final class TcpFrame {
         return 7 + payload.length;
     }
 
+    public static byte[] encodeToBytes(PacketType type, PayloadWriter writer) throws IOException {
+        ByteArrayOutputStream wire = new ByteArrayOutputStream(128);
+        try (DataOutputStream dos = new DataOutputStream(wire)) {
+            write(dos, type, writer);
+        }
+        return wire.toByteArray();
+    }
+
     public static void write(DataOutputStream out, PacketType type, PayloadWriter writer) throws IOException {
         byte[] bytes;
         if (writer == null) {

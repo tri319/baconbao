@@ -3,6 +3,7 @@ package com.deskanywhere.client;
 import com.deskanywhere.model.PermissionMode;
 import com.deskanywhere.model.StreamStats;
 import com.deskanywhere.network.FileTransferEngine;
+import com.deskanywhere.network.QueueInputStream;
 import com.deskanywhere.protocol.PacketType;
 import com.deskanywhere.protocol.TcpFrame;
 import com.deskanywhere.util.AuditLogStore;
@@ -13,19 +14,31 @@ import java.awt.datatransfer.StringSelection;
 import java.awt.image.BufferedImage;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Locale;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * TCP + UDP Remote Controller session (Client - Máy điều khiển).
- * Connects via {@link Socket}, sends mouse/keyboard/exit commands over {@link DataOutputStream},
- * and receives real-time desktop tiles via {@link ScreenTileReceiver}.
+ * Remote Controller session (Client - Máy điều khiển).
+ * Supports TWO seamless transport modes:
+ * 1. Direct LAN Mode: TCP {@link Socket} + UDP {@link ScreenTileReceiver} (ultra-low latency).
+ * 2. Cross-Network Internet Mode: Encrypted TLS 1.3 WebSocket ({@code wss://<domain>/ws-desktop})
+ *    allowing 2 machines on completely different Wi-Fi / 4G networks to connect without VPN or router config.
  */
 public final class ClientSession {
 
@@ -52,7 +65,7 @@ public final class ClientSession {
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final Object writeLock = new Object();
 
-    private volatile Socket socket;
+    private volatile Closeable activeTransport;
     private volatile DataOutputStream outStream;
     private volatile FileTransferEngine fileEngine;
     private volatile PermissionMode permissionMode = PermissionMode.FULL_CONTROL;
@@ -109,14 +122,189 @@ public final class ClientSession {
         return tileReceiver.snapshotStats(rttMs);
     }
 
-    public void connectAsync(String hostIp, int tcpPort, String pin, boolean requestViewOnly) {
-        Thread connectThread = new Thread(() -> connectBlocking(hostIp, tcpPort, pin, requestViewOnly),
-                "DeskAnywhere-Client-Connect");
+    public static boolean isInternetTunnelAddress(String rawHost) {
+        if (rawHost == null) {
+            return false;
+        }
+        String h = rawHost.trim().toLowerCase(Locale.ROOT);
+        return h.startsWith("wss://")
+                || h.startsWith("ws://")
+                || h.startsWith("https://")
+                || h.startsWith("http://")
+                || h.contains(".serveousercontent.com")
+                || h.contains(".serveo.net")
+                || h.contains(".lhr.life")
+                || h.contains(".localhost.run")
+                || h.contains(".trycloudflare.com")
+                || h.contains(".ngrok")
+                || h.contains(".pinggy");
+    }
+
+    public static URI resolveWebSocketDesktopUri(String rawHost) {
+        String clean = rawHost.trim();
+        // Strip query params if user pasted full QR link like https://xxxx.lhr.life/?pin=123456
+        int qIdx = clean.indexOf('?');
+        if (qIdx > 0) {
+            clean = clean.substring(0, qIdx);
+        }
+        while (clean.endsWith("/")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        if (clean.startsWith("https://")) {
+            clean = "wss://" + clean.substring("https://".length());
+        } else if (clean.startsWith("http://")) {
+            clean = "ws://" + clean.substring("http://".length());
+        } else if (!clean.startsWith("wss://") && !clean.startsWith("ws://")) {
+            clean = "wss://" + clean;
+        }
+        if (!clean.endsWith("/ws-desktop")) {
+            clean = clean + "/ws-desktop";
+        }
+        return URI.create(clean);
+    }
+
+    public void connectAsync(String hostInput, int tcpPort, String pin, boolean requestViewOnly) {
+        Thread connectThread = new Thread(() -> {
+            if (isInternetTunnelAddress(hostInput)) {
+                connectViaWebSocketTunnel(hostInput, pin, requestViewOnly);
+            } else {
+                connectViaDirectLanSocket(hostInput, tcpPort, pin, requestViewOnly);
+            }
+        }, "DeskAnywhere-Client-Connect");
         connectThread.setDaemon(true);
         connectThread.start();
     }
 
-    private void connectBlocking(String hostIp, int tcpPort, String pin, boolean requestViewOnly) {
+    private void connectViaWebSocketTunnel(String hostInput, String pin, boolean requestViewOnly) {
+        QueueInputStream queueIn = new QueueInputStream();
+        try {
+            URI wsUri = resolveWebSocketDesktopUri(hostInput);
+            String endpointDisplay = wsUri.getHost() + (wsUri.getPort() > 0 ? (":" + wsUri.getPort()) : " (Internet)");
+
+            HttpClient httpClient = HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .connectTimeout(Duration.ofSeconds(10))
+                    .build();
+
+            WebSocket.Listener wsListener = new WebSocket.Listener() {
+                private final ByteArrayOutputStream partial = new ByteArrayOutputStream(8192);
+
+                @Override
+                public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
+                    byte[] chunk = new byte[data.remaining()];
+                    data.get(chunk);
+                    partial.write(chunk, 0, chunk.length);
+                    if (last) {
+                        byte[] complete = partial.toByteArray();
+                        partial.reset();
+                        queueIn.push(complete);
+                    }
+                    webSocket.request(1);
+                    return null;
+                }
+
+                @Override
+                public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+                    queueIn.signalEof();
+                    return null;
+                }
+
+                @Override
+                public void onError(WebSocket webSocket, Throwable error) {
+                    queueIn.signalEof();
+                }
+            };
+
+            WebSocket ws = null;
+            Exception lastConnectErr = null;
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                try {
+                    ws = httpClient.newWebSocketBuilder()
+                            .header("X-Pinggy-No-Screen", "1")
+                            .connectTimeout(Duration.ofSeconds(10))
+                            .buildAsync(wsUri, wsListener)
+                            .join();
+                    break;
+                } catch (Exception ex) {
+                    lastConnectErr = ex;
+                    if (attempt < 3) {
+                        Thread.sleep(1200);
+                    }
+                }
+            }
+            if (ws == null) {
+                throw lastConnectErr != null ? lastConnectErr : new IOException("WebSocket tunnel unreachable");
+            }
+            final WebSocket activeWs = ws;
+
+            OutputStream wsPacketOut = new OutputStream() {
+                private final ByteArrayOutputStream buf = new ByteArrayOutputStream(4096);
+
+                @Override
+                public synchronized void write(int b) {
+                    buf.write(b);
+                }
+
+                @Override
+                public synchronized void write(byte[] b, int off, int len) {
+                    buf.write(b, off, len);
+                }
+
+                @Override
+                public synchronized void flush() throws IOException {
+                    if (buf.size() == 0) {
+                        return;
+                    }
+                    byte[] packetBytes = buf.toByteArray();
+                    buf.reset();
+                    try {
+                        activeWs.sendBinary(ByteBuffer.wrap(packetBytes), true).join();
+                    } catch (Exception ex) {
+                        throw new IOException("WebSocket send failed: " + ex.getMessage(), ex);
+                    }
+                }
+
+                @Override
+                public void close() {
+                    try {
+                        activeWs.sendClose(WebSocket.NORMAL_CLOSURE, "EXIT");
+                    } catch (Exception ignored) {
+                    }
+                }
+            };
+
+            Closeable transportClose = () -> {
+                queueIn.signalEof();
+                closeQuietly(wsPacketOut);
+            };
+
+            DataInputStream in = new DataInputStream(queueIn);
+            DataOutputStream out = new DataOutputStream(wsPacketOut);
+
+            completeHandshakeAndRunLoop(
+                    transportClose,
+                    endpointDisplay,
+                    wsUri.getHost(),
+                    443,
+                    0, // No UDP port over Internet tunnel; uses PacketType.SCREEN_TILE over TLS WebSocket
+                    pin,
+                    requestViewOnly,
+                    in,
+                    out
+            );
+        } catch (Exception ex) {
+            queueIn.signalEof();
+            if (!connected.get()) {
+                String msg = "Không thể kết nối xuyên mạng tới " + hostInput + " (" + ex.getMessage() + ")";
+                auditLog.log("Lỗi kết nối", hostInput, msg);
+                if (observer != null) {
+                    observer.onConnectFailed(msg);
+                }
+            }
+        }
+    }
+
+    private void connectViaDirectLanSocket(String hostIp, int tcpPort, String pin, boolean requestViewOnly) {
         Socket sock = new Socket();
         try {
             int localUdpPort = tileReceiver.openSocket();
@@ -128,86 +316,23 @@ public final class ClientSession {
             DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
 
-            String localName = NetworkUtils.getLocalHostName();
-            String cleanPin = pin == null ? "" : pin.replaceAll("\\s+", "");
-
-            TcpFrame.write(out, PacketType.AUTH_HELLO, w -> {
-                w.writeUTF(localName);
-                w.writeUTF(cleanPin);
-                w.writeInt(localUdpPort);
-                w.writeBoolean(requestViewOnly);
-            });
-
-            TcpFrame authReply = TcpFrame.read(in);
-            if (authReply.getType() != PacketType.AUTH_RESULT) {
-                throw new IOException("Phản hồi bắt tay không hợp lệ từ máy chủ");
-            }
-
-            DataInputStream authIn = authReply.payloadReader();
-            boolean accepted = authIn.readBoolean();
-            String serverMessage = authIn.readUTF();
-            String srvName = authIn.readUTF();
-            int screenW = authIn.readInt();
-            int screenH = authIn.readInt();
-            int srvUdpPort = authIn.readInt();
-            PermissionMode granted = PermissionMode.fromCode(authIn.readByte());
-
-            if (!accepted) {
-                tileReceiver.stop();
-                closeQuietly(sock);
-                auditLog.log("AUTH_REJECT", hostIp + ":" + tcpPort, serverMessage);
-                if (observer != null) {
-                    observer.onConnectFailed(serverMessage);
-                }
-                return;
-            }
-
-            sock.setSoTimeout(0);
-            this.socket = sock;
-            synchronized (writeLock) {
-                this.outStream = out;
-            }
-            this.remoteHostName = srvName;
-            this.remoteEndpoint = hostIp + ":" + tcpPort;
-            this.remoteScreenW = Math.max(1, screenW);
-            this.remoteScreenH = Math.max(1, screenH);
-            this.permissionMode = granted;
-            this.fileEngine = new FileTransferEngine(this::sendFrame, transferObserver);
-            this.connected.set(true);
-
-            // Register UDP return path immediately
-            tileReceiver.sendUdpReadyPunch(hostIp, srvUdpPort);
-
-            auditLog.log("CLIENT_OK", remoteEndpoint,
-                    "Đã kết nối tới " + srvName + " (" + screenW + "x" + screenH + ") — " + granted.getDisplayName());
-            if (observer != null) {
-                observer.onConnected(srvName, hostIp, tcpPort, screenW, screenH, granted);
-            }
-
-            // Secondary UDP punch after 250ms to guarantee first keyframe arrival
-            Thread punchRetry = new Thread(() -> {
-                try {
-                    Thread.sleep(250);
-                    if (connected.get()) {
-                        tileReceiver.sendUdpReadyPunch(hostIp, srvUdpPort);
-                    }
-                } catch (InterruptedException ignored) {
-                }
-            }, "DeskAnywhere-UDP-PunchRetry");
-            punchRetry.setDaemon(true);
-            punchRetry.start();
-
-            Thread pingThread = new Thread(this::pingLoop, "DeskAnywhere-Client-Ping");
-            pingThread.setDaemon(true);
-            pingThread.start();
-
-            readLoop(in);
+            completeHandshakeAndRunLoop(
+                    sock,
+                    hostIp + ":" + tcpPort,
+                    hostIp,
+                    tcpPort,
+                    localUdpPort,
+                    pin,
+                    requestViewOnly,
+                    in,
+                    out
+            );
         } catch (Exception ex) {
             tileReceiver.stop();
             closeQuietly(sock);
             if (!connected.get()) {
                 String msg = "Không thể kết nối tới " + hostIp + ":" + tcpPort + " (" + ex.getMessage() + ")";
-                auditLog.log("CLIENT_ERR", hostIp + ":" + tcpPort, msg);
+                auditLog.log("Lỗi kết nối", hostIp + ":" + tcpPort, msg);
                 if (observer != null) {
                     observer.onConnectFailed(msg);
                 }
@@ -215,12 +340,103 @@ public final class ClientSession {
         }
     }
 
+    private void completeHandshakeAndRunLoop(
+            Closeable transport,
+            String endpointLabel,
+            String hostIpOrDomain,
+            int tcpPort,
+            int localUdpPort,
+            String pin,
+            boolean requestViewOnly,
+            DataInputStream in,
+            DataOutputStream out) throws IOException {
+
+        String localName = NetworkUtils.getLocalHostName();
+        String cleanPin = pin == null ? "" : pin.replaceAll("\\s+", "");
+
+        TcpFrame.write(out, PacketType.AUTH_HELLO, w -> {
+            w.writeUTF(localName);
+            w.writeUTF(cleanPin);
+            w.writeInt(localUdpPort);
+            w.writeBoolean(requestViewOnly);
+        });
+
+        TcpFrame authReply = TcpFrame.read(in);
+        if (authReply.getType() != PacketType.AUTH_RESULT) {
+            throw new IOException("Phản hồi bắt tay không hợp lệ từ máy đối tác");
+        }
+
+        DataInputStream authIn = authReply.payloadReader();
+        boolean accepted = authIn.readBoolean();
+        String serverMessage = authIn.readUTF();
+        String srvName = authIn.readUTF();
+        int screenW = authIn.readInt();
+        int screenH = authIn.readInt();
+        int srvUdpPort = authIn.readInt();
+        PermissionMode granted = PermissionMode.fromCode(authIn.readByte());
+
+        if (!accepted) {
+            tileReceiver.stop();
+            closeQuietly(transport);
+            auditLog.log("Từ chối", endpointLabel, serverMessage);
+            if (observer != null) {
+                observer.onConnectFailed(serverMessage);
+            }
+            return;
+        }
+
+        if (transport instanceof Socket sock) {
+            sock.setSoTimeout(0);
+        }
+        this.activeTransport = transport;
+        synchronized (writeLock) {
+            this.outStream = out;
+        }
+        this.remoteHostName = srvName;
+        this.remoteEndpoint = endpointLabel;
+        this.remoteScreenW = Math.max(1, screenW);
+        this.remoteScreenH = Math.max(1, screenH);
+        this.permissionMode = granted;
+        this.fileEngine = new FileTransferEngine(this::sendFrame, transferObserver);
+        this.connected.set(true);
+
+        if (localUdpPort > 0 && srvUdpPort > 0) {
+            tileReceiver.sendUdpReadyPunch(hostIpOrDomain, srvUdpPort);
+        }
+
+        auditLog.log("Đã kết nối", remoteEndpoint,
+                "Điều khiển máy " + srvName + " (" + screenW + "x" + screenH + ") — " + granted.getDisplayName());
+        if (observer != null) {
+            observer.onConnected(srvName, hostIpOrDomain, tcpPort, screenW, screenH, granted);
+        }
+
+        if (localUdpPort > 0 && srvUdpPort > 0) {
+            Thread punchRetry = new Thread(() -> {
+                try {
+                    Thread.sleep(250);
+                    if (connected.get()) {
+                        tileReceiver.sendUdpReadyPunch(hostIpOrDomain, srvUdpPort);
+                    }
+                } catch (InterruptedException ignored) {
+                }
+            }, "DeskAnywhere-UDP-PunchRetry");
+            punchRetry.setDaemon(true);
+            punchRetry.start();
+        }
+
+        Thread pingThread = new Thread(this::pingLoop, "DeskAnywhere-Client-Ping");
+        pingThread.setDaemon(true);
+        pingThread.start();
+
+        readLoop(in);
+    }
+
     private void pingLoop() {
         while (connected.get()) {
             try {
                 long sentNs = System.nanoTime();
                 sendFrame(PacketType.PING, out -> out.writeLong(sentNs));
-                Thread.sleep(1500);
+                Thread.sleep(1800);
             } catch (Exception ex) {
                 break;
             }
@@ -234,6 +450,22 @@ public final class ClientSession {
                 TcpFrame frame = TcpFrame.read(in);
                 DataInputStream payload = frame.payloadReader();
                 switch (frame.getType()) {
+                    case SCREEN_TILE -> {
+                        int frameId = payload.readInt();
+                        int tileIdx = payload.readUnsignedShort();
+                        int tx = payload.readUnsignedShort();
+                        int ty = payload.readUnsignedShort();
+                        int tw = payload.readUnsignedShort();
+                        int th = payload.readUnsignedShort();
+                        int sw = payload.readUnsignedShort();
+                        int sh = payload.readUnsignedShort();
+                        int len = payload.readInt();
+                        if (len > 0 && len <= TcpFrame.MAX_PAYLOAD_SIZE) {
+                            byte[] jpeg = new byte[len];
+                            payload.readFully(jpeg);
+                            tileReceiver.acceptDirectTcpTile(frameId, tileIdx, tx, ty, tw, th, sw, sh, jpeg);
+                        }
+                    }
                     case PONG -> {
                         long sentNs = payload.readLong();
                         this.rttMs = Math.max(0.1, (System.nanoTime() - sentNs) / 1_000_000.0);
@@ -245,7 +477,7 @@ public final class ClientSession {
                     case PERMISSION_UPDATE -> {
                         PermissionMode updated = PermissionMode.fromCode(payload.readByte());
                         this.permissionMode = updated;
-                        auditLog.log("PERMISSION", remoteEndpoint, "Máy chủ cập nhật quyền: " + updated.getDisplayName());
+                        auditLog.log("Quyền hạn", remoteEndpoint, "Đối tác đổi quyền: " + updated.getDisplayName());
                         if (observer != null) {
                             observer.onPermissionChanged(updated);
                         }
@@ -254,7 +486,7 @@ public final class ClientSession {
                         String sender = payload.readUTF();
                         String msg = payload.readUTF();
                         long ts = payload.readLong();
-                        auditLog.log("CHAT", sender, msg);
+                        auditLog.log("Tin nhắn", sender, msg);
                         if (observer != null) {
                             observer.onChatReceived(sender, msg, ts);
                         }
@@ -265,7 +497,7 @@ public final class ClientSession {
                             Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
                         } catch (Exception ignored) {
                         }
-                        auditLog.log("CLIPBOARD", remoteEndpoint, "Đã nhận Clipboard từ máy chủ (" + text.length() + " ký tự)");
+                        auditLog.log("Clipboard", remoteEndpoint, "Đã nhận nội dung Copy (" + text.length() + " ký tự)");
                         if (observer != null) {
                             observer.onClipboardReceived(text);
                         }
@@ -285,7 +517,7 @@ public final class ClientSession {
                 }
             }
         } catch (EOFException ex) {
-            disconnectReason = "Máy chủ đã đóng kết nối";
+            disconnectReason = "Máy đối tác đã đóng kết nối";
         } catch (IOException ex) {
             if (connected.get()) {
                 disconnectReason = "Mất kết nối mạng: " + ex.getMessage();
@@ -300,8 +532,8 @@ public final class ClientSession {
             return;
         }
         long now = System.nanoTime();
-        // Throttle move packets to ~120 Hz (8.3 ms) to avoid saturating TCP queue
-        if (now - lastMouseMoveSentNs < 8_000_000L) {
+        // Throttle move packets to ~165 Hz (6 ms) for silky-smooth cursor responsiveness
+        if (now - lastMouseMoveSentNs < 6_000_000L) {
             return;
         }
         lastMouseMoveSentNs = now;
@@ -380,7 +612,7 @@ public final class ClientSession {
             Object data = Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
             if (data instanceof String text && !text.isBlank()) {
                 sendAsync(PacketType.CLIPBOARD_TEXT, out -> out.writeUTF(text));
-                auditLog.log("CLIPBOARD", remoteEndpoint, "Đã gửi Clipboard tới máy chủ (" + text.length() + " ký tự)");
+                auditLog.log("Clipboard", remoteEndpoint, "Đã gửi nội dung Copy (" + text.length() + " ký tự)");
             }
         } catch (Exception ignored) {
         }
@@ -393,10 +625,6 @@ public final class ClientSession {
         }
     }
 
-    /**
-     * Explicitly sends PacketType.EXIT over DataOutputStream before closing the socket,
-     * fulfilling the exact Topic 7 requirement.
-     */
     public void disconnect() {
         if (!connected.get()) {
             return;
@@ -418,11 +646,11 @@ public final class ClientSession {
         synchronized (writeLock) {
             outStream = null;
         }
-        closeQuietly(socket);
-        socket = null;
+        closeQuietly(activeTransport);
+        activeTransport = null;
 
         if (wasConnected) {
-            auditLog.log("CLIENT_END", remoteEndpoint, reason);
+            auditLog.log("Kết thúc", remoteEndpoint, reason);
             if (observer != null) {
                 observer.onDisconnected(reason);
             }

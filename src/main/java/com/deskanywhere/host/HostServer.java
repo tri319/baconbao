@@ -5,6 +5,7 @@ import com.deskanywhere.mobile.MobileWebGateway;
 import com.deskanywhere.model.PermissionMode;
 import com.deskanywhere.model.StreamStats;
 import com.deskanywhere.network.FileTransferEngine;
+import com.deskanywhere.network.InternetTunnelService;
 import com.deskanywhere.network.LanDiscoveryService;
 import com.deskanywhere.protocol.PacketType;
 import com.deskanywhere.protocol.TcpFrame;
@@ -17,10 +18,12 @@ import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.StringSelection;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -71,6 +74,7 @@ public final class HostServer {
     private final RobotController robotController;
     private final ScreenTileStreamer tileStreamer;
     private final LanDiscoveryService discoveryService = new LanDiscoveryService();
+    private final InternetTunnelService internetTunnel = new InternetTunnelService();
     private final MobileWebGateway mobileGateway;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Object sendLock = new Object();
@@ -84,7 +88,7 @@ public final class HostServer {
     private volatile ApprovalHandler approvalHandler;
 
     private volatile ServerSocket serverSocket;
-    private volatile Socket activeClient;
+    private volatile Closeable activeTransport;
     private volatile DataOutputStream activeOut;
     private volatile FileTransferEngine fileEngine;
     private volatile String connectedPeerName = "";
@@ -137,6 +141,8 @@ public final class HostServer {
                     }
                 }
         );
+        this.mobileGateway.setDesktopTunnelHandler(this::handleTunneledDesktopClient);
+        this.mobileGateway.setExternalControllerLock(this::hasConnectedClient, () -> this.connectedPeerName);
     }
 
     private FileTransferEngine.TransferObserver wrapTransferObserverForDb(FileTransferEngine.TransferObserver delegate) {
@@ -187,12 +193,25 @@ public final class HostServer {
     }
 
     public boolean hasConnectedClient() {
-        Socket s = this.activeClient;
-        return s != null && s.isConnected() && !s.isClosed();
+        return activeTransport != null && activeOut != null;
+    }
+
+    public InternetTunnelService getInternetTunnel() {
+        return internetTunnel;
     }
 
     public boolean hasAnyRemoteController() {
         return hasConnectedClient() || mobileGateway.hasActiveMobileClient();
+    }
+
+    public String getActiveControllerDescription() {
+        if (hasConnectedClient()) {
+            return connectedPeerName;
+        }
+        if (mobileGateway.hasActiveMobileClient()) {
+            return mobileGateway.getActiveMobileName();
+        }
+        return "thiết bị khác";
     }
 
     public MobileWebGateway getMobileGateway() {
@@ -339,6 +358,7 @@ public final class HostServer {
             return;
         }
         discoveryService.stopResponder();
+        internetTunnel.stop();
         mobileGateway.stop();
         disconnectActiveClient("Máy chủ dừng dịch vụ");
         closeQuietly(serverSocket);
@@ -352,13 +372,13 @@ public final class HostServer {
     }
 
     public void disconnectActiveClient(String reason) {
-        Socket client = this.activeClient;
-        if (client != null && !client.isClosed()) {
+        Closeable transport = this.activeTransport;
+        if (transport != null) {
             try {
                 sendFrame(PacketType.EXIT, out -> out.writeUTF(reason == null ? "Ngắt kết nối" : reason));
             } catch (IOException ignored) {
             }
-            closeQuietly(client);
+            closeQuietly(transport);
         }
         mobileGateway.disconnectActiveMobile(reason == null ? "Ngắt kết nối" : reason);
         tileStreamer.stop();
@@ -423,7 +443,7 @@ public final class HostServer {
             }
             try {
                 Socket incoming = ss.accept();
-                if (hasConnectedClient()) {
+                if (hasAnyRemoteController()) {
                     rejectBusySocket(incoming);
                     continue;
                 }
@@ -447,7 +467,7 @@ public final class HostServer {
             if (hello.getType() == PacketType.AUTH_HELLO) {
                 TcpFrame.write(out, PacketType.AUTH_RESULT, w -> {
                     w.writeBoolean(false);
-                    w.writeUTF("Máy chủ đang bận trong một phiên điều khiển khác");
+                    w.writeUTF("Từ chối truy cập: Máy chủ đang được điều khiển bởi " + getActiveControllerDescription());
                     w.writeUTF(NetworkUtils.getLocalHostName());
                     w.writeInt(0);
                     w.writeInt(0);
@@ -459,22 +479,63 @@ public final class HostServer {
         }
     }
 
+    private void handleTunneledDesktopClient(
+            Closeable transportClose,
+            String remoteIp,
+            DataInputStream in,
+            DataOutputStream out) {
+        if (hasAnyRemoteController()) {
+            try {
+                TcpFrame hello = TcpFrame.read(in);
+                if (hello.getType() == PacketType.AUTH_HELLO) {
+                    TcpFrame.write(out, PacketType.AUTH_RESULT, w -> {
+                        w.writeBoolean(false);
+                        w.writeUTF("Từ chối truy cập: Máy chủ đang được điều khiển bởi " + getActiveControllerDescription());
+                        w.writeUTF(NetworkUtils.getLocalHostName());
+                        w.writeInt(0);
+                        w.writeInt(0);
+                        w.writeInt(0);
+                        w.writeByte(PermissionMode.VIEW_ONLY.getCode());
+                    });
+                }
+            } catch (IOException ignored) {
+            } finally {
+                closeQuietly(transportClose);
+            }
+            return;
+        }
+        runDesktopSessionCore(transportClose, null, remoteIp, remoteIp + " (Internet)", in, out);
+    }
+
     private void handleClientSession(Socket socket) {
         String remoteIp = socket.getInetAddress().getHostAddress();
         String remoteEndpoint = remoteIp + ":" + socket.getPort();
-        String disconnectReason = "Kết thúc phiên";
-
         try {
             socket.setTcpNoDelay(true);
             socket.setKeepAlive(true);
             socket.setSoTimeout(8000);
-
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+            runDesktopSessionCore(socket, socket.getInetAddress(), remoteIp, remoteEndpoint, in, out);
+        } catch (IOException ex) {
+            closeQuietly(socket);
+        }
+    }
 
+    private void runDesktopSessionCore(
+            Closeable transport,
+            InetAddress directUdpPeerAddr,
+            String remoteIp,
+            String remoteEndpoint,
+            DataInputStream in,
+            DataOutputStream out) {
+        String disconnectReason = "Kết thúc phiên";
+        boolean sessionEstablished = false;
+
+        try {
             TcpFrame helloFrame = TcpFrame.read(in);
             if (helloFrame.getType() != PacketType.AUTH_HELLO) {
-                closeQuietly(socket);
+                closeQuietly(transport);
                 return;
             }
 
@@ -484,7 +545,9 @@ public final class HostServer {
             int clientUdpPort = helloIn.readInt();
             boolean clientRequestedViewOnly = helloIn.readBoolean();
 
-            socket.setSoTimeout(0);
+            if (transport instanceof Socket sock) {
+                sock.setSoTimeout(0);
+            }
 
             if (requirePin && !securityPin.equals(clientPin)) {
                 auditLog.log("AUTH_FAIL", remoteEndpoint, "Từ chối " + clientName + ": Sai mã PIN");
@@ -497,7 +560,7 @@ public final class HostServer {
                     w.writeInt(0);
                     w.writeByte(PermissionMode.VIEW_ONLY.getCode());
                 });
-                closeQuietly(socket);
+                closeQuietly(transport);
                 return;
             }
 
@@ -516,22 +579,23 @@ public final class HostServer {
                         w.writeInt(0);
                         w.writeByte(PermissionMode.VIEW_ONLY.getCode());
                     });
-                    closeQuietly(socket);
+                    closeQuietly(transport);
                     return;
                 }
                 grantedMode = decision.grantedMode();
             }
 
-            this.activeClient = socket;
+            sessionEstablished = true;
+            this.activeTransport = transport;
             synchronized (sendLock) {
                 this.activeOut = out;
             }
-            this.connectedPeerName = clientName + " (" + remoteIp + ")";
+            boolean isInternetTunnel = (directUdpPeerAddr == null);
+            this.connectedPeerName = clientName + " (" + remoteIp + (isInternetTunnel ? " • Xuyên mạng" : "") + ")";
             this.defaultPermission = grantedMode;
             this.robotController.setPermissionMode(grantedMode);
             this.fileEngine = new FileTransferEngine(this::sendFrame, transferObserver);
 
-            // Persist Controller Device & New Session into 3NF SQL Server
             if (dbManager != null && dbManager.isOnline()) {
                 if (localHostDeviceId <= 0) {
                     refreshLocalHostRegistrationInDb();
@@ -540,7 +604,7 @@ public final class HostServer {
                         "DESKTOP-" + clientName + "-" + remoteIp,
                         clientName,
                         "DESKTOP",
-                        "Desktop Client",
+                        isInternetTunnel ? "Desktop (Internet Tunnel)" : "Desktop Client",
                         null,
                         null,
                         remoteIp
@@ -555,8 +619,10 @@ public final class HostServer {
                 );
             }
 
-            InetSocketAddress initialUdpTarget = new InetSocketAddress(socket.getInetAddress(), clientUdpPort);
-            int serverUdpPort = tileStreamer.start(initialUdpTarget);
+            InetSocketAddress initialUdpTarget = (directUdpPeerAddr != null && clientUdpPort > 0)
+                    ? new InetSocketAddress(directUdpPeerAddr, clientUdpPort)
+                    : null;
+            int serverUdpPort = tileStreamer.start(initialUdpTarget, this::sendScreenTileFrame);
             Dimension screen = robotController.getScreenSize();
             final PermissionMode finalGranted = grantedMode;
 
@@ -570,64 +636,88 @@ public final class HostServer {
                 w.writeByte(finalGranted.getCode());
             });
 
-            auditLog.log("CONNECTED", connectedPeerName,
-                    "Phiên bắt đầu — Quyền: " + finalGranted.getDisplayName() + ", UDP Stream: " + serverUdpPort);
+            auditLog.log("Kết nối", connectedPeerName,
+                    "Phiên bắt đầu (" + (isInternetTunnel ? "Xuyên mạng TLS WebSocket" : "Mạng LAN") + ") — " + finalGranted.getDisplayName());
             if (observer != null) {
                 observer.onStateChanged(State.CONNECTED, "Đang kết nối: " + connectedPeerName);
             }
 
-            Thread pingThread = new Thread(() -> hostPingLoop(socket), "DeskAnywhere-Host-Ping");
+            Thread pingThread = new Thread(() -> hostPingLoop(transport), "DeskAnywhere-Host-Ping");
             pingThread.setDaemon(true);
             pingThread.start();
 
-            while (running.get() && !socket.isClosed()) {
+            while (running.get() && this.activeTransport == transport) {
                 TcpFrame frame = TcpFrame.read(in);
                 if (!processClientFrame(frame)) {
-                    disconnectReason = "Client gửi lệnh EXIT kết thúc phiên";
-                    auditLog.log("EXIT", connectedPeerName, disconnectReason);
+                    disconnectReason = "Đối tác chủ động thoát (EXIT)";
+                    auditLog.log("Ngắt kết nối", connectedPeerName, disconnectReason);
                     break;
                 }
             }
         } catch (EOFException ex) {
             disconnectReason = "Máy điều khiển đã đóng kết nối";
-            auditLog.log("DISCONNECT", remoteEndpoint, disconnectReason);
+            if (sessionEstablished) {
+                auditLog.log("Ngắt kết nối", remoteEndpoint, disconnectReason);
+            }
         } catch (IOException ex) {
             disconnectReason = "Ngắt kết nối: " + ex.getMessage();
-            if (running.get()) {
-                auditLog.log("DISCONNECT", remoteEndpoint, disconnectReason);
+            if (running.get() && sessionEstablished) {
+                auditLog.log("Ngắt kết nối", remoteEndpoint, disconnectReason);
             }
         } finally {
-            long streamedBytes = tileStreamer.snapshotStats(lastMeasuredRttMs).totalBytesTransferred();
-            if (dbManager != null && activeDbSessionId > 0) {
-                dbManager.closeSessionAsync(activeDbSessionId, streamedBytes, disconnectReason);
-                activeDbSessionId = -1L;
+            if (sessionEstablished) {
+                long streamedBytes = tileStreamer.snapshotStats(lastMeasuredRttMs).totalBytesTransferred();
+                if (dbManager != null && activeDbSessionId > 0) {
+                    dbManager.closeSessionAsync(activeDbSessionId, streamedBytes, disconnectReason);
+                    activeDbSessionId = -1L;
+                }
+                tileStreamer.stop();
+                robotController.releaseAllInputs();
+                if (fileEngine != null) {
+                    fileEngine.shutdown();
+                    fileEngine = null;
+                }
+                synchronized (sendLock) {
+                    if (this.activeTransport == transport) {
+                        activeOut = null;
+                    }
+                }
+                if (this.activeTransport == transport) {
+                    activeTransport = null;
+                    connectedPeerName = "";
+                    lastMeasuredRttMs = 0.0;
+                }
+                if (running.get() && observer != null) {
+                    observer.onStateChanged(State.LISTENING, "Đang lắng nghe cổng " + listenPort);
+                }
             }
-            tileStreamer.stop();
-            robotController.releaseAllInputs();
-            if (fileEngine != null) {
-                fileEngine.shutdown();
-                fileEngine = null;
-            }
-            synchronized (sendLock) {
-                activeOut = null;
-            }
-            activeClient = null;
-            connectedPeerName = "";
-            lastMeasuredRttMs = 0.0;
-            closeQuietly(socket);
-
-            if (running.get() && observer != null) {
-                observer.onStateChanged(State.LISTENING, "Đang lắng nghe cổng " + listenPort);
-            }
+            closeQuietly(transport);
         }
     }
 
-    private void hostPingLoop(Socket sessionSocket) {
-        while (running.get() && sessionSocket == activeClient && !sessionSocket.isClosed()) {
+    private void sendScreenTileFrame(
+            int frameId, int tileIdx, int tx, int ty, int tw, int th, int screenW, int screenH, byte[] jpegBytes)
+            throws IOException {
+        sendFrame(PacketType.SCREEN_TILE, out -> {
+            out.writeInt(frameId);
+            out.writeShort(tileIdx);
+            out.writeShort(tx);
+            out.writeShort(ty);
+            out.writeShort(tw);
+            out.writeShort(th);
+            out.writeShort(screenW);
+            out.writeShort(screenH);
+            out.writeInt(jpegBytes.length);
+            out.write(jpegBytes);
+        });
+    }
+
+    private void hostPingLoop(Closeable sessionTransport) {
+        while (running.get() && sessionTransport == activeTransport) {
             try {
                 long nowNs = System.nanoTime();
                 sendFrame(PacketType.PING, out -> out.writeLong(nowNs));
-                Thread.sleep(1500);
+                Thread.sleep(2000);
             } catch (Exception ex) {
                 break;
             }

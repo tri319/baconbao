@@ -37,6 +37,7 @@ public final class MobileQrPanel extends JPanel {
 
     private final HostServer hostServer;
     private final Runnable onStartServerRequested;
+    private final Runnable onToggleInternetTunnel;
 
     private final StatusBadge mobileStatusBadge = new StatusBadge("Chưa bật kết nối", UiTheme.TEXT_MUTED);
     private final JComboBox<String> lanIpCombo = new JComboBox<>();
@@ -48,13 +49,16 @@ public final class MobileQrPanel extends JPanel {
     private final JLabel activePhoneLabel = new JLabel("Đang chờ điện thoại quét mã QR...");
     private final ModernButton startGatewayBtn = new ModernButton(
             "Bật kết nối", VectorIcons.of(VectorIcons.Kind.PHONE), ButtonVariant.PRIMARY);
+    private final ModernButton internet4gBtn = new ModernButton(
+            "Bật QR 4G / Khác mạng", VectorIcons.of(VectorIcons.Kind.GLOBE), ButtonVariant.ACCENT);
     private final ModernButton kickMobileBtn = new ModernButton(
             "Ngắt ĐT", VectorIcons.of(VectorIcons.Kind.DISCONNECT), ButtonVariant.DANGER);
 
-    public MobileQrPanel(HostServer hostServer, Runnable onStartServerRequested) {
+    public MobileQrPanel(HostServer hostServer, Runnable onStartServerRequested, Runnable onToggleInternetTunnel) {
         super(new BorderLayout(0, 16));
         this.hostServer = hostServer;
         this.onStartServerRequested = onStartServerRequested;
+        this.onToggleInternetTunnel = onToggleInternetTunnel;
         setOpaque(false);
 
         List<String> ips = NetworkUtils.discoverLocalIpv4Addresses();
@@ -192,9 +196,9 @@ public final class MobileQrPanel extends JPanel {
         rightBox.add(guideTitle);
         rightBox.add(Box.createVerticalStrut(8));
 
-        rightBox.add(createStepLabel("• Bước 1: Cho Điện thoại và Máy tính bắt chung 1 mạng Wi-Fi (hoặc bật 4G trên Điện thoại phát Wi-Fi cho Máy tính)."));
+        rightBox.add(createStepLabel("• Bước 1: Dùng chung Wi-Fi, HOẶC bấm nút \"Bật QR 4G / Khác mạng\" bên dưới nếu Điện thoại dùng 4G/5G khác mạng với Máy tính."));
         rightBox.add(Box.createVerticalStrut(8));
-        rightBox.add(createStepLabel("• Bước 2: Mở Camera trên iPhone hoặc Android quét mã QR bên trái để mở giao diện điều khiển trên trình duyệt."));
+        rightBox.add(createStepLabel("• Bước 2: Mở Camera trên iPhone hoặc Android quét mã QR bên trái (nếu trình duyệt hỏi \"Enter site\", bấm chọn để mở giao diện điều khiển)."));
         rightBox.add(Box.createVerticalStrut(8));
         rightBox.add(createStepLabel("• Bước 3: Vuốt ngón tay trên màn hình điện thoại như bàn di chuột (Trackpad), chạm để nhấp chuột, mở Bàn phím để gõ tiếng Việt."));
 
@@ -216,6 +220,13 @@ public final class MobileQrPanel extends JPanel {
             refreshQrAndState();
         });
         actionRow.add(startGatewayBtn);
+
+        internet4gBtn.addActionListener(e -> {
+            if (onToggleInternetTunnel != null) {
+                onToggleInternetTunnel.run();
+            }
+        });
+        actionRow.add(internet4gBtn);
 
         kickMobileBtn.setEnabled(false);
         kickMobileBtn.addActionListener(e -> {
@@ -259,7 +270,19 @@ public final class MobileQrPanel extends JPanel {
         int port = hostServer != null ? hostServer.getMobileGateway().getListenPort() : 8080;
         webPortField.setText(String.valueOf(port));
 
-        String url = "http://" + ip + ":" + port;
+        String publicHttps = (hostServer != null) ? hostServer.getInternetTunnel().getCurrentHttpsUrl() : "";
+        boolean tunnelActive = publicHttps != null && !publicHttps.isBlank();
+
+        String url;
+        if (tunnelActive) {
+            url = publicHttps;
+            internet4gBtn.setText("Tắt QR 4G");
+            internet4gBtn.setVariant(ButtonVariant.DANGER);
+        } else {
+            url = "http://" + ip + ":" + port;
+            internet4gBtn.setText("Bật QR 4G / Khác mạng");
+            internet4gBtn.setVariant(ButtonVariant.ACCENT);
+        }
         if (embedPinCheck.isSelected() && hostServer != null) {
             url += "/?pin=" + hostServer.getSecurityPin();
         }
@@ -277,9 +300,14 @@ public final class MobileQrPanel extends JPanel {
                 activePhoneLabel.setText(phone + " (" + hostServer.getPermissionMode().getDisplayName() + ")");
                 activePhoneLabel.setForeground(UiTheme.STATUS_LIVE);
                 kickMobileBtn.setEnabled(true);
+            } else if (tunnelActive) {
+                mobileStatusBadge.updateStatus("Sẵn sàng quét qua 4G / Internet", UiTheme.STATUS_LIVE);
+                activePhoneLabel.setText("Chế độ Xuyên mạng đang BẬT — Điện thoại dùng 4G/Wi-Fi bất kỳ đều quét QR được");
+                activePhoneLabel.setForeground(UiTheme.ACCENT);
+                kickMobileBtn.setEnabled(false);
             } else {
-                mobileStatusBadge.updateStatus("Sẵn sàng quét mã QR", UiTheme.STATUS_LIVE);
-                activePhoneLabel.setText("Sẵn sàng — Hãy dùng điện thoại quét mã QR bên trái");
+                mobileStatusBadge.updateStatus("Sẵn sàng quét mã QR (Chung Wi-Fi)", UiTheme.STATUS_LIVE);
+                activePhoneLabel.setText("Sẵn sàng (Chung Wi-Fi) — Nếu khác mạng hãy bấm \"Bật QR 4G / Khác mạng\"");
                 activePhoneLabel.setForeground(UiTheme.TEXT_PRIMARY);
                 kickMobileBtn.setEnabled(false);
             }

@@ -37,7 +37,8 @@ public final class VectorIcons {
         PAUSE,
         PLAY,
         PHONE,
-        DATABASE
+        DATABASE,
+        GLOBE
     }
 
     private VectorIcons() {
@@ -242,6 +243,11 @@ public final class VectorIcons {
                         mid.moveTo(2f, 8f);
                         mid.quadTo(8f, 11.2f, 14f, 8f);
                         g2.draw(mid);
+                    }
+                    case GLOBE -> {
+                        g2.drawOval(2, 2, 12, 12);
+                        g2.drawOval(5, 2, 6, 12);
+                        g2.draw(new Line2D.Float(2.2f, 8f, 13.8f, 8f));
                     }
                 }
             } finally {

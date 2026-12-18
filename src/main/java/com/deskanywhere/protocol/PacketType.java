@@ -15,9 +15,10 @@ public enum PacketType {
     KEY_EVENT((byte) 0x13),
     SYSTEM_SHORTCUT((byte) 0x14),
 
-    // Stream & permission negotiation
+    // Stream & permission negotiation (+ TCP/WebSocket dirty-tile fallback for cross-network Internet sessions)
     STREAM_CONFIG((byte) 0x20),
     PERMISSION_UPDATE((byte) 0x21),
+    SCREEN_TILE((byte) 0x22),
 
     // Collaboration: Live chat & Clipboard sync
     CHAT_MESSAGE((byte) 0x30),

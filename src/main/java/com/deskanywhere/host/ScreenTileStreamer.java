@@ -45,16 +45,23 @@ public final class ScreenTileStreamer {
     public static final int TOTAL_TILES = GRID_COLS * GRID_ROWS;
     private static final int AUTO_KEYFRAME_INTERVAL = 50;
 
+    @FunctionalInterface
+    public interface TcpTileSender {
+        void sendTile(int frameId, int tileIdx, int tx, int ty, int tw, int th, int screenW, int screenH, byte[] jpegBytes) throws IOException;
+    }
+
     private final Robot robot;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean udpPunchConfirmed = new AtomicBoolean(false);
     private final AtomicBoolean forceKeyframeFlag = new AtomicBoolean(true);
     private final AtomicLong totalBytesSent = new AtomicLong(0);
     private final AtomicLong totalFramesSent = new AtomicLong(0);
 
     private volatile DatagramSocket udpSocket;
     private volatile InetSocketAddress clientUdpTarget;
-    private volatile float jpegQuality = 0.65f;
-    private volatile int targetFps = 20;
+    private volatile TcpTileSender tcpTileSender;
+    private volatile float jpegQuality = 0.62f;
+    private volatile int targetFps = 36;
     private volatile boolean dirtyTilesOnly = true;
 
     private volatile double currentFps;
@@ -71,29 +78,46 @@ public final class ScreenTileStreamer {
     }
 
     public synchronized int start(InetSocketAddress initialTarget) throws IOException {
+        return start(initialTarget, null);
+    }
+
+    public synchronized int start(InetSocketAddress initialTarget, TcpTileSender tcpFallbackSender) throws IOException {
         stop();
-        DatagramSocket socket = new DatagramSocket(0);
-        socket.setSendBufferSize(2 * 1024 * 1024);
-        this.udpSocket = socket;
+        this.tcpTileSender = tcpFallbackSender;
         this.clientUdpTarget = initialTarget;
+        this.udpPunchConfirmed.set(false);
         this.running.set(true);
         this.forceKeyframeFlag.set(true);
         this.totalBytesSent.set(0);
         this.totalFramesSent.set(0);
 
-        handshakeListenThread = new Thread(this::listenForClientUdpPunch, "DeskAnywhere-UDP-HostHandshake");
-        handshakeListenThread.setDaemon(true);
-        handshakeListenThread.start();
+        int boundPort = 0;
+        if (initialTarget != null) {
+            DatagramSocket socket = new DatagramSocket(0);
+            socket.setSendBufferSize(2 * 1024 * 1024);
+            this.udpSocket = socket;
+            boundPort = socket.getLocalPort();
 
-        captureThread = new Thread(this::captureLoop, "DeskAnywhere-UDP-ScreenStreamer");
+            handshakeListenThread = new Thread(this::listenForClientUdpPunch, "DeskAnywhere-UDP-HostHandshake");
+            handshakeListenThread.setDaemon(true);
+            handshakeListenThread.start();
+        } else {
+            // Internet WebSocket / TCP-only cross-network mode: smooth 28 FPS with compact 54% JPEG tiles
+            this.targetFps = Math.min(this.targetFps, 28);
+            this.jpegQuality = Math.min(this.jpegQuality, 0.54f);
+        }
+
+        captureThread = new Thread(this::captureLoop, "DeskAnywhere-ScreenStreamer");
         captureThread.setDaemon(true);
         captureThread.start();
 
-        return socket.getLocalPort();
+        return boundPort;
     }
 
     public synchronized void stop() {
         running.set(false);
+        udpPunchConfirmed.set(false);
+        tcpTileSender = null;
         DatagramSocket sock = this.udpSocket;
         this.udpSocket = null;
         if (sock != null && !sock.isClosed()) {
@@ -114,7 +138,7 @@ public final class ScreenTileStreamer {
     public void configure(int qualityPercent, int fps, boolean dirtyOnly, boolean requestKeyframe) {
         int clampedQ = Math.max(25, Math.min(90, qualityPercent));
         this.jpegQuality = clampedQ / 100.0f;
-        this.targetFps = Math.max(5, Math.min(30, fps));
+        this.targetFps = Math.max(10, Math.min(60, fps));
         this.dirtyTilesOnly = dirtyOnly;
         if (requestKeyframe) {
             this.forceKeyframeFlag.set(true);
@@ -153,6 +177,7 @@ public final class ScreenTileStreamer {
                     SocketAddress remote = pkt.getSocketAddress();
                     if (remote instanceof InetSocketAddress inetAddr) {
                         this.clientUdpTarget = inetAddr;
+                        this.udpPunchConfirmed.set(true);
                         this.forceKeyframeFlag.set(true);
                     }
                 }
@@ -168,121 +193,151 @@ public final class ScreenTileStreamer {
         long[] previousHashes = new long[TOTAL_TILES];
         Arrays.fill(previousHashes, Long.MIN_VALUE);
 
+        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
+        ImageWriter reusableWriter = writers.hasNext() ? writers.next() : null;
+        ImageWriteParam reusableParam = (reusableWriter != null) ? reusableWriter.getDefaultWriteParam() : null;
+        ByteArrayOutputStream reusableJpegOut = new ByteArrayOutputStream(16384);
+        BufferedImage reusableTileImg = null;
+
         int frameCounter = 0;
         long statsWindowStart = System.nanoTime();
         long windowBytes = 0;
         int windowFrames = 0;
 
-        while (running.get()) {
-            long frameStartNs = System.nanoTime();
-            InetSocketAddress target = this.clientUdpTarget;
-            DatagramSocket sock = this.udpSocket;
+        try {
+            while (running.get()) {
+                long frameStartNs = System.nanoTime();
+                InetSocketAddress target = this.clientUdpTarget;
+                DatagramSocket sock = this.udpSocket;
+                TcpTileSender fallback = this.tcpTileSender;
+                boolean useUdp = (target != null && sock != null && !sock.isClosed())
+                        && (udpPunchConfirmed.get() || fallback == null);
+                boolean canSend = useUdp || (fallback != null);
 
-            if (target != null && sock != null && !sock.isClosed()) {
-                try {
-                    Dimension screenSize = Toolkit.getDefaultToolkit().getScreenSize();
-                    int screenW = Math.max(64, screenSize.width);
-                    int screenH = Math.max(64, screenSize.height);
+                if (canSend) {
+                    try {
+                        Dimension screenSize = Toolkit.getDefaultToolkit().getScreenSize();
+                        int screenW = Math.max(64, screenSize.width);
+                        int screenH = Math.max(64, screenSize.height);
 
-                    if (screenW != lastScreenW || screenH != lastScreenH) {
-                        lastScreenW = screenW;
-                        lastScreenH = screenH;
-                        Arrays.fill(previousHashes, Long.MIN_VALUE);
-                        forceKeyframeFlag.set(true);
-                    }
-
-                    BufferedImage capture = robot.createScreenCapture(new Rectangle(0, 0, screenW, screenH));
-                    overlayCursorIndicator(capture);
-
-                    frameCounter++;
-                    boolean keyframe = forceKeyframeFlag.getAndSet(false)
-                            || !dirtyTilesOnly
-                            || (frameCounter % AUTO_KEYFRAME_INTERVAL == 1);
-
-                    int sentTilesThisFrame = 0;
-                    long sentBytesThisFrame = 0;
-
-                    int baseTileW = screenW / GRID_COLS;
-                    int baseTileH = screenH / GRID_ROWS;
-                    int[] pixelBuf = null;
-
-                    for (int row = 0; row < GRID_ROWS; row++) {
-                        int ty = row * baseTileH;
-                        int th = (row == GRID_ROWS - 1) ? (screenH - ty) : baseTileH;
-
-                        for (int col = 0; col < GRID_COLS; col++) {
-                            int tx = col * baseTileW;
-                            int tw = (col == GRID_COLS - 1) ? (screenW - tx) : baseTileW;
-                            int tileIdx = row * GRID_COLS + col;
-
-                            int needed = tw * th;
-                            if (pixelBuf == null || pixelBuf.length < needed) {
-                                pixelBuf = new int[needed];
-                            }
-                            capture.getRGB(tx, ty, tw, th, pixelBuf, 0, tw);
-                            long hash = computeFastHash(pixelBuf, needed);
-
-                            if (!keyframe && previousHashes[tileIdx] == hash) {
-                                continue;
-                            }
-                            previousHashes[tileIdx] = hash;
-
-                            BufferedImage tileImg = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
-                            tileImg.setRGB(0, 0, tw, th, pixelBuf, 0, tw);
-
-                            byte[] jpegBytes = compressJpeg(tileImg, jpegQuality);
-                            List<byte[]> udpPackets = UdpTileCodec.encodeTile(
-                                    frameCounter,
-                                    tileIdx,
-                                    keyframe,
-                                    tx,
-                                    ty,
-                                    tw,
-                                    th,
-                                    screenW,
-                                    screenH,
-                                    jpegBytes
-                            );
-
-                            for (byte[] datagramBytes : udpPackets) {
-                                DatagramPacket packet = new DatagramPacket(datagramBytes, datagramBytes.length, target);
-                                sock.send(packet);
-                                sentBytesThisFrame += datagramBytes.length;
-                            }
-                            sentTilesThisFrame++;
+                        if (screenW != lastScreenW || screenH != lastScreenH) {
+                            lastScreenW = screenW;
+                            lastScreenH = screenH;
+                            Arrays.fill(previousHashes, Long.MIN_VALUE);
+                            forceKeyframeFlag.set(true);
                         }
+
+                        BufferedImage capture = robot.createScreenCapture(new Rectangle(0, 0, screenW, screenH));
+                        overlayCursorIndicator(capture);
+
+                        frameCounter++;
+                        boolean keyframe = forceKeyframeFlag.getAndSet(false)
+                                || !dirtyTilesOnly
+                                || (frameCounter % AUTO_KEYFRAME_INTERVAL == 1);
+
+                        int sentTilesThisFrame = 0;
+                        long sentBytesThisFrame = 0;
+
+                        int baseTileW = screenW / GRID_COLS;
+                        int baseTileH = screenH / GRID_ROWS;
+                        int[] pixelBuf = null;
+
+                        for (int row = 0; row < GRID_ROWS; row++) {
+                            int ty = row * baseTileH;
+                            int th = (row == GRID_ROWS - 1) ? (screenH - ty) : baseTileH;
+
+                            for (int col = 0; col < GRID_COLS; col++) {
+                                int tx = col * baseTileW;
+                                int tw = (col == GRID_COLS - 1) ? (screenW - tx) : baseTileW;
+                                int tileIdx = row * GRID_COLS + col;
+
+                                int needed = tw * th;
+                                if (pixelBuf == null || pixelBuf.length < needed) {
+                                    pixelBuf = new int[needed];
+                                }
+                                capture.getRGB(tx, ty, tw, th, pixelBuf, 0, tw);
+                                long hash = computeFastHash(pixelBuf, needed);
+
+                                if (!keyframe && previousHashes[tileIdx] == hash) {
+                                    continue;
+                                }
+                                previousHashes[tileIdx] = hash;
+
+                                if (reusableTileImg == null
+                                        || reusableTileImg.getWidth() != tw
+                                        || reusableTileImg.getHeight() != th) {
+                                    reusableTileImg = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
+                                }
+                                reusableTileImg.setRGB(0, 0, tw, th, pixelBuf, 0, tw);
+
+                                byte[] jpegBytes = compressJpegFast(
+                                        reusableTileImg, jpegQuality, reusableWriter, reusableParam, reusableJpegOut);
+
+                                if (useUdp) {
+                                    List<byte[]> udpPackets = UdpTileCodec.encodeTile(
+                                            frameCounter,
+                                            tileIdx,
+                                            keyframe,
+                                            tx,
+                                            ty,
+                                            tw,
+                                            th,
+                                            screenW,
+                                            screenH,
+                                            jpegBytes
+                                    );
+                                    for (byte[] datagramBytes : udpPackets) {
+                                        DatagramPacket packet = new DatagramPacket(datagramBytes, datagramBytes.length, target);
+                                        sock.send(packet);
+                                        sentBytesThisFrame += datagramBytes.length;
+                                    }
+                                } else if (fallback != null) {
+                                    fallback.sendTile(frameCounter, tileIdx, tx, ty, tw, th, screenW, screenH, jpegBytes);
+                                    sentBytesThisFrame += jpegBytes.length + 24;
+                                }
+                                sentTilesThisFrame++;
+                            }
+                        }
+
+                        lastActiveTiles = sentTilesThisFrame;
+                        totalBytesSent.addAndGet(sentBytesThisFrame);
+                        totalFramesSent.incrementAndGet();
+
+                        windowBytes += sentBytesThisFrame;
+                        windowFrames++;
+                    } catch (IOException ioEx) {
+                        if (!useUdp) {
+                            break;
+                        }
+                    } catch (Exception ignored) {
                     }
+                }
 
-                    lastActiveTiles = sentTilesThisFrame;
-                    totalBytesSent.addAndGet(sentBytesThisFrame);
-                    totalFramesSent.incrementAndGet();
+                long nowNs = System.nanoTime();
+                double elapsedWindowSec = (nowNs - statsWindowStart) / 1_000_000_000.0;
+                if (elapsedWindowSec >= 0.75) {
+                    currentFps = windowFrames / elapsedWindowSec;
+                    currentKbps = (windowBytes / 1024.0) / elapsedWindowSec;
+                    windowBytes = 0;
+                    windowFrames = 0;
+                    statsWindowStart = nowNs;
+                }
 
-                    windowBytes += sentBytesThisFrame;
-                    windowFrames++;
-                } catch (Exception ignored) {
+                long frameBudgetNs = 1_000_000_000L / Math.max(10, targetFps);
+                long spentNs = System.nanoTime() - frameStartNs;
+                long sleepMs = (frameBudgetNs - spentNs) / 1_000_000L;
+                if (sleepMs > 1) {
+                    try {
+                        Thread.sleep(sleepMs);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
             }
-
-            long nowNs = System.nanoTime();
-            double elapsedWindowSec = (nowNs - statsWindowStart) / 1_000_000_000.0;
-            if (elapsedWindowSec >= 0.75) {
-                currentFps = windowFrames / elapsedWindowSec;
-                currentKbps = (windowBytes / 1024.0) / elapsedWindowSec;
-                windowBytes = 0;
-                windowFrames = 0;
-                statsWindowStart = nowNs;
-            }
-
-            long frameBudgetNs = 1_000_000_000L / Math.max(5, targetFps);
-            long spentNs = System.nanoTime() - frameStartNs;
-            long sleepMs = (frameBudgetNs - spentNs) / 1_000_000L;
-            if (sleepMs > 1) {
-                try {
-                    Thread.sleep(sleepMs);
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
+        } finally {
+            if (reusableWriter != null) {
+                reusableWriter.dispose();
             }
         }
     }
@@ -327,26 +382,28 @@ public final class ScreenTileStreamer {
         return h;
     }
 
-    private static byte[] compressJpeg(BufferedImage image, float quality) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
-        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
-        if (!writers.hasNext()) {
-            ImageIO.write(image, "jpg", baos);
-            return baos.toByteArray();
+    private static byte[] compressJpegFast(
+            BufferedImage image,
+            float quality,
+            ImageWriter writer,
+            ImageWriteParam param,
+            ByteArrayOutputStream buffer) throws IOException {
+        buffer.reset();
+        if (writer == null || param == null) {
+            ImageIO.write(image, "jpg", buffer);
+            return buffer.toByteArray();
         }
-        ImageWriter writer = writers.next();
-        try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(baos)) {
+        if (param.canWriteCompressed()) {
+            param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+            param.setCompressionQuality(quality);
+        }
+        try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(buffer)) {
             writer.setOutput(ios);
-            ImageWriteParam param = writer.getDefaultWriteParam();
-            if (param.canWriteCompressed()) {
-                param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-                param.setCompressionQuality(quality);
-            }
             writer.write(null, new IIOImage(image, null, null), param);
             ios.flush();
-        } finally {
-            writer.dispose();
+            // Detach writer BEFORE ios closes so subsequent tiles never throw IOException("closed")
+            writer.setOutput(null);
         }
-        return baos.toByteArray();
+        return buffer.toByteArray();
     }
 }
