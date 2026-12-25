@@ -421,12 +421,13 @@ public final class PhienMayKhach {
         String localName = TienIchMang.getLocalHostName();
         String cleanPin = pin == null ? "" : pin.replaceAll("\\s+", "");
 
-        KeyPair clientEc = null;
-        byte[] clientPubBytes = new byte[0];
+        KeyPair clientEc;
+        byte[] clientPubBytes;
         try {
             clientEc = MaHoaPhien.generateEphemeralEcKeyPair();
             clientPubBytes = clientEc.getPublic().getEncoded();
-        } catch (Exception ignored) {
+        } catch (Exception ex) {
+            throw new IOException("Không thể khởi tạo khóa ECDH secp256r1 cho phiên E2EE: " + ex.getMessage(), ex);
         }
         final byte[] finalClientPub = clientPubBytes;
 
@@ -456,16 +457,20 @@ public final class PhienMayKhach {
         CheDoQuyen granted = CheDoQuyen.fromCode(authIn.readByte());
 
         MaHoaPhien negotiatedCrypto = null;
-        if (accepted && clientEc != null && authIn.available() >= 2) {
+        if (accepted) {
+            if (authIn.available() < 2) {
+                throw new IOException("Từ chối kết nối: Máy chủ không gửi khóa công khai ECDH để bật mã hóa đầu-cuối.");
+            }
             int hostPubLen = authIn.readUnsignedShort();
-            if (hostPubLen > 0 && authIn.available() >= hostPubLen) {
-                byte[] hostPub = new byte[hostPubLen];
-                authIn.readFully(hostPub);
-                try {
-                    negotiatedCrypto = MaHoaPhien.deriveFromEcdh(clientEc, hostPub, cleanPin, false);
-                } catch (Exception ex) {
-                    throw new IOException("Lỗi xác thực khóa mã hóa đầu-cuối ECDH: " + ex.getMessage(), ex);
-                }
+            if (hostPubLen <= 0 || hostPubLen > 512 || authIn.available() < hostPubLen) {
+                throw new IOException("Từ chối kết nối: Khóa công khai ECDH từ máy chủ không hợp lệ.");
+            }
+            byte[] hostPub = new byte[hostPubLen];
+            authIn.readFully(hostPub);
+            try {
+                negotiatedCrypto = MaHoaPhien.deriveFromEcdh(clientEc, hostPub, cleanPin, false);
+            } catch (Exception ex) {
+                throw new IOException("Lỗi xác thực khóa mã hóa đầu-cuối ECDH: " + ex.getMessage(), ex);
             }
         }
         int monCount = (accepted && authIn.available() >= 2) ? Math.max(1, authIn.readUnsignedShort()) : 1;

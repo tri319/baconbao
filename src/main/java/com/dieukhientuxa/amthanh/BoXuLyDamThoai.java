@@ -38,6 +38,16 @@ public final class BoXuLyDamThoai {
     private final AtomicBoolean callActive = new AtomicBoolean(false);
     private final AtomicBoolean micMuted = new AtomicBoolean(false);
     private final BlockingQueue<byte[]> playbackQueue = new LinkedBlockingQueue<>(32);
+    private volatile SpeechFrameListener speechFrameListener;
+
+    @FunctionalInterface
+    public interface SpeechFrameListener {
+        void onPcmFrame(String speakerLabel, byte[] pcmLittleEndian, int sampleRate);
+    }
+
+    public void setSpeechFrameListener(SpeechFrameListener listener) {
+        this.speechFrameListener = listener;
+    }
 
     private volatile TargetDataLine micLine;
     private volatile SourceDataLine speakerLine;
@@ -246,6 +256,10 @@ public final class BoXuLyDamThoai {
             }
 
             byte[] ulawPacket = encodeMuLawPacket(rateTag, pcmBytes, samplesPerFrame);
+            SpeechFrameListener listener = this.speechFrameListener;
+            if (listener != null) {
+                listener.onPcmFrame("Bạn", pcmBytes.clone(), sampleRate);
+            }
             if (outgoingPacketSender != null) {
                 outgoingPacketSender.accept(ulawPacket);
             }
@@ -261,6 +275,10 @@ public final class BoXuLyDamThoai {
                 }
                 int rate = (pkt[0] == RATE_TAG_8K) ? FALLBACK_SAMPLE_RATE : DEFAULT_SAMPLE_RATE;
                 byte[] pcm = decodeMuLawPacket(pkt);
+                SpeechFrameListener listener = this.speechFrameListener;
+                if (listener != null) {
+                    listener.onPcmFrame("Đối tác", pcm, rate);
+                }
                 SourceDataLine spk = ensureSpeakerLine(rate);
                 if (spk != null && spk.isOpen()) {
                     spk.write(pcm, 0, pcm.length);

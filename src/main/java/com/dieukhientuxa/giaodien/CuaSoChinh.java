@@ -1,5 +1,7 @@
 package com.dieukhientuxa.giaodien;
 
+import com.dieukhientuxa.ai.BoPhatHienBatThuongAi;
+import com.dieukhientuxa.ai.BoPhuDeTomTatAi;
 import com.dieukhientuxa.maykhach.PhienMayKhach;
 import com.dieukhientuxa.csdl.CauHinhCsdl;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql;
@@ -79,12 +81,16 @@ import javax.swing.table.DefaultTableModel;
 public final class CuaSoChinh extends JFrame {
 
     public static final String VIEW_OVERVIEW = "OVERVIEW";
+    public static final String VIEW_CONTACTS = "CONTACTS";
     public static final String VIEW_MOBILE = "MOBILE";
     public static final String VIEW_LAN = "LAN";
     public static final String VIEW_SETTINGS = "SETTINGS";
+    public static final String VIEW_AI = "AI";
 
     private final KhoNhatKyHeThong auditLog = new KhoNhatKyHeThong();
     private final QuanLyCsdlSql dbManager = new QuanLyCsdlSql(CauHinhCsdl.load());
+    private final BoPhatHienBatThuongAi anomalyEngine = new BoPhatHienBatThuongAi(dbManager);
+    private final BoPhuDeTomTatAi captionEngine = new BoPhuDeTomTatAi(dbManager);
     private final DanhBaThietBiGanDay recentPeersStore = new DanhBaThietBiGanDay();
     private final CardLayout contentCards = new CardLayout();
     private final JPanel contentContainer = new JPanel(contentCards);
@@ -121,12 +127,18 @@ public final class CuaSoChinh extends JFrame {
             "Tốc độ cao — Cho mạng Wi-Fi yếu"
     });
     private final JComboBox<String> hostFpsCombo = new JComboBox<>(new String[]{
-            "36 hình/giây (Mượt — Khuyên dùng)",
-            "60 hình/giây (Siêu mượt LAN)",
-            "20 hình/giây (Tiết kiệm mạng)"
+            "60 hình/giây (Siêu mượt — Khuyên dùng)",
+            "45 hình/giây (Cân bằng)",
+            "24 hình/giây (Tiết kiệm mạng)"
     });
     private NganTroChuyenTruyenTep hostCollabPanel;
     private BangMaQrDiDong mobileQrPanel;
+    private BangDangNhapDanhBa contactsPanel;
+    private BangTroLyAi aiPanel;
+    private final JLabel sidebarAccountLabel = new JLabel("Chưa đăng nhập");
+    private final JLabel sidebarAccountSub = new JLabel("Nhấn để đăng nhập");
+    private final ModernButton headerLoginBtn = new ModernButton(
+            "Đăng nhập", BieuTuongVector.of(BieuTuongVector.Kind.USER), ButtonVariant.ACCENT);
 
     // Client connection controls
     private final ModernTextField targetIpField = new ModernTextField("", "192.168.1.15 hoặc mã xuyên mạng", 14, ChuDeGiaoDien.FONT_MONO);
@@ -252,6 +264,7 @@ public final class CuaSoChinh extends JFrame {
                     if (hostServer != null && hostServer.hasAnyRemoteController()) {
                         hostServer.sendChat(msg);
                         hostCollabPanel.appendChatMessage("Bạn", msg, System.currentTimeMillis(), true);
+                        captionEngine.appendLine("Bạn", "Chat", msg);
                     }
                 },
                 file -> {
@@ -286,6 +299,7 @@ public final class CuaSoChinh extends JFrame {
 
                         @Override
                         public void onChatReceived(String sender, String message, long timestamp) {
+                            captionEngine.appendLine(sender, "Chat", message);
                             SwingUtilities.invokeLater(() ->
                                     hostCollabPanel.appendChatMessage(sender, message, timestamp, false));
                         }
@@ -353,6 +367,15 @@ public final class CuaSoChinh extends JFrame {
                         @Override
                         public void onTransferCompleted(int id, String fileName, Path savedPath, boolean verified, boolean outgoing, String note) {
                             auditLog.log("Hoàn tất tệp", hostServer.getActiveControllerDescription(), note);
+                            long size = 0L;
+                            try {
+                                if (savedPath != null && Files.isRegularFile(savedPath)) {
+                                    size = Files.size(savedPath);
+                                }
+                            } catch (IOException ignored) {
+                            }
+                            anomalyEngine.analyzeFileTransfer(hostServer.getActiveControllerDescription(), fileName, size, verified);
+                            captionEngine.appendLine("Hệ thống", "Sự kiện", note);
                             SwingUtilities.invokeLater(() ->
                                     hostCollabPanel.completeTransfer(note, verified));
                         }
@@ -360,6 +383,8 @@ public final class CuaSoChinh extends JFrame {
                         @Override
                         public void onTransferFailed(int id, String fileName, String reason, boolean outgoing) {
                             auditLog.log("Lỗi tệp", hostServer.getActiveControllerDescription(), "Lỗi " + fileName + ": " + reason);
+                            anomalyEngine.analyzeFileTransfer(hostServer.getActiveControllerDescription(), fileName, 0L, false);
+                            captionEngine.appendLine("Hệ thống", "Sự kiện", "Lỗi truyền tệp " + fileName + ": " + reason);
                             SwingUtilities.invokeLater(() ->
                                     hostCollabPanel.completeTransfer("Lỗi: " + reason, false));
                         }
@@ -367,6 +392,7 @@ public final class CuaSoChinh extends JFrame {
             );
 
             hostServer.setApprovalHandler(this::promptHostApprovalOnEdt);
+            hostServer.setVoiceSpeechListener(captionEngine::onSpeechPcmFrame);
             displayPinLabel.setText(TienIchMang.formatPin(hostServer.getSecurityPin()));
         } catch (AWTException ex) {
             auditLog.log("Lỗi hệ thống", "Robot", "Không thể khởi tạo điều khiển chuột/phím: " + ex.getMessage());
@@ -374,6 +400,37 @@ public final class CuaSoChinh extends JFrame {
 
         globalHostBadge.setDarkTheme(false);
         mobileQrPanel = new BangMaQrDiDong(hostServer, this::startHostServer, this::toggleInternetTunnel);
+        contactsPanel = new BangDangNhapDanhBa(
+                dbManager,
+                auditLog,
+                contact -> {
+                    targetIpField.setText(contact.address());
+                    if (contact.port() != 443) {
+                        targetPortField.setText(String.valueOf(contact.port()));
+                    }
+                    clientViewOnlyCheck.setSelected(false);
+                    selectNav(VIEW_OVERVIEW);
+                    targetPinField.requestFocusInWindow();
+                },
+                this::updateSidebarAccountUi
+        );
+        anomalyEngine.setOnCriticalProtectionTrigger(alert -> SwingUtilities.invokeLater(() -> {
+            if (hostServer != null && hostServer.hasConnectedClient()) {
+                hostServer.setPermissionMode(CheDoQuyen.VIEW_ONLY);
+                hostPermissionCombo.setSelectedItem(CheDoQuyen.VIEW_ONLY);
+                auditLog.log("Bảo vệ AI", alert.source(), "Tự động hạ quyền xuống 'Chỉ xem' do cảnh báo rủi ro nghiêm trọng: " + alert.alertType());
+            }
+        }));
+        aiPanel = new BangTroLyAi(
+                dbManager,
+                anomalyEngine,
+                captionEngine,
+                () -> hostServer != null && hostServer.hasAnyRemoteController()
+                        ? hostServer.getActiveControllerDescription()
+                        : (activeClientSession != null ? activeClientSession.getRemoteHostName() : "Phiên hỗ trợ")
+        );
+        contactsPanel.setOnContactsChanged(this::refreshRecentPeersCombo);
+        recentPeersStore.setAccountScope(null);
         internetDomainField.setEditable(false);
 
         refreshRecentPeersCombo();
@@ -383,8 +440,15 @@ public final class CuaSoChinh extends JFrame {
             boolean ok = dbManager.connectAndInitializeSchema(null);
             if (ok && hostServer != null) {
                 hostServer.refreshLocalHostRegistrationInDb();
-                recentPeersStore.syncFromSqlDatabase(dbManager, TienIchMang.getLocalHostName());
-                SwingUtilities.invokeLater(this::refreshRecentPeersCombo);
+                for (QuanLyCsdlSql.DeviceRow d : dbManager.queryDevices()) {
+                    anomalyEngine.registerKnownIp(d.lastIp());
+                }
+            }
+            if (contactsPanel != null) {
+                contactsPanel.onSqlReadyAndTryAutoLogin();
+            }
+            if (aiPanel != null) {
+                aiPanel.refreshFromSqlAsync();
             }
         }, "DieuKhienTuXa-SQL3NF-SilentInit");
         dbInitThread.setDaemon(true);
@@ -427,9 +491,11 @@ public final class CuaSoChinh extends JFrame {
         contentContainer.setBackground(ChuDeGiaoDien.BG_APP);
         contentContainer.setBorder(BorderFactory.createEmptyBorder(24, 28, 24, 28));
         contentContainer.add(buildOverviewView(), VIEW_OVERVIEW);
+        contentContainer.add(contactsPanel, VIEW_CONTACTS);
         contentContainer.add(mobileQrPanel, VIEW_MOBILE);
         contentContainer.add(buildLanDiscoveryView(), VIEW_LAN);
         contentContainer.add(buildSettingsAndHistoryView(), VIEW_SETTINGS);
+        contentContainer.add(aiPanel, VIEW_AI);
 
         add(contentContainer, BorderLayout.CENTER);
         selectNav(VIEW_OVERVIEW);
@@ -500,21 +566,53 @@ public final class CuaSoChinh extends JFrame {
 
         addNavItem(topBox, "Điều khiển từ xa", BieuTuongVector.Kind.OVERVIEW, VIEW_OVERVIEW);
         topBox.add(Box.createVerticalStrut(4));
+        addNavItem(topBox, "Tài khoản & Thiết bị", BieuTuongVector.Kind.USER_BOOK, VIEW_CONTACTS);
+        topBox.add(Box.createVerticalStrut(4));
         addNavItem(topBox, "Kết nối Điện thoại", BieuTuongVector.Kind.PHONE, VIEW_MOBILE);
         topBox.add(Box.createVerticalStrut(4));
         addNavItem(topBox, "Máy tính quanh đây", BieuTuongVector.Kind.RADAR, VIEW_LAN);
         topBox.add(Box.createVerticalStrut(4));
         addNavItem(topBox, "Giám sát & Nhật ký", BieuTuongVector.Kind.LOG, VIEW_SETTINGS);
+        topBox.add(Box.createVerticalStrut(4));
+        addNavItem(topBox, "Trợ lý AI", BieuTuongVector.Kind.SPARK, VIEW_AI);
 
         sidebar.add(topBox, BorderLayout.NORTH);
 
-        // Clean Light Device Card at bottom of white sidebar
-        JPanel footerWrap = new JPanel(new BorderLayout());
+        // Clean Light Account shortcut + Device Card at bottom of white sidebar
+        JPanel footerWrap = new JPanel();
         footerWrap.setOpaque(false);
+        footerWrap.setLayout(new BoxLayout(footerWrap, BoxLayout.Y_AXIS));
         footerWrap.setBorder(BorderFactory.createEmptyBorder(12, 14, 16, 14));
+
+        SurfaceCard accountCard = new SurfaceCard(new BorderLayout(10, 0), 12, 10);
+        accountCard.setSurfaceColors(ChuDeGiaoDien.ACCENT_SURFACE, ChuDeGiaoDien.ACCENT_BORDER);
+        accountCard.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        accountCard.setAlignmentX(LEFT_ALIGNMENT);
+        JLabel accIcon = new JLabel(BieuTuongVector.of(BieuTuongVector.Kind.USER, ChuDeGiaoDien.ACCENT));
+        accIcon.setPreferredSize(new Dimension(18, 18));
+        JPanel accTexts = new JPanel();
+        accTexts.setOpaque(false);
+        accTexts.setLayout(new BoxLayout(accTexts, BoxLayout.Y_AXIS));
+        sidebarAccountLabel.setFont(ChuDeGiaoDien.FONT_BODY_MEDIUM);
+        sidebarAccountLabel.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
+        sidebarAccountSub.setFont(ChuDeGiaoDien.FONT_SMALL);
+        sidebarAccountSub.setForeground(ChuDeGiaoDien.ACCENT_TEXT);
+        accTexts.add(sidebarAccountLabel);
+        accTexts.add(sidebarAccountSub);
+        accountCard.add(accIcon, BorderLayout.WEST);
+        accountCard.add(accTexts, BorderLayout.CENTER);
+        accountCard.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                selectNav(VIEW_CONTACTS);
+            }
+        });
+        footerWrap.add(accountCard);
+        footerWrap.add(Box.createVerticalStrut(10));
 
         SurfaceCard deviceCard = new SurfaceCard(new BorderLayout(0, 10), 12, 12);
         deviceCard.setSurfaceColors(ChuDeGiaoDien.BG_ELEVATED, ChuDeGiaoDien.BORDER_SUBTLE);
+        deviceCard.setAlignmentX(LEFT_ALIGNMENT);
         deviceCard.add(globalHostBadge, BorderLayout.NORTH);
 
         Dimension screen = Toolkit.getDefaultToolkit().getScreenSize();
@@ -547,9 +645,31 @@ public final class CuaSoChinh extends JFrame {
         metaStack.add(metaResRow);
         deviceCard.add(metaStack, BorderLayout.CENTER);
 
-        footerWrap.add(deviceCard, BorderLayout.CENTER);
+        footerWrap.add(deviceCard);
         sidebar.add(footerWrap, BorderLayout.SOUTH);
         return sidebar;
+    }
+
+    private void updateSidebarAccountUi(QuanLyCsdlSql.AccountInfo account) {
+        if (account != null) {
+            sidebarAccountLabel.setText(account.fullName());
+            sidebarAccountSub.setText("Đã đăng nhập • Mở thiết bị");
+            headerLoginBtn.setText(account.fullName());
+            recentPeersStore.setAccountScope(account.accountId());
+        } else {
+            sidebarAccountLabel.setText("Chưa đăng nhập");
+            sidebarAccountSub.setText("Nhấn để đăng nhập");
+            headerLoginBtn.setText("Đăng nhập");
+            recentPeersStore.setAccountScope(null);
+        }
+        refreshRecentPeersCombo();
+    }
+
+    public void applyContactsPreviewState() {
+        if (contactsPanel != null) {
+            contactsPanel.applyContactsPreviewStateForScreenshot();
+            updateSidebarAccountUi(contactsPanel.getCurrentAccount());
+        }
     }
 
     private void addNavItem(JPanel parent, String title, BieuTuongVector.Kind iconKind, String viewKey) {
@@ -608,8 +728,12 @@ public final class CuaSoChinh extends JFrame {
                 "Chạy thử 1 máy", BieuTuongVector.of(BieuTuongVector.Kind.PLAY), ButtonVariant.SECONDARY);
         quickSelfTestBtn.addActionListener(e -> prepareSingleMachineDemo());
 
+        headerLoginBtn.setToolTipText("Mở màn hình Tài khoản & Thiết bị");
+        headerLoginBtn.addActionListener(e -> selectNav(VIEW_CONTACTS));
+
         JPanel headerRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         headerRight.setOpaque(false);
+        headerRight.add(headerLoginBtn);
         headerRight.add(mobileQrQuickBtn);
         headerRight.add(quickSelfTestBtn);
         header.add(headerRight, BorderLayout.EAST);
@@ -1215,6 +1339,7 @@ public final class CuaSoChinh extends JFrame {
         }
         auditLog.addListener(entry -> {
             dbManager.recordAuditLogAsync(null, entry.category(), entry.peer(), entry.message());
+            anomalyEngine.analyzeAuditEntry(entry);
             SwingUtilities.invokeLater(() ->
                     logTableModel.insertRow(0, new Object[]{entry.time(), entry.category(), entry.peer(), entry.message()}));
         });
@@ -1305,15 +1430,15 @@ public final class CuaSoChinh extends JFrame {
         }
         int qIdx = hostQualityCombo.getSelectedIndex();
         int quality = switch (qIdx) {
-            case 1 -> 82;
-            case 2 -> 45;
-            default -> 65;
+            case 1 -> 80;
+            case 2 -> 42;
+            default -> 58;
         };
         int fIdx = hostFpsCombo.getSelectedIndex();
         int fps = switch (fIdx) {
-            case 1 -> 60;
-            case 2 -> 20;
-            default -> 36;
+            case 1 -> 45;
+            case 2 -> 24;
+            default -> 60;
         };
         hostServer.configureStreamer(quality, fps, dirtyTilesCheck.isSelected(), true);
     }
@@ -1576,13 +1701,31 @@ public final class CuaSoChinh extends JFrame {
         updatingRecentCombo = true;
         try {
             recentPeerItems.clear();
-            recentPeerItems.addAll(recentPeersStore.listPeers());
             recentPeersCombo.removeAllItems();
+
+            boolean loggedIn = (contactsPanel != null && contactsPanel.getCurrentAccount() != null);
+            if (!loggedIn) {
+                recentPeersCombo.addItem("Đăng nhập để xem thiết bị đã kết nối");
+                recentPeersCombo.setEnabled(false);
+                return;
+            }
+
+            java.util.LinkedHashMap<String, RecentPeer> merged = new java.util.LinkedHashMap<>();
+            for (QuanLyCsdlSql.ContactRow c : contactsPanel.getCurrentContacts()) {
+                String key = c.address().toLowerCase(Locale.ROOT) + ":" + c.port();
+                merged.put(key, new RecentPeer(c.alias(), c.address(), c.port(), c.lastConnectedAt()));
+            }
+            for (RecentPeer p : recentPeersStore.listPeers()) {
+                String key = p.address().toLowerCase(Locale.ROOT) + ":" + p.port();
+                merged.putIfAbsent(key, p);
+            }
+            recentPeerItems.addAll(merged.values());
+
             if (recentPeerItems.isEmpty()) {
-                recentPeersCombo.addItem("Chưa có máy đã kết nối gần đây");
+                recentPeersCombo.addItem("Chưa có máy đã lưu / kết nối");
                 recentPeersCombo.setEnabled(false);
             } else {
-                recentPeersCombo.addItem("Chọn nhanh máy đã kết nối (" + recentPeerItems.size() + " thiết bị)...");
+                recentPeersCombo.addItem("Chọn nhanh máy đã lưu (" + recentPeerItems.size() + " thiết bị)...");
                 for (RecentPeer p : recentPeerItems) {
                     recentPeersCombo.addItem(p.displayLabel());
                 }
@@ -1748,9 +1891,10 @@ public final class CuaSoChinh extends JFrame {
                                                     && remoteHostName.equalsIgnoreCase(TienIchMang.getLocalHostName())));
                             if (isSelfLoopback && grantedMode == CheDoQuyen.FULL_CONTROL) {
                                 activeSessionFrame.setInputPaused(true);
-                            } else if (!isSelfLoopback) {
+                            } else if (!isSelfLoopback && contactsPanel != null && contactsPanel.getCurrentAccount() != null) {
                                 recentPeersStore.recordPeer(remoteHostName, remoteIp, tcpPort);
                                 refreshRecentPeersCombo();
+                                contactsPanel.notifyConnectionSucceeded(remoteIp, tcpPort);
                             }
                             activeSessionFrame.setVisible(true);
                         });
@@ -1938,6 +2082,13 @@ public final class CuaSoChinh extends JFrame {
         statSpeedLabel.setText(String.format(Locale.ROOT, "%.1f KB/s • %.0f FPS • %s",
                 s.throughputKbps(), s.fps(), rtt));
         throughputChart.pushSample(s.throughputKbps(), s.fps(), s.rttMs(), s.activeTilesPerFrame());
+        String activePeer = (hostServer != null && hostServer.hasAnyRemoteController())
+                ? hostServer.getActiveControllerDescription()
+                : (activeClientSession != null ? activeClientSession.getRemoteHostName() : "");
+        anomalyEngine.analyzeTelemetrySample(s, activePeer);
+        if (aiPanel != null) {
+            aiPanel.refreshTelemetryKpi();
+        }
     }
 
     private void openDownloadsFolder() {
@@ -1965,6 +2116,13 @@ public final class CuaSoChinh extends JFrame {
         }
     }
 
+    public void applyAiPreviewState(String subTab) {
+        if (aiPanel != null) {
+            aiPanel.applyPreviewDataForScreenshot();
+            aiPanel.showSubTab(subTab);
+        }
+    }
+
     private void shutdownAll() {
         if (telemetryTimer != null) {
             telemetryTimer.stop();
@@ -1975,6 +2133,14 @@ public final class CuaSoChinh extends JFrame {
         if (hostServer != null) {
             hostServer.shutdown();
         }
+        if (contactsPanel != null) {
+            contactsPanel.shutdown();
+        }
+        if (aiPanel != null) {
+            aiPanel.shutdown();
+        }
+        anomalyEngine.shutdown();
+        captionEngine.shutdown();
         dbManager.shutdown();
     }
 

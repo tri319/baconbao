@@ -22,26 +22,38 @@
 
 ---
 
-## 2. Thiết kế Cơ sở Dữ liệu SQL Server Đạt Chuẩn 3NF (`DieuKhienTuXaDB`)
+## 2. Thiết kế Cơ sở Dữ liệu SQL Server Đạt Chuẩn 3NF Tiếng Việt (`DieuKhienTuXaDB`)
 
-Tệp kịch bản T-SQL: `sql/KhoiTao_CSDL_3NF_SQLServer.sql`
+Tệp kịch bản T-SQL: `sql/KhoiTao_CSDL_3NF_SQLServer.sql`  
+Tệp chuyển đổi giữ nguyên dữ liệu từ bản cũ (nếu có): `sql/DiChuyen_Sang_TiengViet_3NF.sql`
 
-### Cấu trúc 6 bảng chuẩn 3NF + 1 View tổng hợp:
-1. `dbo.PermissionModes` (`ModeCode` PK, `ModeKey`, `ModeDisplayName`, `AllowInput`) — Bảng danh mục quyền.
-2. `dbo.Devices` (`DeviceId` PK, `DeviceUid` UQ, `Hostname`, `DeviceType` [`DESKTOP` / `MOBILE_WEB`], `OsName`, `ScreenWidth`, `ScreenHeight`, `LastIpAddress`, `FirstRegisteredAt`, `LastSeenAt`) — Bảng thiết bị mạng.
-3. `dbo.RemoteSessions` (`SessionId` PK, `SessionUuid`, `HostDeviceId` FK, `ControllerDeviceId` FK, `ModeCode` FK, `TransportChannel` [`TCP_UDP_DESKTOP` / `HTTP_WS_MOBILE`], `ControllerIp`, `HostListenPort`, `StartedAt`, `EndedAt`, `DisconnectReason`, `TotalBytesStreamed`) — Bảng phiên điều khiển.
-4. `dbo.SessionMessages` (`MessageId` PK, `SessionId` FK, `SenderDeviceId` FK, `MessageContent`, `SentAt`) — Bảng tin nhắn trong phiên.
-5. `dbo.FileTransfers` (`TransferId` PK, `SessionId` FK, `SenderDeviceId` FK, `FileName`, `FileSizeBytes`, `Sha256Hash`, `IntegrityVerified`, `CompletedAt`) — Bảng lịch sử truyền tệp SHA-256.
-6. `dbo.SystemAuditLogs` (`AuditId` PK, `SessionId` FK, `EventCategory`, `PeerEndpoint`, `EventDetail`, `CreatedAt`) — Bảng nhật ký bảo mật & mạng.
-7. `dbo.vw_SessionHistory3NF` — View kết nối (`INNER JOIN`) các bảng 3NF và tính động thời lượng phiên (`DATEDIFF`), không lưu cột dẫn xuất dư thừa.
+### Cấu trúc 10 bảng chuẩn 3NF (100% tiếng Việt) + 2 View tổng hợp:
+**Phân hệ A — Điều khiển từ xa & Nhật ký:**
+1. `dbo.CheDoPhanQuyen` (`MaCheDo` PK, `KhoaCheDo`, `TenCheDo`, `ChoPhepDieuKhien`) — Bảng danh mục quyền.
+2. `dbo.ThietBi` (`MaThietBi` PK, `MaDinhDanhThietBi` UQ, `TenMay`, `LoaiThietBi` [`MAY_TINH` / `DI_DONG_WEB`], `HeDieuHanh`, `ChieuRongManHinh`, `ChieuCaoManHinh`, `DiaChiIpCuoi`, `NgayDangKyDau`, `LanHoatDongCuoi`) — Bảng thiết bị mạng.
+3. `dbo.PhienDieuKhien` (`MaPhien` PK, `MaUuidPhien`, `MaThietBiChu` FK, `MaThietBiDieuKhien` FK, `MaCheDo` FK, `KenhTruyen` [`TCP_UDP_MAY_TINH` / `HTTP_WS_DI_DONG`], `IpDieuKhien`, `CongLangNgheChu`, `BatDauLuc`, `KetThucLuc`, `LyDoNgatKetNoi`, `TongByteTruyen`) — Bảng phiên điều khiển.
+4. `dbo.TinNhanPhien` (`MaTinNhan` PK, `MaPhien` FK, `MaThietBiGui` FK, `NoiDungTinNhan`, `GuiLuc`) — Bảng tin nhắn trong phiên.
+5. `dbo.LichSuTruyenTep` (`MaTruyenTep` PK, `MaPhien` FK, `MaThietBiGui` FK, `TenTep`, `DungLuongByte`, `MaBamSha256`, `DaXacThucToanVen`, `HoanTatLuc`) — Bảng lịch sử truyền tệp SHA-256.
+6. `dbo.NhatKyHeThong` (`MaNhatKy` PK, `MaPhien` FK, `LoaiSuKien`, `DiemDauCuoiDoiTac`, `ChiTietSuKien`, `TaoLuc`) — Bảng nhật ký bảo mật & mạng.
+
+**Phân hệ B — Tài khoản, Đăng nhập & Danh bạ online (bố cục giống UltraViewer):**
+7. `dbo.TaiKhoanNguoiDung` (`MaTaiKhoan` PK, `Email` UQ, `HoTen`, `MatKhauBam`, `MuoiMatKhau`, `SoVongBam`, `TrangThai`, `SoLanDangNhapSai`, `KhoaDenLuc`, `NgayTao`, `LanDangNhapCuoi`) — Lưu mật khẩu băm `PBKDF2-HMAC-SHA256` kèm muối ngẫu nhiên.
+8. `dbo.PhienDangNhap` (`MaPhienDangNhap` PK, `MaTaiKhoan` FK, `MaTokenBam` UQ, `TenThietBi`, `DiaChiIp`, `GiuDangNhap`, `TaoLuc`, `HetHanLuc`, `DaThuHoi`) — Hỗ trợ chức năng **Giữ cho tôi đăng nhập** (chỉ lưu mã băm SHA-256 của token).
+9. `dbo.MaKhoiPhucMatKhau` (`MaKhoiPhuc` PK, `MaTaiKhoan` FK, `MaXacNhanBam`, `TaoLuc`, `HetHanLuc`, `DaSuDung`) — Hỗ trợ chức năng **Quên mật khẩu** bằng mã OTP 6 số có thời hạn 15 phút.
+10. `dbo.DanhBaOnline` (`MaLienHe` PK, `MaTaiKhoan` FK, `TenGoiNho`, `NhomLienHe`, `DiaChiKetNoi`, `CongKetNoi`, `GhiChu`, `LanKetNoiCuoi`, `NgayTao`) — Lưu danh sách máy tính online theo từng tài khoản.
+
+**View tổng hợp:**
+- `dbo.vw_LichSuPhien3NF` — Kết nối (`INNER JOIN`) các bảng 3NF và tính động thời lượng phiên (`ThoiLuongGiay` qua `DATEDIFF`).
+- `dbo.vw_DanhBaOnlineChiTiet` — Kết nối `DanhBaOnline` với thông tin không nhạy cảm của `TaiKhoanNguoiDung`.
 
 ### Chứng minh đạt chuẩn 3NF (Dùng khi thuyết trình & viết báo cáo):
-- **Đạt 1NF:** Tất cả cột đều nguyên tử (tách riêng `ScreenWidth`, `ScreenHeight`, không gộp chuỗi đa trị).
-- **Đạt 2NF:** Mọi bảng đều dùng khóa chính đơn (`DeviceId`, `SessionId`, `TransferId`...), không tồn tại phụ thuộc hàm bộ phận.
+- **Đạt 1NF:** Tất cả cột đều nguyên tử (tách riêng `ChieuRongManHinh`, `ChieuCaoManHinh`, không gộp chuỗi đa trị).
+- **Đạt 2NF:** Mọi bảng đều dùng khóa chính đơn (`MaThietBi`, `MaPhien`, `MaTaiKhoan`, `MaLienHe`...), không tồn tại phụ thuộc hàm bộ phận.
 - **Đạt 3NF:** Loại bỏ triệt để mọi phụ thuộc bắc cầu:
-  - Thông tin tên thiết bị, hệ điều hành được tách sang `dbo.Devices` (không lặp lại trong `RemoteSessions`, `FileTransfers`, `SessionMessages`).
-  - Tên chế độ quyền và cờ cho phép điều khiển được tách sang `dbo.PermissionModes` (khử phụ thuộc bắc cầu `SessionId -> ModeCode -> ModeDisplayName`).
-  - Thời lượng phiên (`DurationSeconds`) không lưu cứng gây dư thừa mà được tính động qua `vw_SessionHistory3NF`.
+  - Thông tin tên thiết bị, hệ điều hành được tách sang `dbo.ThietBi` (không lặp lại trong `PhienDieuKhien`, `LichSuTruyenTep`, `TinNhanPhien`).
+  - Tên chế độ quyền và cờ cho phép điều khiển được tách sang `dbo.CheDoPhanQuyen` (khử phụ thuộc bắc cầu `MaPhien -> MaCheDo -> TenCheDo`).
+  - Tài khoản, phiên đăng nhập, mã khôi phục mật khẩu và danh bạ online được tách riêng khỏi nhau.
+  - Thời lượng phiên (`ThoiLuongGiay`) không lưu cứng gây dư thừa mà được tính động qua `vw_LichSuPhien3NF`.
 
 ---
 
@@ -53,4 +65,4 @@ Tệp kịch bản T-SQL: `sql/KhoiTao_CSDL_3NF_SQLServer.sql`
    - Trên Điện thoại: Mở Camera quét mã QR trên màn hình Laptop -> nhấn **Kết nối vào máy tính** -> rê ngón tay trên màn hình (chế độ Trackpad) để điều khiển chuột PC, mở **Bàn phím** để gõ tiếng Việt lên PC, hoặc nhắn tin Chat.
    - Khi đang có 1 thiết bị điều khiển, mọi thiết bị thứ 2 cố tình truy cập sẽ tự động bị chặn để tránh xung đột chuột/phím.
 3. **Xem dữ liệu lưu tự động trong SQL Server 3NF:**
-   - Toàn bộ thiết bị, phiên điều khiển (PC & Điện thoại), tin nhắn và lịch sử truyền tệp được lưu ngầm tự động vào cơ sở dữ liệu **SQL Server (`DieuKhienTuXaDB`)** để kiểm tra trực tiếp trong **SQL Server Management Studio (SSMS)** qua các bảng chuẩn 3NF và `dbo.vw_SessionHistory3NF`.
+   - Toàn bộ thiết bị, phiên điều khiển (PC & Điện thoại), tin nhắn, lịch sử truyền tệp, tài khoản đăng nhập và danh bạ online được lưu ngầm tự động vào cơ sở dữ liệu **SQL Server (`DieuKhienTuXaDB`)** để kiểm tra trực tiếp trong **SQL Server Management Studio (SSMS)** qua 10 bảng tiếng Việt chuẩn 3NF và 2 View (`dbo.vw_LichSuPhien3NF`, `dbo.vw_DanhBaOnlineChiTiet`).

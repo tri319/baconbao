@@ -88,10 +88,11 @@
     display: flex; align-items: center; justify-content: center;
     overflow: hidden; touch-action: none; user-select: none;
   }
-  #screenCanvas {
+  #screenCanvas, #webrtcVideo {
     max-width: 100%; max-height: 100%; object-fit: contain; display: block;
     border: 1px solid #cbd5e1;
   }
+  #webrtcVideo { display: none; background: #0f172a; }
   .mode-hint {
     position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
     background: rgba(255,255,255,0.94); border: 1px solid var(--border);
@@ -164,6 +165,7 @@
 
   <div id="stage">
     <canvas id="screenCanvas" width="960" height="540"></canvas>
+    <video id="webrtcVideo" autoplay playsinline muted></video>
     <div id="modeBanner" class="mode-hint">Chế độ Bàn di chuột (Trackpad): Vuốt để di chuyển, chạm để nhấp</div>
   </div>
 
@@ -178,6 +180,7 @@
 
   <!-- System shortcuts, Multi-Monitor, Privacy Curtain & Laser Annotation tray -->
   <div id="shortcutTray" class="tray">
+    <button id="webrtcBtn" class="btn-sm" onclick="toggleWebRtcMode()">WebRTC H.264</button>
     <button id="qualBtn" class="btn-sm active" onclick="toggleQualityPreset()">Siêu mượt</button>
     <button id="privBtn" class="btn-sm" onclick="togglePrivacyMode()">Màn hình riêng tư</button>
     <button id="laserBtn" class="btn-sm" onclick="toggleLaserMode()">Bút vẽ Laser</button>
@@ -217,6 +220,14 @@ let laserMode = false;
 let privacyMode = false;
 let viewOnly = false;
 let smoothPreset = true;
+let webrtcPc = null;
+let webrtcDc = null;
+let webrtcActive = false;
+let webrtcAvailable = false;
+let webrtcWanted = true;
+let webrtcEncoder = '';
+let lastVideoFramesDecoded = 0;
+let lastVideoStatTime = performance.now();
 let framesCount = 0;
 let lastHudTick = performance.now();
 let lastRtt = 0;
@@ -225,6 +236,7 @@ let drainingTiles = false;
 const tileBatchQueue = [];
 
 const canvas = document.getElementById('screenCanvas');
+const webrtcVideo = document.getElementById('webrtcVideo');
 const ctx = canvas.getContext('2d', { alpha: false });
 
 // Release exclusive lock immediately if user closes or refreshes mobile tab
@@ -441,6 +453,7 @@ function handleJsonMsg(msg) {
       return;
     }
     viewOnly = !!msg.viewOnly;
+    webrtcAvailable = !!msg.webrtcAvailable;
     document.getElementById('hostTitle').textContent = msg.host + (viewOnly ? ' (Chỉ xem)' : '');
     document.getElementById('loginScreen').style.display = 'none';
     document.getElementById('workspace').style.display = 'flex';
@@ -448,6 +461,26 @@ function handleJsonMsg(msg) {
     // Measure RTT immediately upon authentication
     sendJson({ type: 'ping', t: Date.now() });
     flashBanner(viewOnly ? 'Đang ở chế độ Chỉ xem màn hình' : 'Chế độ Trackpad: Vuốt để di chuột, chạm để nhấp');
+    if (webrtcAvailable && webrtcWanted && window.RTCPeerConnection) {
+      startWebRtcSession();
+    }
+  } else if (msg.type === 'webrtc_state') {
+    webrtcEncoder = msg.encoder || '';
+    const wBtn = document.getElementById('webrtcBtn');
+    if (msg.active) {
+      setWebRtcVisualActive(true);
+      if (wBtn) {
+        wBtn.textContent = 'WebRTC ' + (msg.hw ? 'HW' : 'SW');
+        wBtn.classList.add('active');
+      }
+      flashBanner('Đã bật WebRTC H.264 60 FPS (' + webrtcEncoder + (msg.hw ? ' — Phần cứng GPU' : ' — CPU') + ')');
+    } else {
+      setWebRtcVisualActive(false);
+      if (wBtn) {
+        wBtn.textContent = 'WebRTC H.264';
+        wBtn.classList.remove('active');
+      }
+    }
   } else if (msg.type === 'perm') {
     viewOnly = !!msg.viewOnly;
     if (viewOnly && privacyMode) {
@@ -485,6 +518,7 @@ function handleJsonMsg(msg) {
 }
 
 function returnToLogin(reason) {
+  stopWebRtcSession(false);
   privacyMode = false;
   const pBtn = document.getElementById('privBtn');
   if (pBtn) pBtn.classList.remove('active');
@@ -494,12 +528,138 @@ function returnToLogin(reason) {
 }
 
 function disconnectWs() {
+  stopWebRtcSession(true);
   sendJson({ type: 'exit' });
   if (ws) ws.close();
   returnToLogin('Đã ngắt kết nối');
 }
 
+function setWebRtcVisualActive(active) {
+  webrtcActive = !!active;
+  if (webrtcVideo && canvas) {
+    webrtcVideo.style.display = webrtcActive ? 'block' : 'none';
+    canvas.style.display = webrtcActive ? 'none' : 'block';
+  }
+}
+
+async function startWebRtcSession() {
+  stopWebRtcSession(false);
+  if (!window.RTCPeerConnection) {
+    flashBanner('Trình duyệt không hỗ trợ WebRTC — đang dùng luồng JPEG');
+    return;
+  }
+  try {
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    });
+    webrtcPc = pc;
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    const dc = pc.createDataChannel('ctrl', { ordered: true });
+    webrtcDc = dc;
+
+    pc.ontrack = (ev) => {
+      if (ev.streams && ev.streams[0]) {
+        webrtcVideo.srcObject = ev.streams[0];
+      } else {
+        webrtcVideo.srcObject = new MediaStream([ev.track]);
+      }
+      webrtcVideo.play().catch(() => {});
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (webrtcPc !== pc) return;
+      if (pc.connectionState === 'connected') {
+        lastVideoFramesDecoded = 0;
+        lastVideoStatTime = performance.now();
+        setWebRtcVisualActive(true);
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        setWebRtcVisualActive(false);
+        sendJson({ type: 'video_mode', mode: 'jpeg' });
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await new Promise((resolve) => {
+      if (pc.iceGatheringState === 'complete') return resolve();
+      const timer = setTimeout(resolve, 2500);
+      pc.addEventListener('icegatheringstatechange', () => {
+        if (pc.iceGatheringState === 'complete') {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    const resp = await fetch('/api/webrtc/signal?pin=' + encodeURIComponent(activePin), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-DA-Pin': activePin,
+        'X-Pinggy-No-Screen': '1'
+      },
+      body: JSON.stringify({
+        type: pc.localDescription.type,
+        sdp: pc.localDescription.sdp,
+        maxBitrate: 2500,
+        fps: 60
+      })
+    });
+    const ans = await resp.json();
+    if (!ans || !ans.ok || !ans.sdp) {
+      stopWebRtcSession(false);
+      return;
+    }
+    webrtcEncoder = ans.encoder || '';
+    await pc.setRemoteDescription({ type: ans.type || 'answer', sdp: ans.sdp });
+  } catch (_) {
+    stopWebRtcSession(false);
+  }
+}
+
+function stopWebRtcSession(notifyServer) {
+  if (webrtcDc) {
+    try { webrtcDc.close(); } catch (_) {}
+    webrtcDc = null;
+  }
+  if (webrtcPc) {
+    try { webrtcPc.close(); } catch (_) {}
+    webrtcPc = null;
+  }
+  if (webrtcVideo) {
+    webrtcVideo.srcObject = null;
+  }
+  setWebRtcVisualActive(false);
+  const wBtn = document.getElementById('webrtcBtn');
+  if (wBtn) {
+    wBtn.textContent = 'WebRTC H.264';
+    wBtn.classList.remove('active');
+  }
+  if (notifyServer) {
+    sendJson({ type: 'video_mode', mode: 'jpeg' });
+  }
+}
+
+function toggleWebRtcMode() {
+  if (webrtcActive || webrtcPc) {
+    webrtcWanted = false;
+    stopWebRtcSession(true);
+    flashBanner('Đã chuyển về chế độ JPEG ô lưới (rõ nét chữ)');
+  } else {
+    webrtcWanted = true;
+    flashBanner('Đang thương lượng luồng WebRTC H.264 60 FPS...');
+    startWebRtcSession();
+  }
+}
+
 function sendJson(obj) {
+  const isCtrl = obj && (obj.type === 'move' || obj.type === 'relmove' || obj.type === 'click'
+    || obj.type === 'dblclick' || obj.type === 'mouse' || obj.type === 'wheel'
+    || obj.type === 'key' || obj.type === 'annotate' || obj.type === 'clear_annot');
+  if (isCtrl && webrtcActive && webrtcDc && webrtcDc.readyState === 'open') {
+    webrtcDc.send(JSON.stringify(obj));
+    return;
+  }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
   }
@@ -518,10 +678,30 @@ function updateHudDisplay(resetWindow) {
   document.getElementById('hudText').textContent = displayedFps + ' FPS | ' + rttText;
 }
 
-// HUD FPS & Ping updater
-setInterval(() => {
+// HUD FPS & Ping updater (pulls real H.264 decoded FPS via getStats when WebRTC is active)
+setInterval(async () => {
   if (ws && ws.readyState === WebSocket.OPEN) {
     sendJson({ type: 'ping', t: Date.now() });
+    if (webrtcActive && webrtcPc && webrtcPc.getStats) {
+      try {
+        const stats = await webrtcPc.getStats();
+        stats.forEach(s => {
+          if (s.type === 'inbound-rtp' && s.kind === 'video') {
+            const now = performance.now();
+            const dt = Math.max(0.25, (now - lastVideoStatTime) / 1000);
+            const df = Math.max(0, (s.framesDecoded || 0) - lastVideoFramesDecoded);
+            displayedFps = Math.round(df / dt);
+            lastVideoFramesDecoded = s.framesDecoded || 0;
+            lastVideoStatTime = now;
+          }
+          if (s.type === 'candidate-pair' && s.state === 'succeeded' && s.currentRoundTripTime) {
+            lastRtt = Math.round(s.currentRoundTripTime * 1000);
+          }
+        });
+        updateHudDisplay(false);
+        return;
+      } catch (_) {}
+    }
     updateHudDisplay(true);
   }
 }, 1000);
@@ -535,7 +715,8 @@ let accumDx = 0, accumDy = 0;
 let lastMoveSent = 0;
 
 function canvasNormCoords(clientX, clientY) {
-  const r = canvas.getBoundingClientRect();
+  const el = webrtcActive ? webrtcVideo : canvas;
+  const r = el.getBoundingClientRect();
   if (r.width <= 1 || r.height <= 1) return null;
   const rx = Math.max(0, Math.min(r.width - 1, clientX - r.left));
   const ry = Math.max(0, Math.min(r.height - 1, clientY - r.top));

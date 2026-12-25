@@ -1,5 +1,6 @@
 package com.dieukhientuxa.tienich;
 
+import com.dieukhientuxa.baomat.BaoVeDuLieuCucBo;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql.DeviceRow;
 import java.io.IOException;
@@ -15,7 +16,7 @@ import java.util.Map;
 
 /**
  * Maintains the Quick-Reconnect Address Book of recently controlled devices.
- * Combines 3NF SQL Server {@code dbo.Devices} history (when SQL Server is online)
+ * Combines 3NF SQL Server {@code dbo.ThietBi} history (when SQL Server is online)
  * with local user profile storage ({@code ~/.dieukhientuxa/recent_peers.tsv}) so
  * 1-click reconnection works seamlessly on every machine.
  */
@@ -33,16 +34,38 @@ public final class DanhBaThietBiGanDay {
         }
     }
 
-    private final Path storageFile;
+    private Path storageFile;
     private final Map<String, RecentPeer> entries = new LinkedHashMap<>();
 
     public DanhBaThietBiGanDay() {
-        this.storageFile = Path.of(System.getProperty("user.home", "."), ".dieukhientuxa", "recent_peers.tsv");
+        this(Path.of(System.getProperty("user.home", "."), ".dieukhientuxa", "recent_peers.tsv"));
+    }
+
+    public DanhBaThietBiGanDay(Path storageFile) {
+        this.storageFile = storageFile;
+        loadFromDisk();
+    }
+
+    /**
+     * Giới hạn lịch sử thiết bị gần đây theo từng tài khoản đã đăng nhập.
+     * Khi chưa đăng nhập (accountId == null), xóa sạch bộ nhớ tạm và không đọc tệp lưu.
+     */
+    public synchronized void setAccountScope(Integer accountId) {
+        entries.clear();
+        if (accountId == null || accountId <= 0) {
+            this.storageFile = null;
+            return;
+        }
+        this.storageFile = Path.of(
+                System.getProperty("user.home", "."),
+                ".dieukhientuxa",
+                "gan_day_tk_" + accountId + ".tsv"
+        );
         loadFromDisk();
     }
 
     public synchronized void recordPeer(String hostName, String address, int port) {
-        if (address == null || address.isBlank()) {
+        if (storageFile == null || address == null || address.isBlank()) {
             return;
         }
         String safeName = (hostName == null || hostName.isBlank()) ? "Máy đối tác" : hostName.replace('\t', ' ').trim();
@@ -64,7 +87,7 @@ public final class DanhBaThietBiGanDay {
     }
 
     /**
-     * Merges desktop devices from the 3NF SQL Server {@code dbo.Devices} table into the address book.
+     * Merges desktop devices from the 3NF SQL Server {@code dbo.ThietBi} table into the address book.
      */
     public synchronized void syncFromSqlDatabase(QuanLyCsdlSql dbManager, String localHostName) {
         if (dbManager == null || !dbManager.isOnline()) {
@@ -74,13 +97,16 @@ public final class DanhBaThietBiGanDay {
             List<DeviceRow> rows = dbManager.queryDevices();
             boolean changed = false;
             for (DeviceRow r : rows) {
-                if (!"DESKTOP".equalsIgnoreCase(r.deviceType())) {
+                if (!"MAY_TINH".equalsIgnoreCase(r.deviceType()) && !"DESKTOP".equalsIgnoreCase(r.deviceType())) {
                     continue;
                 }
                 if (r.hostname() != null && r.hostname().equalsIgnoreCase(localHostName)) {
                     continue;
                 }
-                if (r.hostname() != null && r.hostname().startsWith("TEST-")) {
+                if (r.hostname() != null && (r.hostname().startsWith("TEST-")
+                        || "Host-PC".equalsIgnoreCase(r.hostname())
+                        || r.hostname().contains("Demo")
+                        || r.hostname().contains("Tunnel Test"))) {
                     continue;
                 }
                 String ip = r.lastIp();
@@ -105,7 +131,7 @@ public final class DanhBaThietBiGanDay {
     }
 
     private void loadFromDisk() {
-        if (!Files.isRegularFile(storageFile)) {
+        if (storageFile == null || !Files.isRegularFile(storageFile)) {
             return;
         }
         try {
@@ -127,6 +153,9 @@ public final class DanhBaThietBiGanDay {
     }
 
     private void saveToDisk() {
+        if (storageFile == null) {
+            return;
+        }
         try {
             Files.createDirectories(storageFile.getParent());
             List<String> lines = new ArrayList<>();
@@ -134,6 +163,7 @@ public final class DanhBaThietBiGanDay {
                 lines.add(p.hostName() + "\t" + p.address() + "\t" + p.port() + "\t" + p.lastSeen());
             }
             Files.write(storageFile, lines, StandardCharsets.UTF_8);
+            BaoVeDuLieuCucBo.restrictFileToOwner(storageFile);
         } catch (IOException ignored) {
         }
     }

@@ -1,5 +1,7 @@
 package com.dieukhientuxa;
 
+import com.dieukhientuxa.ai.BoPhatHienBatThuongAi;
+import com.dieukhientuxa.ai.BoPhuDeTomTatAi;
 import com.dieukhientuxa.amthanh.BoXuLyDamThoai;
 import com.dieukhientuxa.maykhach.PhienMayKhach;
 import com.dieukhientuxa.csdl.CauHinhCsdl;
@@ -15,6 +17,10 @@ import com.dieukhientuxa.giaothuc.LoaiGoiTin;
 import com.dieukhientuxa.giaothuc.KhungGoiTcp;
 import com.dieukhientuxa.giaothuc.BoMaHoaManhUdp;
 import com.dieukhientuxa.giaothuc.BoMaHoaManhUdp.TileChunk;
+import com.dieukhientuxa.baomat.BaoVeDuLieuCucBo;
+import com.dieukhientuxa.baomat.BoGioiHanThuSai;
+import com.dieukhientuxa.baomat.BoMaHoaMatKhau;
+import com.dieukhientuxa.baomat.LuuPhienDangNhap;
 import com.dieukhientuxa.baomat.MaHoaPhien;
 import com.dieukhientuxa.giaodien.ManChanRiengTu;
 import com.dieukhientuxa.giaodien.CuaSoPhienTuXa;
@@ -70,25 +76,34 @@ public final class KiemThuTuDong {
         System.out.println("=== DieuKhienTuXa v2.0 Full Verification Suite (E2EE + Privacy Screen + VoIP + Mobile + SQL 3NF) ===");
 
         testTcpFrameCodec();
-        System.out.println("[PASS] 1/11 TCP Binary Frame Codec (Plaintext + Encrypted 0x4445 Framing)");
+        System.out.println("[PASS] 1/14 TCP Binary Frame Codec (Plaintext + Encrypted 0x4445 Framing)");
 
         testUdpTileChunking();
-        System.out.println("[PASS] 2/11 UDP MTU-Safe Tile Fragmentation & Reassembly");
+        System.out.println("[PASS] 2/14 UDP MTU-Safe Tile Fragmentation & Reassembly");
 
         testCoordinateMapper();
-        System.out.println("[PASS] 3/11 Normalized [0..65535] Coordinate & Viewport Mapper");
+        System.out.println("[PASS] 3/14 Normalized [0..65535] Coordinate & Viewport Mapper");
 
         testAuditCsvAndQrCode();
-        System.out.println("[PASS] 4/11 AuditLog UTF-8 BOM CSV Export & ZXing ISO QR Code Generator");
+        System.out.println("[PASS] 4/14 AuditLog UTF-8 BOM CSV Export & ZXing ISO QR Code Generator");
 
         testEcdhAes256GcmCrypto();
-        System.out.println("[PASS] 5/11 ECDH (secp256r1) + AES-256-GCM E2EE & Anti-Tamper Integrity");
+        System.out.println("[PASS] 5/14 ECDH (secp256r1) + HKDF-SHA256 + AES-256-GCM E2EE, UDP AAD & Anti-Tamper");
+
+        testSecurityHardeningPrimitives();
+        System.out.println("[PASS] 6/14 Windows DPAPI Secret Storage, PBKDF2-600k, Rate Limiter & CSV Injection Guard");
 
         testMuLawVoiceCodec();
-        System.out.println("[PASS] 6/11 ITU-T G.711 mu-law 16kHz Audio Codec (2:1 Compression, >35 dB SNR)");
+        System.out.println("[PASS] 7/14 ITU-T G.711 mu-law 16kHz Audio Codec (2:1 Compression, >35 dB SNR)");
 
         QuanLyCsdlSql db = testSqlServer3NF();
-        System.out.println("[PASS] 7/11 Microsoft SQL Server 2022 3NF Schema, CRUD & RecentPeers Address Book");
+        System.out.println("[PASS] 8/14 Microsoft SQL Server 2022 Vietnamese 3NF Schema, CRUD & Scoped RecentPeers");
+
+        testAccountLoginAndOnlineContacts(db);
+        System.out.println("[PASS] 9/14 Account Register/Login/RememberMe/Lockout/Salted-OTP/OnlineContacts CRUD");
+
+        testAiAnomalyAndCaptionSummary(db);
+        System.out.println("[PASS] 10/14 AI Anomaly Detection (EWMA/Z-score) & Caption/Vietnamese Summary (SQL 3NF)");
 
         if (!GraphicsEnvironment.isHeadless()) {
             if (args != null && args.length >= 2 && "--screenshot".equals(args[0])) {
@@ -96,16 +111,16 @@ public final class KiemThuTuDong {
                 System.out.println("[PASS] Rendered v2.0 UI visual previews to " + args[1]);
             }
             testWindowCaptureExclusion();
-            System.out.println("[PASS] 8/11 Win32 FFM Anti-Mirror Guard & Click-Through Laser Overlay Styles");
+            System.out.println("[PASS] 11/14 Win32 FFM Anti-Mirror Guard & Click-Through Laser Overlay Styles");
             testPrivacyBlackScreenCaptureThrough();
-            System.out.println("[PASS] 9/11 Privacy Black Screen (Anti-Spying Curtain + 100% Capture-Through Robot Vision)");
+            System.out.println("[PASS] 12/14 Privacy Black Screen (Anti-Spying Curtain + 100% Capture-Through Robot Vision)");
             testLiveDesktopAndMobileSession(db);
-            System.out.println("[PASS] 10/11 Mobile 2-Way SHA-256 File Transfer, Privacy Toggle & Laser Annotation");
-            System.out.println("[PASS] 11/11 Live E2EE AES-256 VoIP Audio, Privacy Sync, Cross-Network 5G Stream & 3NF Audit");
+            System.out.println("[PASS] 13/14 Mobile 2-Way SHA-256 File Transfer, Privacy Toggle & Laser Annotation");
+            System.out.println("[PASS] 14/14 Live E2EE AES-256 VoIP Audio, Privacy Sync, Cross-Network 5G Stream & 3NF Audit");
         }
         db.shutdown();
 
-        System.out.println("=== ALL 11 VERIFICATION TESTS PASSED (DieuKhienTuXa v2.0) ===");
+        System.out.println("=== ALL 14 VERIFICATION TESTS PASSED (DieuKhienTuXa v2.0) ===");
     }
 
     private static void testMuLawVoiceCodec() {
@@ -203,6 +218,74 @@ public final class KiemThuTuDong {
             tamperRejected = true;
         }
         assertCondition(tamperRejected, "AES-256-GCM failed to reject tampered ciphertext!");
+
+        // Verify UDP frame-bound AAD rejects cross-frame tile substitution
+        byte[] udpAadFrame1 = MaHoaPhien.buildUdpTileAad(1, 3, true);
+        byte[] udpAadFrame2 = MaHoaPhien.buildUdpTileAad(2, 3, true);
+        byte[] encTile = hostCrypto.encrypt(new byte[]{1, 2, 3, 4}, udpAadFrame1);
+        boolean frameSwapRejected = false;
+        try {
+            clientCrypto.decrypt(encTile, udpAadFrame2);
+        } catch (java.io.IOException expected) {
+            frameSwapRejected = true;
+        }
+        assertCondition(frameSwapRejected, "UDP AES-256-GCM failed to reject cross-frame AAD substitution!");
+    }
+
+    private static void testSecurityHardeningPrimitives() throws Exception {
+        // 1. Windows DPAPI encryption round-trip & saved session token encryption at rest
+        String secretToken = BoMaHoaMatKhau.generateSessionToken();
+        String protectedToken = BaoVeDuLieuCucBo.protect(secretToken);
+        if (System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
+            assertCondition(protectedToken.startsWith(BaoVeDuLieuCucBo.DPAPI_PREFIX), "Expected DPAPI prefix on Windows");
+            assertCondition(!protectedToken.contains(secretToken), "Protected token leaked plaintext!");
+        }
+        assertCondition(secretToken.equals(BaoVeDuLieuCucBo.unprotect(protectedToken)), "DPAPI unprotect mismatch");
+
+        Path tmpSession = Files.createTempFile("dktx_session_dpapi_", ".properties");
+        try {
+            LuuPhienDangNhap store = new LuuPhienDangNhap(tmpSession);
+            store.save("test@example.com", secretToken);
+            String diskContent = Files.readString(tmpSession);
+            assertCondition(!diskContent.contains(secretToken), "Saved session file stored plaintext token!");
+            assertCondition(diskContent.contains("token.enc=DPAPI\\:") || !System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win"),
+                    "Saved session file missing DPAPI encrypted token field!");
+            LuuPhienDangNhap.SavedSession loaded = store.load();
+            assertCondition(loaded != null && secretToken.equals(loaded.token()), "Failed to reload DPAPI session token");
+        } finally {
+            Files.deleteIfExists(tmpSession);
+        }
+
+        // 2. PBKDF2-HMAC-SHA256 600k + salted OTP
+        BoMaHoaMatKhau.PasswordHash ph = BoMaHoaMatKhau.hashPassword("MatKhau@123".toCharArray());
+        assertCondition(ph.iterations() == 600_000, "Expected 600,000 PBKDF2 iterations");
+        assertCondition(BoMaHoaMatKhau.verifyPassword("MatKhau@123".toCharArray(), ph.hashBase64(), ph.saltBase64(), ph.iterations()),
+                "PBKDF2-600k verify failed");
+        BoMaHoaMatKhau.PasswordHash otpH = BoMaHoaMatKhau.hashOtp("654321");
+        assertCondition(BoMaHoaMatKhau.verifyOtp("654321", otpH.hashBase64(), otpH.saltBase64()), "Salted OTP verify failed");
+        assertCondition(!BoMaHoaMatKhau.verifyOtp("123456", otpH.hashBase64(), otpH.saltBase64()), "Wrong OTP accepted");
+
+        // 3. Rate limiter blocks IP after 5 failures
+        BoGioiHanThuSai limiter = new BoGioiHanThuSai();
+        for (int i = 0; i < 4; i++) {
+            assertCondition(!limiter.recordFailure("10.0.0.5"), "Rate limiter triggered too early");
+        }
+        assertCondition(limiter.recordFailure("10.0.0.5"), "Rate limiter did not block on 5th failure");
+        assertCondition(limiter.remainingBlockSeconds("10.0.0.5") > 0, "Rate limiter missing block duration");
+        limiter.recordSuccess("10.0.0.5");
+        assertCondition(limiter.remainingBlockSeconds("10.0.0.5") == 0, "Rate limiter did not reset on success");
+
+        // 4. CSV Formula Injection neutralization
+        KhoNhatKyHeThong csvLog = new KhoNhatKyHeThong();
+        csvLog.log("TEST", "127.0.0.1", "=CMD|' /C calc'!A0");
+        Path tmpCsv = Files.createTempFile("dktx_csv_inject_", ".csv");
+        try {
+            csvLog.exportCsv(tmpCsv);
+            String csvText = Files.readString(tmpCsv);
+            assertCondition(csvText.contains("'=CMD|"), "CSV export failed to neutralize formula injection!");
+        } finally {
+            Files.deleteIfExists(tmpCsv);
+        }
     }
 
     private static void testWindowCaptureExclusion() throws Exception {
@@ -298,25 +381,176 @@ public final class KiemThuTuDong {
         boolean connected = db.connectAndInitializeSchema(null);
         assertCondition(connected, "Failed to connect to SQL Server 2022: " + db.getLastStatusMessage());
 
-        int hostDev = db.upsertDeviceSync("TEST-HOST-PC", "Host-PC", "DESKTOP", "Windows 11", 1920, 1080, "192.168.1.11");
-        int mobDev = db.upsertDeviceSync("TEST-IPHONE", "iPhone Safari", "MOBILE_WEB", "iOS 18", null, null, "192.168.1.25");
-        assertCondition(hostDev > 0 && mobDev > 0, "Failed to upsert 3NF Devices");
+        int hostDev = db.upsertDeviceSync("TEST-HOST-PC", "Host-PC", "MAY_TINH", "Windows 11", 1920, 1080, "192.168.1.11");
+        int mobDev = db.upsertDeviceSync("TEST-IPHONE", "iPhone Safari", "DI_DONG_WEB", "iOS 18", null, null, "192.168.1.25");
+        assertCondition(hostDev > 0 && mobDev > 0, "Failed to upsert 3NF ThietBi");
 
-        long sessId = db.createSessionSync(hostDev, mobDev, CheDoQuyen.FULL_CONTROL, "HTTP_WS_MOBILE", "192.168.1.25", 8080);
-        assertCondition(sessId > 0, "Failed to create 3NF RemoteSession");
+        long sessId = db.createSessionSync(hostDev, mobDev, CheDoQuyen.FULL_CONTROL, "HTTP_WS_DI_DONG", "192.168.1.25", 8080);
+        assertCondition(sessId > 0, "Failed to create 3NF PhienDieuKhien");
 
-        db.recordChatMessageAsync(sessId, mobDev, "Tin nhắn thử nghiệm lưu vào bảng SessionMessages 3NF");
+        db.recordChatMessageAsync(sessId, mobDev, "Tin nhắn thử nghiệm lưu vào bảng TinNhanPhien 3NF");
         db.closeSessionAsync(sessId, 128_000L, "Hoàn thành kiểm thử tự động");
 
         DbSummary summary = db.querySummary();
         assertCondition(summary.connected() && summary.deviceCount() >= 2 && summary.sessionCount() >= 1,
                 "3NF summary counts mismatch");
-        assertCondition(!db.queryRecentSessions(10).isEmpty(), "vw_SessionHistory3NF returned no rows");
+        assertCondition(!db.queryRecentSessions(10).isEmpty(), "vw_LichSuPhien3NF returned no rows");
 
-        DanhBaThietBiGanDay recentStore = new DanhBaThietBiGanDay();
-        recentStore.syncFromSqlDatabase(db, "LOCAL-SELF-IGNORE");
-        assertCondition(!recentStore.listPeers().isEmpty(), "DanhBaThietBiGanDay failed to sync 3NF SQL Devices");
+        try {
+            Path tmpPeers = Files.createTempFile("dieukhientuxa_peers_test_", ".tsv");
+            try {
+                DanhBaThietBiGanDay recentStore = new DanhBaThietBiGanDay(tmpPeers);
+                recentStore.recordPeer("May-Test", "192.168.10.20", 9500);
+                assertCondition(recentStore.listPeers().size() == 1, "DanhBaThietBiGanDay failed to persist peer");
+                recentStore.setAccountScope(null);
+                assertCondition(recentStore.listPeers().isEmpty(), "DanhBaThietBiGanDay leaked peers while logged out");
+            } finally {
+                Files.deleteIfExists(tmpPeers);
+            }
+        } catch (Exception ex) {
+            throw new AssertionError("DanhBaThietBiGanDay test failed: " + ex.getMessage(), ex);
+        }
         return db;
+    }
+
+    private static void testAccountLoginAndOnlineContacts(QuanLyCsdlSql db) {
+        String testEmail = "kiemthu_danhba_3nf@dieukhientuxa.local";
+        db.deleteAccountForTest(testEmail);
+        try {
+            // 1. Register
+            QuanLyCsdlSql.AuthResult reg = db.registerAccount(
+                    testEmail, "Người Dùng Kiểm Thử", "MatKhau@123".toCharArray(), true, "TEST-PC", "127.0.0.1");
+            assertCondition(reg.success() && reg.account() != null && reg.sessionToken() != null,
+                    "Register failed: " + reg.message());
+
+            // 2. Duplicate email rejected
+            QuanLyCsdlSql.AuthResult dup = db.registerAccount(
+                    testEmail, "Trùng Email", "MatKhau@123".toCharArray(), false, "TEST-PC", "127.0.0.1");
+            assertCondition(!dup.success(), "Duplicate email should be rejected");
+
+            // 3. Remember-Me token resume
+            QuanLyCsdlSql.AuthResult resumed = db.resumeSessionByToken(reg.sessionToken());
+            assertCondition(resumed.success() && resumed.account().email().equals(testEmail),
+                    "Session token resume failed: " + resumed.message());
+
+            // 4. Revoke token (logout)
+            db.revokeSessionToken(reg.sessionToken());
+            assertCondition(!db.resumeSessionByToken(reg.sessionToken()).success(),
+                    "Revoked token should not resume");
+
+            // 5. Wrong password rejected
+            QuanLyCsdlSql.AuthResult badLogin = db.loginAccount(
+                    testEmail, "SaiMatKhau".toCharArray(), false, "TEST-PC", "127.0.0.1");
+            assertCondition(!badLogin.success(), "Wrong password should fail");
+
+            // 6. Correct password login succeeds & resets failed counter
+            QuanLyCsdlSql.AuthResult okLogin = db.loginAccount(
+                    testEmail, "MatKhau@123".toCharArray(), true, "TEST-PC", "127.0.0.1");
+            assertCondition(okLogin.success(), "Valid login failed: " + okLogin.message());
+            int accountId = okLogin.account().accountId();
+
+            // 7. Online Contacts CRUD
+            assertCondition(db.addOnlineContact(accountId, "Máy văn phòng", "Công ty", "192.168.1.99", 9500, "Tầng 2").success(),
+                    "Add contact failed");
+            List<QuanLyCsdlSql.ContactRow> contacts = db.queryOnlineContacts(accountId);
+            assertCondition(contacts.size() == 1 && "Máy văn phòng".equals(contacts.get(0).alias()),
+                    "Query contacts mismatch");
+            int contactId = contacts.get(0).contactId();
+            assertCondition(db.updateOnlineContact(accountId, contactId, "Máy phòng họp", "Công ty", "192.168.1.100", 9500, "Đã sửa").success(),
+                    "Update contact failed");
+            assertCondition("Máy phòng họp".equals(db.queryOnlineContacts(accountId).get(0).alias()),
+                    "Updated contact alias mismatch");
+            assertCondition(db.deleteOnlineContact(accountId, contactId).success(),
+                    "Delete contact failed");
+            assertCondition(db.queryOnlineContacts(accountId).isEmpty(),
+                    "Contact should be deleted");
+
+            // 8. Change password
+            assertCondition(db.changePassword(accountId, "MatKhau@123".toCharArray(), "MatKhauMoi@456".toCharArray()).success(),
+                    "Change password failed");
+            assertCondition(db.loginAccount(testEmail, "MatKhauMoi@456".toCharArray(), false, "TEST-PC", "127.0.0.1").success(),
+                    "Login with new password failed");
+
+            // 9. Forgot-password salted OTP flow + 5-attempt lockout
+            QuanLyCsdlSql.ResetCodeResult otpRes = db.createPasswordResetCode(testEmail);
+            assertCondition(otpRes.success() && otpRes.demoCode() != null && otpRes.demoCode().length() == 6,
+                    "Create reset OTP failed: " + otpRes.message());
+            String wrongOtp = "000000".equals(otpRes.demoCode()) ? "111111" : "000000";
+            for (int i = 0; i < 5; i++) {
+                assertCondition(!db.resetPasswordWithCode(testEmail, wrongOtp, "KhoiPhuc@789".toCharArray()).success(),
+                        "Wrong OTP should be rejected");
+            }
+            assertCondition(!db.resetPasswordWithCode(testEmail, otpRes.demoCode(), "KhoiPhuc@789".toCharArray()).success(),
+                    "OTP should be invalidated after 5 failed attempts");
+            // Issue fresh OTP and complete reset cleanly
+            QuanLyCsdlSql.ResetCodeResult otpRes2 = db.createPasswordResetCode(testEmail);
+            assertCondition(otpRes2.success() && db.resetPasswordWithCode(testEmail, otpRes2.demoCode(), "KhoiPhuc@789".toCharArray()).success(),
+                    "Reset password with fresh valid OTP failed");
+            assertCondition(db.loginAccount(testEmail, "KhoiPhuc@789".toCharArray(), false, "TEST-PC", "127.0.0.1").success(),
+                    "Login after OTP reset failed");
+        } finally {
+            db.deleteAccountForTest(testEmail);
+        }
+    }
+
+    private static void testAiAnomalyAndCaptionSummary(QuanLyCsdlSql db) {
+        // 1. Anomaly engine: PIN brute-force, RTT EWMA spike, SQL CRUD & cleanup
+        BoPhatHienBatThuongAi anomaly = new BoPhatHienBatThuongAi(null);
+        AtomicBoolean protectedTriggered = new AtomicBoolean(false);
+        anomaly.setOnCriticalProtectionTrigger(a -> protectedTriggered.set(true));
+
+        BoPhatHienBatThuongAi.AnomalyAlert lockAlert = anomaly.analyzeAuditEntry(
+                new KhoNhatKyHeThong.LogEntry("19:50:00", "2026-12-25 19:50:00", "AUTH_FAIL", "10.20.30.40",
+                        "Sai mã PIN quá nhiều lần. Đã tạm khóa IP 2 phút"));
+        assertCondition(lockAlert != null && lockAlert.severity() == BoPhatHienBatThuongAi.Severity.NGHIEM_TRONG,
+                "Expected NGHIEM_TRONG alert on PIN lockout");
+        assertCondition(protectedTriggered.get(), "Critical protection callback was not triggered");
+
+        // Warm up EWMA baseline (12 stable samples around 25 ms), then inject 380 ms spike
+        for (int i = 0; i < 12; i++) {
+            anomaly.analyzeTelemetrySample(
+                    new com.dieukhientuxa.mohinh.ThongKeLuong(30.0, 24.0 + (i % 3), 250.0, 4, 10, 1000, 1280, 720),
+                    "TEST-PEER");
+        }
+        BoPhatHienBatThuongAi.AnomalyAlert rttAlert = anomaly.analyzeTelemetrySample(
+                new com.dieukhientuxa.mohinh.ThongKeLuong(25.0, 380.0, 260.0, 4, 20, 2000, 1280, 720),
+                "TEST-PEER");
+        assertCondition(rttAlert != null && "BIEN_DONG_MANG_RTT".equals(rttAlert.alertType()),
+                "EWMA Z-score failed to detect RTT spike!");
+        anomaly.shutdown();
+
+        long dbAlertId = db.recordAnomalyAlertSync(null, "TEST_AI", "CAO", 78, "127.0.0.1", "Kiểm thử cảnh báo AI", "Đã ghi nhận");
+        assertCondition(dbAlertId > 0, "Failed to insert CanhBaoBatThuongAi");
+        try {
+            assertCondition(db.markAnomalyAlertResolved(dbAlertId, true), "Failed to mark alert resolved");
+            assertCondition(!db.queryAnomalyAlerts(10).isEmpty(), "Failed to query vw_CanhBaoBaoMatMoiNhat");
+        } finally {
+            db.deleteAnomalyAlertForTest(dbAlertId);
+        }
+
+        // 2. Caption & Summarizer engine: SSRF endpoint guard, WAV header, Vietnamese extractive summary, SQL CRUD & cleanup
+        assertCondition(BoPhuDeTomTatAi.isAllowedAiEndpoint("http://127.0.0.1:8178/inference"), "Loopback Whisper endpoint rejected");
+        assertCondition(!BoPhuDeTomTatAi.isAllowedAiEndpoint("http://192.168.1.99:8080/inference"), "SSRF LAN HTTP endpoint was NOT blocked!");
+        assertCondition(BoPhuDeTomTatAi.isAllowedAiEndpoint("https://ai.example.com/api"), "Explicit HTTPS endpoint rejected");
+
+        byte[] wav = BoPhuDeTomTatAi.encodeWavPcm16(new byte[640], 16_000);
+        assertCondition(wav.length == 684 && wav[0] == 'R' && wav[1] == 'I' && wav[8] == 'W' && wav[9] == 'A',
+                "Invalid RIFF/WAVE header generated");
+
+        BoPhuDeTomTatAi caption = new BoPhuDeTomTatAi(db);
+        caption.appendLine("Đối tác", "Chat", "Máy bị lỗi không kết nối được SQL Server cổng 1433");
+        caption.appendLine("Bạn", "Chat", "Mình đã kiểm tra tường lửa và mở cổng 1433 thành công");
+        BoPhuDeTomTatAi.SummaryResult sum = caption.generateSummary("TEST-PEER");
+        assertCondition(sum.summaryText().contains("SQL Server") && sum.recommendations().contains("1433"),
+                "Extractive Vietnamese summary missed key issues/recommendations");
+        long sumId = caption.saveSummaryToDb("TEST-PEER", sum);
+        assertCondition(sumId > 0, "Failed to insert TomTatPhienAi");
+        try {
+            assertCondition(!db.querySessionSummaries(10).isEmpty(), "Failed to query TomTatPhienAi");
+        } finally {
+            db.deleteSessionSummaryForTest(sumId);
+            caption.shutdown();
+        }
     }
 
     private static void testLiveDesktopAndMobileSession(QuanLyCsdlSql db) throws Exception {
@@ -926,12 +1160,21 @@ public final class KiemThuTuDong {
                 assertCondition(p2, "Quick-paste parser failed on LAN string");
 
                 paintFrameView(frame, "OVERVIEW", outputPng);
+                Path loginPng = outputPng.resolveSibling("friendly_login.png");
+                paintFrameView(frame, "CONTACTS", loginPng);
+                frame.applyContactsPreviewState();
+                Path contactsPng = outputPng.resolveSibling("friendly_contacts.png");
+                paintFrameView(frame, "CONTACTS", contactsPng);
                 Path mobilePng = outputPng.resolveSibling("friendly_mobile_qr.png");
                 paintFrameView(frame, "MOBILE", mobilePng);
                 Path lanPng = outputPng.resolveSibling("friendly_lan.png");
                 paintFrameView(frame, "LAN", lanPng);
                 Path settingsPng = outputPng.resolveSibling("friendly_settings.png");
                 paintFrameView(frame, "SETTINGS", settingsPng);
+                frame.applyAiPreviewState(com.dieukhientuxa.giaodien.BangTroLyAi.TAB_ANOMALY);
+                paintFrameView(frame, "AI", outputPng.resolveSibling("friendly_ai_anomaly.png"));
+                frame.applyAiPreviewState(com.dieukhientuxa.giaodien.BangTroLyAi.TAB_CAPTION);
+                paintFrameView(frame, "AI", outputPng.resolveSibling("friendly_ai_caption.png"));
 
                 // Render CuaSoPhienTuXa toolbar visual preview with realistic 15-char hostname & live telemetry
                 PhienMayKhach dummySession = new PhienMayKhach(new KhoNhatKyHeThong(), null, null);

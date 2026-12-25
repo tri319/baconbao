@@ -1,5 +1,6 @@
 package com.dieukhientuxa.csdl;
 
+import com.dieukhientuxa.baomat.BaoVeDuLieuCucBo;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -8,7 +9,11 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 /**
- * Stores connection parameters for Microsoft SQL Server (DieuKhienTuXaDB).
+ * Lưu thông số kết nối Microsoft SQL Server (DieuKhienTuXaDB):
+ * - Không gán cứng mật khẩu mặc định trong mã nguồn.
+ * - Ưu tiên biến môi trường (DKTX_DB_HOST, DKTX_DB_PORT, DKTX_DB_NAME, DKTX_DB_USER, DKTX_DB_PASSWORD, DKTX_DB_TRUST_CERT).
+ * - Khi lưu từ giao diện, mật khẩu được mã hóa bằng Windows DPAPI (db.password.enc=DPAPI:...) và siết quyền tệp.
+ * - Vẫn đọc tương thích db.password cũ (nếu có) để không làm gián đoạn cấu hình sẵn có.
  */
 public final class CauHinhCsdl {
 
@@ -18,7 +23,8 @@ public final class CauHinhCsdl {
     private int port = 1433;
     private String databaseName = "DieuKhienTuXaDB";
     private String username = "dieukhientuxa_app";
-    private String password = "DieuKhienTuXa@2026";
+    private String password = "";
+    private boolean trustServerCertificate = true;
     private boolean enabled = true;
 
     public static CauHinhCsdl load() {
@@ -31,11 +37,31 @@ public final class CauHinhCsdl {
                 cfg.port = Integer.parseInt(props.getProperty("db.port", String.valueOf(cfg.port)).trim());
                 cfg.databaseName = props.getProperty("db.name", cfg.databaseName).trim();
                 cfg.username = props.getProperty("db.user", cfg.username).trim();
-                cfg.password = props.getProperty("db.password", cfg.password);
+                String encPwd = props.getProperty("db.password.enc", "").trim();
+                if (!encPwd.isEmpty()) {
+                    cfg.password = BaoVeDuLieuCucBo.unprotect(encPwd);
+                } else {
+                    cfg.password = props.getProperty("db.password", "");
+                }
+                cfg.trustServerCertificate = Boolean.parseBoolean(
+                        props.getProperty("db.trustServerCertificate", "true").trim());
                 cfg.enabled = Boolean.parseBoolean(props.getProperty("db.enabled", "true").trim());
             } catch (Exception ignored) {
             }
         }
+
+        // Ghi đè bằng biến môi trường nếu được cấu hình (khuyến nghị khi triển khai thực tế)
+        applyEnvOverride("DKTX_DB_HOST", v -> cfg.host = v);
+        applyEnvOverride("DKTX_DB_PORT", v -> {
+            try {
+                cfg.port = Integer.parseInt(v);
+            } catch (NumberFormatException ignored) {
+            }
+        });
+        applyEnvOverride("DKTX_DB_NAME", v -> cfg.databaseName = v);
+        applyEnvOverride("DKTX_DB_USER", v -> cfg.username = v);
+        applyEnvOverride("DKTX_DB_PASSWORD", v -> cfg.password = v);
+        applyEnvOverride("DKTX_DB_TRUST_CERT", v -> cfg.trustServerCertificate = Boolean.parseBoolean(v));
         return cfg;
     }
 
@@ -45,18 +71,31 @@ public final class CauHinhCsdl {
         props.setProperty("db.port", String.valueOf(port));
         props.setProperty("db.name", databaseName);
         props.setProperty("db.user", username);
-        props.setProperty("db.password", password);
+        if (password != null && !password.isEmpty()) {
+            props.setProperty("db.password.enc", BaoVeDuLieuCucBo.protect(password));
+        }
+        props.setProperty("db.trustServerCertificate", String.valueOf(trustServerCertificate));
         props.setProperty("db.enabled", String.valueOf(enabled));
         try (OutputStream out = Files.newOutputStream(CONFIG_PATH)) {
-            props.store(out, "DieuKhienTuXa 3NF SQL Server Configuration");
+            props.store(out, "DieuKhienTuXa 3NF SQL Server Configuration (mat khau ma hoa Windows DPAPI)");
         } catch (IOException ignored) {
+            return;
         }
+        BaoVeDuLieuCucBo.restrictFileToOwner(CONFIG_PATH);
     }
 
     public String buildJdbcUrl(String targetDb) {
         return "jdbc:sqlserver://" + host + ":" + port
                 + ";databaseName=" + targetDb
-                + ";encrypt=true;trustServerCertificate=true;loginTimeout=4;";
+                + ";encrypt=true;trustServerCertificate=" + trustServerCertificate
+                + ";loginTimeout=4;";
+    }
+
+    private static void applyEnvOverride(String name, java.util.function.Consumer<String> setter) {
+        String val = System.getenv(name);
+        if (val != null && !val.isBlank()) {
+            setter.accept(val.trim());
+        }
     }
 
     public String getHost() {
@@ -97,6 +136,14 @@ public final class CauHinhCsdl {
 
     public void setPassword(String password) {
         this.password = password;
+    }
+
+    public boolean isTrustServerCertificate() {
+        return trustServerCertificate;
+    }
+
+    public void setTrustServerCertificate(boolean trustServerCertificate) {
+        this.trustServerCertificate = trustServerCertificate;
     }
 
     public boolean isEnabled() {

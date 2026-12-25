@@ -10,6 +10,8 @@ import com.dieukhientuxa.mang.DichVuXuyenMang;
 import com.dieukhientuxa.mang.DichVuQuetMangLan;
 import com.dieukhientuxa.giaothuc.LoaiGoiTin;
 import com.dieukhientuxa.giaothuc.KhungGoiTcp;
+import com.dieukhientuxa.baomat.BoGioiHanThuSai;
+import com.dieukhientuxa.baomat.BoMaHoaMatKhau;
 import com.dieukhientuxa.baomat.MaHoaPhien;
 import com.dieukhientuxa.giaodien.LopVeButLaser;
 import com.dieukhientuxa.giaodien.ManChanRiengTu;
@@ -91,6 +93,7 @@ public final class MayChuDieuKhien {
     private final AtomicLong receivedAudioFrames = new AtomicLong(0);
     private final DichVuQuetMangLan discoveryService = new DichVuQuetMangLan();
     private final DichVuXuyenMang internetTunnel = new DichVuXuyenMang();
+    private final BoGioiHanThuSai pinRateLimiter = new BoGioiHanThuSai();
     private final CongWebDiDong mobileGateway;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Object sendLock = new Object();
@@ -245,6 +248,10 @@ public final class MayChuDieuKhien {
 
     public CongWebDiDong getMobileGateway() {
         return mobileGateway;
+    }
+
+    public void setVoiceSpeechListener(BoXuLyDamThoai.SpeechFrameListener listener) {
+        this.hostVoiceEngine.setSpeechFrameListener(listener);
     }
 
     public int getListenPort() {
@@ -437,7 +444,7 @@ public final class MayChuDieuKhien {
             this.localHostDeviceId = dbManager.upsertDeviceSync(
                     "DESKTOP-" + hostName,
                     hostName,
-                    "DESKTOP",
+                    "MAY_TINH",
                     System.getProperty("os.name", "Windows"),
                     screen.width,
                     screen.height,
@@ -704,11 +711,12 @@ public final class MayChuDieuKhien {
                 sock.setSoTimeout(0);
             }
 
-            if (requirePin && !securityPin.equals(clientPin)) {
-                auditLog.log("AUTH_FAIL", remoteEndpoint, "Từ chối " + clientName + ": Sai mã PIN");
+            long blockedSec = pinRateLimiter.remainingBlockSeconds(remoteIp);
+            if (blockedSec > 0) {
+                auditLog.log("Bảo mật", remoteEndpoint, "Tạm chặn " + clientName + " (" + blockedSec + "s) do nhập sai mã PIN nhiều lần");
                 KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
                     w.writeBoolean(false);
-                    w.writeUTF("Mã PIN không chính xác");
+                    w.writeUTF("Tạm khóa kết nối " + blockedSec + " giây do nhập sai mã PIN quá nhiều lần.");
                     w.writeUTF(TienIchMang.getLocalHostName());
                     w.writeInt(0);
                     w.writeInt(0);
@@ -718,6 +726,26 @@ public final class MayChuDieuKhien {
                 closeQuietly(transport);
                 return;
             }
+
+            if (requirePin && !BoMaHoaMatKhau.constantTimeEqualsSecret(securityPin, clientPin)) {
+                boolean nowBlocked = pinRateLimiter.recordFailure(remoteIp);
+                auditLog.log("AUTH_FAIL", remoteEndpoint,
+                        "Từ chối " + clientName + ": Sai mã PIN" + (nowBlocked ? " (đã tạm khóa IP 2 phút)" : ""));
+                KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
+                    w.writeBoolean(false);
+                    w.writeUTF(nowBlocked
+                            ? "Sai mã PIN quá nhiều lần. Đã tạm khóa kết nối từ địa chỉ này trong 2 phút."
+                            : "Mã PIN không chính xác");
+                    w.writeUTF(TienIchMang.getLocalHostName());
+                    w.writeInt(0);
+                    w.writeInt(0);
+                    w.writeInt(0);
+                    w.writeByte(CheDoQuyen.VIEW_ONLY.getCode());
+                });
+                closeQuietly(transport);
+                return;
+            }
+            pinRateLimiter.recordSuccess(remoteIp);
 
             CheDoQuyen grantedMode = clientRequestedViewOnly ? CheDoQuyen.VIEW_ONLY : defaultPermission;
 
@@ -740,6 +768,42 @@ public final class MayChuDieuKhien {
                 grantedMode = decision.grantedMode();
             }
 
+            // Bắt buộc thiết lập mã hóa đầu-cuối ECDH + AES-256-GCM TRƯỚC khi mở phiên (chặn hạ cấp)
+            if (clientEcdhPub == null || clientEcdhPub.length == 0) {
+                auditLog.log("Bảo mật", remoteEndpoint, "Từ chối " + clientName + ": Không hỗ trợ mã hóa đầu-cuối ECDH AES-256-GCM");
+                KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
+                    w.writeBoolean(false);
+                    w.writeUTF("Từ chối kết nối: Thiết bị đối tác bắt buộc phải hỗ trợ mã hóa đầu-cuối ECDH AES-256-GCM.");
+                    w.writeUTF(TienIchMang.getLocalHostName());
+                    w.writeInt(0);
+                    w.writeInt(0);
+                    w.writeInt(0);
+                    w.writeByte(CheDoQuyen.VIEW_ONLY.getCode());
+                });
+                closeQuietly(transport);
+                return;
+            }
+            MaHoaPhien negotiatedCrypto;
+            byte[] hostEcdhPub;
+            try {
+                KeyPair hostEc = MaHoaPhien.generateEphemeralEcKeyPair();
+                hostEcdhPub = hostEc.getPublic().getEncoded();
+                negotiatedCrypto = MaHoaPhien.deriveFromEcdh(hostEc, clientEcdhPub, clientPin, true);
+            } catch (Exception cryptoEx) {
+                auditLog.log("Bảo mật", remoteEndpoint, "Lỗi thương lượng ECDH với " + clientName + ": " + cryptoEx.getMessage());
+                KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
+                    w.writeBoolean(false);
+                    w.writeUTF("Không thể thiết lập khóa mã hóa đầu-cuối ECDH.");
+                    w.writeUTF(TienIchMang.getLocalHostName());
+                    w.writeInt(0);
+                    w.writeInt(0);
+                    w.writeInt(0);
+                    w.writeByte(CheDoQuyen.VIEW_ONLY.getCode());
+                });
+                closeQuietly(transport);
+                return;
+            }
+
             sessionEstablished = true;
             this.activeTransport = transport;
             synchronized (sendLock) {
@@ -755,20 +819,6 @@ public final class MayChuDieuKhien {
             BoDieuKhienChuotPhim.MonitorDescriptor initialMonitor = this.robotController.selectMonitor(0);
             this.fileEngine = new BoTruyenTepTin(this::sendFrame, transferObserver);
 
-            MaHoaPhien negotiatedCrypto = null;
-            byte[] hostEcdhPub = new byte[0];
-            if (clientEcdhPub != null) {
-                try {
-                    KeyPair hostEc = MaHoaPhien.generateEphemeralEcKeyPair();
-                    hostEcdhPub = hostEc.getPublic().getEncoded();
-                    negotiatedCrypto = MaHoaPhien.deriveFromEcdh(hostEc, clientEcdhPub, clientPin, true);
-                } catch (Exception cryptoEx) {
-                    auditLog.log("WARN", remoteEndpoint, "Không thể thương lượng ECDH: " + cryptoEx.getMessage());
-                    hostEcdhPub = new byte[0];
-                    negotiatedCrypto = null;
-                }
-            }
-
             if (dbManager != null && dbManager.isOnline()) {
                 if (localHostDeviceId <= 0) {
                     refreshLocalHostRegistrationInDb();
@@ -776,8 +826,8 @@ public final class MayChuDieuKhien {
                 this.activeClientDeviceId = dbManager.upsertDeviceSync(
                         "DESKTOP-" + clientName + "-" + remoteIp,
                         clientName,
-                        "DESKTOP",
-                        isInternetTunnel ? "Desktop (Internet Tunnel)" : "Desktop Client",
+                        "MAY_TINH",
+                        isInternetTunnel ? "Máy tính (Xuyên mạng)" : "Máy tính Desktop",
                         null,
                         null,
                         remoteIp
@@ -786,7 +836,7 @@ public final class MayChuDieuKhien {
                         localHostDeviceId,
                         activeClientDeviceId,
                         grantedMode,
-                        "TCP_UDP_DESKTOP",
+                        "TCP_UDP_MAY_TINH",
                         remoteIp,
                         listenPort
                 );

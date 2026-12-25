@@ -43,7 +43,16 @@ public final class BieuTuongVector {
         PEN,
         MONITOR,
         EYE_OFF,
-        MIC
+        MIC,
+        USER_BOOK,
+        LOCK,
+        USER,
+        LOGOUT,
+        PLUS,
+        EDIT,
+        TRASH,
+        SEARCH,
+        SPARK
     }
 
     private BieuTuongVector() {
@@ -288,6 +297,71 @@ public final class BieuTuongVector {
                         g2.draw(new Arc2D.Float(3.2f, 4f, 9.6f, 8f, 180f, 180f, Arc2D.OPEN));
                         g2.draw(new Line2D.Float(8f, 12f, 8f, 14.5f));
                         g2.draw(new Line2D.Float(5.5f, 14.5f, 10.5f, 14.5f));
+                    }
+                    case USER_BOOK -> {
+                        g2.draw(new RoundRectangle2D.Float(3f, 1.8f, 11f, 12.4f, 2.2f, 2.2f));
+                        g2.draw(new Line2D.Float(1.5f, 5f, 3.6f, 5f));
+                        g2.draw(new Line2D.Float(1.5f, 8f, 3.6f, 8f));
+                        g2.draw(new Line2D.Float(1.5f, 11f, 3.6f, 11f));
+                        g2.drawOval(6, 4, 5, 5);
+                        g2.draw(new Arc2D.Float(5.3f, 9.2f, 6.4f, 5.2f, 0f, 180f, Arc2D.OPEN));
+                    }
+                    case LOCK -> {
+                        g2.draw(new RoundRectangle2D.Float(3f, 7f, 10f, 7f, 2f, 2f));
+                        g2.draw(new Arc2D.Float(5f, 2f, 6f, 7.5f, 0f, 180f, Arc2D.OPEN));
+                        g2.fillOval(7, 9, 2, 2);
+                    }
+                    case USER -> {
+                        g2.drawOval(5, 2, 6, 6);
+                        g2.draw(new Arc2D.Float(2.5f, 8.8f, 11f, 7.2f, 0f, 180f, Arc2D.OPEN));
+                    }
+                    case LOGOUT -> {
+                        Path2D door = new Path2D.Float();
+                        door.moveTo(6.5f, 2.2f);
+                        door.lineTo(2.8f, 2.2f);
+                        door.lineTo(2.8f, 13.8f);
+                        door.lineTo(6.5f, 13.8f);
+                        g2.draw(door);
+                        g2.draw(new Line2D.Float(6.2f, 8f, 13.5f, 8f));
+                        g2.draw(new Line2D.Float(10.8f, 5.2f, 13.6f, 8f));
+                        g2.draw(new Line2D.Float(10.8f, 10.8f, 13.6f, 8f));
+                    }
+                    case PLUS -> {
+                        g2.draw(new Line2D.Float(8f, 3f, 8f, 13f));
+                        g2.draw(new Line2D.Float(3f, 8f, 13f, 8f));
+                    }
+                    case EDIT -> {
+                        g2.draw(new RoundRectangle2D.Float(2f, 3f, 11f, 11f, 2f, 2f));
+                        g2.draw(new Line2D.Float(7.5f, 8.5f, 13.8f, 2.2f));
+                    }
+                    case TRASH -> {
+                        g2.draw(new Line2D.Float(2.5f, 4.2f, 13.5f, 4.2f));
+                        g2.draw(new RoundRectangle2D.Float(5.8f, 2f, 4.4f, 2.2f, 1f, 1f));
+                        Path2D bin = new Path2D.Float();
+                        bin.moveTo(4f, 4.2f);
+                        bin.lineTo(4.7f, 13.8f);
+                        bin.lineTo(11.3f, 13.8f);
+                        bin.lineTo(12f, 4.2f);
+                        g2.draw(bin);
+                        g2.draw(new Line2D.Float(6.7f, 7f, 6.9f, 11.4f));
+                        g2.draw(new Line2D.Float(9.3f, 7f, 9.1f, 11.4f));
+                    }
+                    case SEARCH -> {
+                        g2.drawOval(2, 2, 9, 9);
+                        g2.draw(new Line2D.Float(9.8f, 9.8f, 13.8f, 13.8f));
+                    }
+                    case SPARK -> {
+                        Path2D star = new Path2D.Float();
+                        star.moveTo(8f, 1.5f);
+                        star.lineTo(9.8f, 6.2f);
+                        star.lineTo(14.5f, 8f);
+                        star.lineTo(9.8f, 9.8f);
+                        star.lineTo(8f, 14.5f);
+                        star.lineTo(6.2f, 9.8f);
+                        star.lineTo(1.5f, 8f);
+                        star.lineTo(6.2f, 6.2f);
+                        star.closePath();
+                        g2.draw(star);
                     }
                 }
             } finally {

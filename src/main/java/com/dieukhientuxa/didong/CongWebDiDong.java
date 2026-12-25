@@ -1,6 +1,9 @@
 package com.dieukhientuxa.didong;
 
+import com.dieukhientuxa.baomat.BoGioiHanThuSai;
+import com.dieukhientuxa.baomat.BoMaHoaMatKhau;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql;
+import com.dieukhientuxa.maychu.BoChupManHinhNhanh;
 import com.dieukhientuxa.maychu.BoDieuKhienChuotPhim;
 import com.dieukhientuxa.mohinh.CheDoQuyen;
 import com.dieukhientuxa.mohinh.ThongKeLuong;
@@ -21,6 +24,7 @@ import java.awt.Polygon;
 import java.awt.Rectangle;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -138,6 +142,11 @@ public final class CongWebDiDong {
     private volatile BoTruyenTepTin.TransferObserver transferObserver;
     private final Map<String, StagedMobileFile> stagedDownloads = new ConcurrentHashMap<>();
     private final AtomicInteger mobileTransferIdSeq = new AtomicInteger(5000);
+    private final BoGioiHanThuSai mobilePinLimiter = new BoGioiHanThuSai();
+    private final BoQuanLyWebRtc webRtcManager;
+    private volatile boolean webrtcVideoActive = false;
+    private volatile AtomicBoolean activeWsForceKeyframe;
+    private volatile AtomicBoolean activeWsMotionWake;
 
     private record StagedMobileFile(Path path, String fileName, long sizeBytes, String sha256Hex) {
     }
@@ -157,6 +166,11 @@ public final class CongWebDiDong {
         this.pinSupplier = pinSupplier;
         this.requirePinSupplier = requirePinSupplier;
         this.observer = observer;
+        this.webRtcManager = new BoQuanLyWebRtc(
+                robotController,
+                this::handleWebRtcControlMessage,
+                this::handleWebRtcConnectionChanged
+        );
     }
 
     public boolean isRunning() {
@@ -289,8 +303,60 @@ public final class CongWebDiDong {
             return;
         }
         disconnectActiveMobile("Máy chủ dừng dịch vụ");
+        webRtcManager.shutdown();
         closeQuietly(serverSocket);
         serverSocket = null;
+    }
+
+    public boolean isWebRtcActive() {
+        return webrtcVideoActive && webRtcManager.isPeerConnected();
+    }
+
+    public String getWebRtcEncoder() {
+        return webRtcManager.getEncoderName();
+    }
+
+    private void handleWebRtcConnectionChanged(boolean connected) {
+        this.webrtcVideoActive = connected;
+        if (!connected) {
+            AtomicBoolean fk = this.activeWsForceKeyframe;
+            AtomicBoolean mw = this.activeWsMotionWake;
+            if (fk != null) {
+                fk.set(true);
+            }
+            if (mw != null) {
+                mw.set(true);
+            }
+        }
+        if (hasActiveMobileClient()) {
+            try {
+                sendWsText("{\"type\":\"webrtc_state\",\"active\":" + connected
+                        + ",\"encoder\":\"" + escapeJson(webRtcManager.getEncoderName()) + "\""
+                        + ",\"hw\":" + webRtcManager.isHardwareEncoder() + "}");
+            } catch (IOException ignored) {
+            }
+        }
+        if (connected) {
+            auditLog.log("WebRTC H.264", activeMobileName,
+                    "Đã kích hoạt luồng video H.264 tốc độ cao (" + webRtcManager.getEncoderName()
+                            + (webRtcManager.isHardwareEncoder() ? " - Phần cứng GPU)" : " - CPU)"));
+        }
+    }
+
+    private void handleWebRtcControlMessage(String json) {
+        if (!hasActiveMobileClient() || json == null || json.isBlank()) {
+            return;
+        }
+        try {
+            String type = extractJsonString(json, "type");
+            if (type.isEmpty()) {
+                return;
+            }
+            AtomicBoolean fk = this.activeWsForceKeyframe != null ? this.activeWsForceKeyframe : new AtomicBoolean(false);
+            AtomicBoolean mw = this.activeWsMotionWake != null ? this.activeWsMotionWake : new AtomicBoolean(false);
+            processControlEvent(type, json, fk, mw);
+        } catch (Exception ignored) {
+        }
     }
 
     public void disconnectActiveMobile(String reason) {
@@ -415,7 +481,20 @@ public final class CongWebDiDong {
                 closeQuietly(socket);
             } else if ("GET".equals(method) && path.startsWith("/api/download")) {
                 socket.setSoTimeout(60_000);
-                handleMobileFileDownload(rawOut, path, headers);
+                handleMobileFileDownload(rawOut, path, headers, forwardedIp);
+                closeQuietly(socket);
+            } else if ("POST".equals(method) && path.startsWith("/api/webrtc/signal")) {
+                socket.setSoTimeout(15_000);
+                handleWebRtcSignalHttp(rawIn, rawOut, path, headers, forwardedIp);
+                closeQuietly(socket);
+            } else if ("GET".equals(method) && path.startsWith("/api/webrtc/status")) {
+                socket.setSoTimeout(5_000);
+                String statusJson = "{\"binary\":" + webRtcManager.isBinaryPresent()
+                        + ",\"ready\":" + webRtcManager.isReady()
+                        + ",\"active\":" + isWebRtcActive()
+                        + ",\"encoder\":\"" + escapeJson(webRtcManager.getEncoderName()) + "\""
+                        + ",\"hw\":" + webRtcManager.isHardwareEncoder() + "}";
+                writeHttpJson(rawOut, "200 OK", statusJson);
                 closeQuietly(socket);
             } else {
                 serveMobileHtmlPage(rawOut, path);
@@ -585,10 +664,61 @@ public final class CongWebDiDong {
                 + "Content-Length: " + htmlBytes.length + "\r\n"
                 + "Cache-Control: no-store, no-cache, must-revalidate\r\n"
                 + "Pragma: no-cache\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "X-Frame-Options: DENY\r\n"
+                + "Referrer-Policy: no-referrer\r\n"
+                + "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' ws: wss:; frame-ancestors 'none';\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.UTF_8));
         out.write(htmlBytes);
         out.flush();
+    }
+
+    private void handleWebRtcSignalHttp(
+            InputStream rawIn,
+            OutputStream out,
+            String fullPath,
+            Map<String, String> headers,
+            String remoteIp) throws IOException {
+        Map<String, String> query = parseQueryParams(fullPath);
+        long blockedSec = mobilePinLimiter.remainingBlockSeconds(remoteIp);
+        if (blockedSec > 0) {
+            writeHttpJson(out, "429 Too Many Requests",
+                    "{\"ok\":false,\"error\":\"Tạm khóa " + blockedSec + " giây do nhập sai PIN nhiều lần\"}");
+            return;
+        }
+        String providedPin = headers.getOrDefault("x-da-pin", query.getOrDefault("pin", "")).replaceAll("\\s+", "");
+        if (requirePinSupplier.get() && !BoMaHoaMatKhau.constantTimeEqualsSecret(pinSupplier.get(), providedPin)) {
+            mobilePinLimiter.recordFailure(remoteIp);
+            writeHttpJson(out, "403 Forbidden", "{\"ok\":false,\"error\":\"Sai mã PIN xác thực\"}");
+            return;
+        }
+        if (!hasActiveMobileClient()) {
+            writeHttpJson(out, "409 Conflict", "{\"ok\":false,\"error\":\"Chưa có phiên di động đang mở\"}");
+            return;
+        }
+        int contentLen = 0;
+        try {
+            contentLen = Integer.parseInt(headers.getOrDefault("content-length", "0").trim());
+        } catch (NumberFormatException ignored) {
+        }
+        if (contentLen <= 0 || contentLen > 262_144) {
+            writeHttpJson(out, "400 Bad Request", "{\"ok\":false,\"error\":\"Kích thước SDP offer không hợp lệ\"}");
+            return;
+        }
+        byte[] body = new byte[contentLen];
+        int read = 0;
+        while (read < contentLen) {
+            int n = rawIn.read(body, read, contentLen - read);
+            if (n < 0) {
+                break;
+            }
+            read += n;
+        }
+        String offerJson = new String(body, 0, read, StandardCharsets.UTF_8);
+        String respJson = webRtcManager.forwardSignalOffer(offerJson);
+        String status = respJson.contains("\"ok\":true") ? "200 OK" : "503 Service Unavailable";
+        writeHttpJson(out, status, respJson);
     }
 
     private void handleMobileFileUpload(
@@ -598,11 +728,19 @@ public final class CongWebDiDong {
             Map<String, String> headers,
             String remoteIp) throws IOException {
         Map<String, String> query = parseQueryParams(fullPath);
+        long blockedSec = mobilePinLimiter.remainingBlockSeconds(remoteIp);
+        if (blockedSec > 0) {
+            writeHttpJson(out, "429 Too Many Requests",
+                    "{\"ok\":false,\"msg\":\"Tạm khóa " + blockedSec + " giây do nhập sai mã PIN nhiều lần\"}");
+            return;
+        }
         String providedPin = headers.getOrDefault("x-da-pin", query.getOrDefault("pin", "")).replaceAll("\\s+", "");
-        if (requirePinSupplier.get() && !pinSupplier.get().equals(providedPin)) {
+        if (requirePinSupplier.get() && !BoMaHoaMatKhau.constantTimeEqualsSecret(pinSupplier.get(), providedPin)) {
+            mobilePinLimiter.recordFailure(remoteIp);
             writeHttpJson(out, "403 Forbidden", "{\"ok\":false,\"msg\":\"Sai mã PIN xác thực\"}");
             return;
         }
+        mobilePinLimiter.recordSuccess(remoteIp);
 
         long contentLen;
         try {
@@ -679,14 +817,22 @@ public final class CongWebDiDong {
         }
     }
 
-    private void handleMobileFileDownload(OutputStream out, String fullPath, Map<String, String> headers)
+    private void handleMobileFileDownload(OutputStream out, String fullPath, Map<String, String> headers, String remoteIp)
             throws IOException {
         Map<String, String> query = parseQueryParams(fullPath);
+        long blockedSec = mobilePinLimiter.remainingBlockSeconds(remoteIp);
+        if (blockedSec > 0) {
+            writeHttpJson(out, "429 Too Many Requests",
+                    "{\"ok\":false,\"msg\":\"Tạm khóa " + blockedSec + " giây do nhập sai mã PIN nhiều lần\"}");
+            return;
+        }
         String providedPin = headers.getOrDefault("x-da-pin", query.getOrDefault("pin", "")).replaceAll("\\s+", "");
-        if (requirePinSupplier.get() && !pinSupplier.get().equals(providedPin)) {
+        if (requirePinSupplier.get() && !BoMaHoaMatKhau.constantTimeEqualsSecret(pinSupplier.get(), providedPin)) {
+            mobilePinLimiter.recordFailure(remoteIp);
             writeHttpJson(out, "403 Forbidden", "{\"ok\":false,\"msg\":\"Sai mã PIN\"}");
             return;
         }
+        mobilePinLimiter.recordSuccess(remoteIp);
         String token = query.getOrDefault("id", "");
         StagedMobileFile staged = stagedDownloads.get(token);
         if (staged == null || !Files.isRegularFile(staged.path())) {
@@ -722,6 +868,9 @@ public final class CongWebDiDong {
                 + "Content-Type: application/json; charset=UTF-8\r\n"
                 + "Content-Length: " + body.length + "\r\n"
                 + "Cache-Control: no-store\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "X-Frame-Options: DENY\r\n"
+                + "Referrer-Policy: no-referrer\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(hdr.getBytes(StandardCharsets.UTF_8));
         out.write(body);
@@ -756,11 +905,22 @@ public final class CongWebDiDong {
             clean = clean.substring(slash + 1);
         }
         clean = clean.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1F]", "_").trim();
-        return clean.isEmpty() ? "MobileUpload.bin" : clean;
+        while (clean.startsWith(".")) {
+            clean = clean.substring(1).trim();
+        }
+        if (clean.isEmpty() || ".".equals(clean) || "..".equals(clean)) {
+            return "MobileUpload.bin";
+        }
+        return clean.length() > 180 ? clean.substring(clean.length() - 180) : clean;
     }
 
     private static Path resolveUniquePath(Path dir, String fileName) {
-        Path candidate = dir.resolve(fileName);
+        Path normalizedDir = dir.toAbsolutePath().normalize();
+        Path candidate = normalizedDir.resolve(fileName).normalize();
+        if (!candidate.startsWith(normalizedDir)) {
+            candidate = normalizedDir.resolve("MobileUpload.bin").normalize();
+            fileName = "MobileUpload.bin";
+        }
         if (!Files.exists(candidate)) {
             return candidate;
         }
@@ -846,12 +1006,25 @@ public final class CongWebDiDong {
                         devLabel = detectMobilePlatform(userAgent);
                     }
 
-                    if (requirePinSupplier.get() && !pinSupplier.get().equals(pin)) {
-                        String failMsg = "{\"type\":\"auth_result\",\"ok\":false,\"msg\":\"Mật khẩu PIN không chính xác\"}";
-                        writeWsFrameRaw(out, (byte) 0x81, failMsg.getBytes(StandardCharsets.UTF_8));
-                        auditLog.log("Từ chối ĐT", displayOrigin, "Điện thoại " + devLabel + " nhập sai mã PIN");
+                    long blockedSec = mobilePinLimiter.remainingBlockSeconds(remoteIp);
+                    if (blockedSec > 0) {
+                        String blkMsg = "{\"type\":\"auth_result\",\"ok\":false,\"msg\":\"Tạm khóa "
+                                + blockedSec + " giây do nhập sai mã PIN nhiều lần\"}";
+                        writeWsFrameRaw(out, (byte) 0x81, blkMsg.getBytes(StandardCharsets.UTF_8));
                         break;
                     }
+                    if (requirePinSupplier.get() && !BoMaHoaMatKhau.constantTimeEqualsSecret(pinSupplier.get(), pin)) {
+                        boolean nowBlocked = mobilePinLimiter.recordFailure(remoteIp);
+                        String failMsg = "{\"type\":\"auth_result\",\"ok\":false,\"msg\":\""
+                                + (nowBlocked
+                                ? "Sai mã PIN quá nhiều lần. Tạm khóa 2 phút."
+                                : "Mật khẩu PIN không chính xác") + "\"}";
+                        writeWsFrameRaw(out, (byte) 0x81, failMsg.getBytes(StandardCharsets.UTF_8));
+                        auditLog.log("Từ chối ĐT", displayOrigin, "Điện thoại " + devLabel + " nhập sai mã PIN"
+                                + (nowBlocked ? " (đã tạm khóa IP 2 phút)" : ""));
+                        break;
+                    }
+                    mobilePinLimiter.recordSuccess(remoteIp);
 
                     // STRICT SINGLE-DEVICE EXCLUSIVE LOCK: Reject 2nd phone or conflict with active Desktop controller!
                     synchronized (sessionLock) {
@@ -891,13 +1064,13 @@ public final class CongWebDiDong {
                         this.lastMobileRttMs = 0.0;
 
                         if (viaTunnel) {
-                            this.mobileTargetFps = 32;
+                            this.mobileTargetFps = 36;
                             this.mobileMaxWidth = 864;
-                            this.mobileJpegQuality = 0.44f;
+                            this.mobileJpegQuality = 0.42f;
                         } else {
-                            this.mobileTargetFps = 42;
+                            this.mobileTargetFps = 48;
                             this.mobileMaxWidth = 960;
-                            this.mobileJpegQuality = 0.50f;
+                            this.mobileJpegQuality = 0.48f;
                         }
                     }
 
@@ -906,7 +1079,7 @@ public final class CongWebDiDong {
                         this.activeMobileDeviceId = dbManager.upsertDeviceSync(
                                 "MOBILE-" + remoteIp + "-" + mobileOs,
                                 devLabel,
-                                "MOBILE_WEB",
+                                "DI_DONG_WEB",
                                 mobileOs,
                                 null,
                                 null,
@@ -917,7 +1090,7 @@ public final class CongWebDiDong {
                                     localHostDeviceId,
                                     activeMobileDeviceId,
                                     robotController.getPermissionMode(),
-                                    "HTTP_WS_MOBILE",
+                                    "HTTP_WS_DI_DONG",
                                     remoteIp,
                                     listenPort
                             );
@@ -931,8 +1104,13 @@ public final class CongWebDiDong {
                             + ",\"sw\":" + screen.width
                             + ",\"sh\":" + screen.height
                             + ",\"viewOnly\":" + (!mode.canControlInput())
+                            + ",\"webrtcAvailable\":" + webRtcManager.isBinaryPresent()
                             + ",\"permLabel\":\"" + escapeJson(mode.getDisplayName()) + "\"}";
                     sendWsText(okJson);
+
+                    this.activeWsForceKeyframe = forceKeyframe;
+                    this.activeWsMotionWake = immediateMotionWake;
+                    this.webrtcVideoActive = false;
 
                     auditLog.log("Điện thoại kết nối", activeMobileName,
                             "Đã cấp quyền điều khiển độc quyền (" + mode.getDisplayName() + ")");
@@ -950,154 +1128,12 @@ public final class CongWebDiDong {
                     continue;
                 }
 
-                switch (type) {
-                    case "ack" -> {
-                        int seq = extractJsonInt(json, "s", 0);
-                        if (seq > 0) {
-                            lastAckedSeq.accumulateAndGet(seq, Math::max);
-                        } else {
-                            lastAckedSeq.incrementAndGet();
-                        }
-                        lastAckTimestampMs.set(System.currentTimeMillis());
-                        int rtt = extractJsonInt(json, "r", -1);
-                        if (rtt > 0) {
-                            this.lastMobileRttMs = rtt;
-                        }
-                    }
-                    case "quality" -> {
-                        String preset = extractJsonString(json, "preset");
-                        if ("hd".equalsIgnoreCase(preset)) {
-                            this.mobileTargetFps = activeViaTunnel ? 24 : 32;
-                            this.mobileMaxWidth = activeViaTunnel ? 1152 : 1366;
-                            this.mobileJpegQuality = 0.68f;
-                        } else {
-                            this.mobileTargetFps = activeViaTunnel ? 32 : 42;
-                            this.mobileMaxWidth = activeViaTunnel ? 864 : 960;
-                            this.mobileJpegQuality = activeViaTunnel ? 0.44f : 0.50f;
-                        }
-                        forceKeyframe.set(true);
-                        immediateMotionWake.set(true);
-                    }
-                    case "move" -> {
-                        robotController.moveMouse(
-                                extractJsonInt(json, "nx", 0),
-                                extractJsonInt(json, "ny", 0));
-                        immediateMotionWake.set(true);
-                    }
-                    case "relmove" -> {
-                        robotController.moveMouseRelative(
-                                extractJsonInt(json, "dx", 0),
-                                extractJsonInt(json, "dy", 0));
-                        immediateMotionWake.set(true);
-                    }
-                    case "click" -> {
-                        robotController.clickAt(
-                                (byte) extractJsonInt(json, "btn", 1),
-                                extractJsonInt(json, "nx", -1),
-                                extractJsonInt(json, "ny", -1),
-                                false);
-                        immediateMotionWake.set(true);
-                    }
-                    case "dblclick" -> {
-                        robotController.clickAt(
-                                BoDieuKhienChuotPhim.BUTTON_LEFT,
-                                extractJsonInt(json, "nx", -1),
-                                extractJsonInt(json, "ny", -1),
-                                true);
-                        immediateMotionWake.set(true);
-                    }
-                    case "mouse" -> {
-                        robotController.mouseButton(
-                                (byte) extractJsonInt(json, "btn", 1),
-                                extractJsonBool(json, "down"),
-                                extractJsonInt(json, "nx", 0),
-                                extractJsonInt(json, "ny", 0));
-                        immediateMotionWake.set(true);
-                    }
-                    case "wheel" -> {
-                        robotController.mouseWheel(extractJsonInt(json, "delta", 0));
-                        immediateMotionWake.set(true);
-                    }
-                    case "key" -> {
-                        robotController.tapKey(extractJsonInt(json, "code", 0));
-                        immediateMotionWake.set(true);
-                    }
-                    case "text" -> {
-                        String txt = extractJsonString(json, "value");
-                        robotController.pasteUnicodeText(txt);
-                        immediateMotionWake.set(true);
-                    }
-                    case "shortcut" -> {
-                        robotController.executeSystemShortcut((byte) extractJsonInt(json, "id", 0));
-                        immediateMotionWake.set(true);
-                    }
-                    case "monitor" -> {
-                        BoDieuKhienChuotPhim.MonitorDescriptor md = robotController.cycleNextMonitor();
-                        LopVeButLaser ov = this.annotationOverlay;
-                        if (ov != null) {
-                            ov.clearAll();
-                        }
-                        forceKeyframe.set(true);
-                        immediateMotionWake.set(true);
-                        sendWsText("{\"type\":\"monitor_info\",\"label\":\"" + escapeJson(md.label()) + "\"}");
-                    }
-                    case "annotate" -> {
-                        LopVeButLaser ov = this.annotationOverlay;
-                        if (ov != null) {
-                            ov.addNormalizedStroke(
-                                    robotController.getCaptureBounds(),
-                                    extractJsonInt(json, "x1", 0),
-                                    extractJsonInt(json, "y1", 0),
-                                    extractJsonInt(json, "x2", 0),
-                                    extractJsonInt(json, "y2", 0),
-                                    (byte) extractJsonInt(json, "c", 0)
-                            );
-                            immediateMotionWake.set(true);
-                        }
-                    }
-                    case "clear_annot" -> {
-                        LopVeButLaser ov = this.annotationOverlay;
-                        if (ov != null) {
-                            ov.clearAll();
-                            immediateMotionWake.set(true);
-                        }
-                    }
-                    case "privacy" -> {
-                        ManChanRiengTu pc = this.privacyCurtain;
-                        if (pc != null) {
-                            boolean requested = extractJsonBool(json, "active");
-                            boolean allowed = requested && robotController.getPermissionMode().canControlInput();
-                            pc.setPrivacyActive(allowed, activeMobileName);
-                            auditLog.log("Riêng tư ĐT", activeMobileName,
-                                    allowed ? "Đã BẬT Màn hình riêng tư chống nhìn trộm từ Điện thoại"
-                                            : "Đã TẮT Màn hình riêng tư từ Điện thoại");
-                            sendWsText("{\"type\":\"privacy_state\",\"active\":" + allowed + "}");
-                        }
-                    }
-                    case "chat" -> {
-                        String msg = extractJsonString(json, "text");
-                        if (!msg.isBlank()) {
-                            auditLog.log("Tin nhắn ĐT", activeMobileName, msg);
-                            if (dbManager != null && activeDbSessionId > 0 && activeMobileDeviceId > 0) {
-                                dbManager.recordChatMessageAsync(activeDbSessionId, activeMobileDeviceId, msg);
-                            }
-                            if (observer != null) {
-                                observer.onMobileChatReceived(activeMobileName, msg, System.currentTimeMillis());
-                            }
-                        }
-                    }
-                    case "ping" -> {
-                        long t = extractJsonLong(json, "t", 0L);
-                        sendWsText("{\"type\":\"pong\",\"t\":" + t + "}");
-                    }
-                    case "exit" -> {
-                        disconnectReason = "Điện thoại chủ động bấm Thoát";
-                        streamActive.set(false);
-                        return;
-                    }
-                    default -> {
-                    }
+                if ("exit".equals(type)) {
+                    disconnectReason = "Điện thoại chủ động bấm Thoát";
+                    streamActive.set(false);
+                    return;
                 }
+                processControlEvent(type, json, forceKeyframe, immediateMotionWake);
             }
         } catch (SocketTimeoutException ex) {
             disconnectReason = "Điện thoại mất tín hiệu quá 35 giây (tự động giải phóng khóa)";
@@ -1106,6 +1142,10 @@ public final class CongWebDiDong {
             disconnectReason = "Ngắt kết nối di động: " + ex.getMessage();
         } finally {
             streamActive.set(false);
+            this.webrtcVideoActive = false;
+            webRtcManager.closeActivePeer();
+            this.activeWsForceKeyframe = null;
+            this.activeWsMotionWake = null;
             if (authenticated) {
                 robotController.releaseAllInputs();
                 ManChanRiengTu pc = this.privacyCurtain;
@@ -1140,6 +1180,167 @@ public final class CongWebDiDong {
         }
     }
 
+    private void processControlEvent(
+            String type,
+            String json,
+            AtomicBoolean forceKeyframe,
+            AtomicBoolean immediateMotionWake) throws IOException {
+        switch (type) {
+            case "ack" -> {
+                int seq = extractJsonInt(json, "s", 0);
+                if (seq > 0) {
+                    lastAckedSeq.accumulateAndGet(seq, Math::max);
+                } else {
+                    lastAckedSeq.incrementAndGet();
+                }
+                lastAckTimestampMs.set(System.currentTimeMillis());
+                int rtt = extractJsonInt(json, "r", -1);
+                if (rtt > 0) {
+                    this.lastMobileRttMs = rtt;
+                }
+            }
+            case "quality" -> {
+                String preset = extractJsonString(json, "preset");
+                if ("hd".equalsIgnoreCase(preset)) {
+                    this.mobileTargetFps = activeViaTunnel ? 24 : 32;
+                    this.mobileMaxWidth = activeViaTunnel ? 1152 : 1366;
+                    this.mobileJpegQuality = 0.68f;
+                    webRtcManager.setStreamQuality(activeViaTunnel ? 1280 : 1536, 45);
+                } else {
+                    this.mobileTargetFps = activeViaTunnel ? 32 : 42;
+                    this.mobileMaxWidth = activeViaTunnel ? 864 : 960;
+                    this.mobileJpegQuality = activeViaTunnel ? 0.44f : 0.50f;
+                    webRtcManager.setStreamQuality(activeViaTunnel ? 1024 : 1280, 60);
+                }
+                forceKeyframe.set(true);
+                immediateMotionWake.set(true);
+            }
+            case "video_mode" -> {
+                String mode = extractJsonString(json, "mode");
+                if ("jpeg".equalsIgnoreCase(mode)) {
+                    this.webrtcVideoActive = false;
+                    webRtcManager.closeActivePeer();
+                    forceKeyframe.set(true);
+                    immediateMotionWake.set(true);
+                }
+            }
+            case "move" -> {
+                robotController.moveMouse(
+                        extractJsonInt(json, "nx", 0),
+                        extractJsonInt(json, "ny", 0));
+                immediateMotionWake.set(true);
+            }
+            case "relmove" -> {
+                robotController.moveMouseRelative(
+                        extractJsonInt(json, "dx", 0),
+                        extractJsonInt(json, "dy", 0));
+                immediateMotionWake.set(true);
+            }
+            case "click" -> {
+                robotController.clickAt(
+                        (byte) extractJsonInt(json, "btn", 1),
+                        extractJsonInt(json, "nx", -1),
+                        extractJsonInt(json, "ny", -1),
+                        false);
+                immediateMotionWake.set(true);
+            }
+            case "dblclick" -> {
+                robotController.clickAt(
+                        BoDieuKhienChuotPhim.BUTTON_LEFT,
+                        extractJsonInt(json, "nx", -1),
+                        extractJsonInt(json, "ny", -1),
+                        true);
+                immediateMotionWake.set(true);
+            }
+            case "mouse" -> {
+                robotController.mouseButton(
+                        (byte) extractJsonInt(json, "btn", 1),
+                        extractJsonBool(json, "down"),
+                        extractJsonInt(json, "nx", 0),
+                        extractJsonInt(json, "ny", 0));
+                immediateMotionWake.set(true);
+            }
+            case "wheel" -> {
+                robotController.mouseWheel(extractJsonInt(json, "delta", 0));
+                immediateMotionWake.set(true);
+            }
+            case "key" -> {
+                robotController.tapKey(extractJsonInt(json, "code", 0));
+                immediateMotionWake.set(true);
+            }
+            case "text" -> {
+                String txt = extractJsonString(json, "value");
+                robotController.pasteUnicodeText(txt);
+                immediateMotionWake.set(true);
+            }
+            case "shortcut" -> {
+                robotController.executeSystemShortcut((byte) extractJsonInt(json, "id", 0));
+                immediateMotionWake.set(true);
+            }
+            case "monitor" -> {
+                BoDieuKhienChuotPhim.MonitorDescriptor md = robotController.cycleNextMonitor();
+                LopVeButLaser ov = this.annotationOverlay;
+                if (ov != null) {
+                    ov.clearAll();
+                }
+                forceKeyframe.set(true);
+                immediateMotionWake.set(true);
+                sendWsText("{\"type\":\"monitor_info\",\"label\":\"" + escapeJson(md.label()) + "\"}");
+            }
+            case "annotate" -> {
+                LopVeButLaser ov = this.annotationOverlay;
+                if (ov != null) {
+                    ov.addNormalizedStroke(
+                            robotController.getCaptureBounds(),
+                            extractJsonInt(json, "x1", 0),
+                            extractJsonInt(json, "y1", 0),
+                            extractJsonInt(json, "x2", 0),
+                            extractJsonInt(json, "y2", 0),
+                            (byte) extractJsonInt(json, "c", 0)
+                    );
+                    immediateMotionWake.set(true);
+                }
+            }
+            case "clear_annot" -> {
+                LopVeButLaser ov = this.annotationOverlay;
+                if (ov != null) {
+                    ov.clearAll();
+                    immediateMotionWake.set(true);
+                }
+            }
+            case "privacy" -> {
+                ManChanRiengTu pc = this.privacyCurtain;
+                if (pc != null) {
+                    boolean requested = extractJsonBool(json, "active");
+                    boolean allowed = requested && robotController.getPermissionMode().canControlInput();
+                    pc.setPrivacyActive(allowed, activeMobileName);
+                    auditLog.log("Riêng tư ĐT", activeMobileName,
+                            allowed ? "Đã BẬT Màn hình riêng tư chống nhìn trộm từ Điện thoại"
+                                    : "Đã TẮT Màn hình riêng tư từ Điện thoại");
+                    sendWsText("{\"type\":\"privacy_state\",\"active\":" + allowed + "}");
+                }
+            }
+            case "chat" -> {
+                String msg = extractJsonString(json, "text");
+                if (!msg.isBlank()) {
+                    auditLog.log("Tin nhắn ĐT", activeMobileName, msg);
+                    if (dbManager != null && activeDbSessionId > 0 && activeMobileDeviceId > 0) {
+                        dbManager.recordChatMessageAsync(activeDbSessionId, activeMobileDeviceId, msg);
+                    }
+                    if (observer != null) {
+                        observer.onMobileChatReceived(activeMobileName, msg, System.currentTimeMillis());
+                    }
+                }
+            }
+            case "ping" -> {
+                long t = extractJsonLong(json, "t", 0L);
+                sendWsText("{\"type\":\"pong\",\"t\":" + t + "}");
+            }
+            default -> {
+            }
+        }
+    }
+
     /**
      * 8x6 Dirty-Tile Delta Streaming Loop with Dual-Window (frames + bytes) ACK Pacing.
      * - Keyframe #1 sends all 48 tiles (~16-22 KB) in a single binary WebSocket message.
@@ -1169,6 +1370,7 @@ public final class CongWebDiDong {
         int[] tileWArr = new int[MOBILE_TOTAL_TILES];
         int[] tileHArr = new int[MOBILE_TOTAL_TILES];
 
+        BoChupManHinhNhanh fastCapture = new BoChupManHinhNhanh(robotController.getRobot());
         BufferedImage scaledBuffer = null;
         BufferedImage reusableTileImg = null;
         int[] tilePixels = null;
@@ -1190,6 +1392,12 @@ public final class CongWebDiDong {
 
         try {
             while (running.get() && active.get() && sessionSocket == activeMobileSocket && !sessionSocket.isClosed()) {
+                if (this.webrtcVideoActive) {
+                    fastCapture.close();
+                    this.currentMobileFps = webRtcManager.getCurrentPumpFps();
+                    Thread.sleep(25);
+                    continue;
+                }
                 long startNs = System.nanoTime();
 
                 int ackSeq = Math.min(sentSeq, lastAckedSeq.get());
@@ -1205,7 +1413,7 @@ public final class CongWebDiDong {
                         lastAckTimestampMs.set(System.currentTimeMillis());
                         forceKeyframe.set(true);
                     } else {
-                        Thread.sleep(4);
+                        Thread.sleep(2);
                         continue;
                     }
                 }
@@ -1220,8 +1428,11 @@ public final class CongWebDiDong {
                     int rawW = Math.max(64, captureBounds.width);
                     int rawH = Math.max(64, captureBounds.height);
 
-                    BufferedImage raw = robotController.getRobot().createScreenCapture(
+                    BufferedImage raw = fastCapture.capture(
                             new Rectangle(captureBounds.x, captureBounds.y, rawW, rawH));
+                    if (raw == null) {
+                        continue;
+                    }
                     drawCursorOnImage(raw, captureBounds.x, captureBounds.y);
 
                     int maxW = this.mobileMaxWidth;
@@ -1235,6 +1446,7 @@ public final class CongWebDiDong {
                         }
                         Graphics2D g2 = scaledBuffer.createGraphics();
                         try {
+                            g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_SPEED);
                             g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
                             g2.drawImage(raw, 0, 0, sw, sh, null);
                         } finally {
@@ -1261,6 +1473,17 @@ public final class CongWebDiDong {
                     int baseTileW = encW / MOBILE_GRID_COLS;
                     int baseTileH = encH / MOBILE_GRID_ROWS;
                     float quality = this.mobileJpegQuality;
+                    if (writeParam != null && writeParam.canWriteCompressed()) {
+                        writeParam.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                        writeParam.setCompressionQuality(quality);
+                    }
+                    int[] directPixels = (toEncode.getType() == BufferedImage.TYPE_INT_RGB
+                            || toEncode.getType() == BufferedImage.TYPE_INT_ARGB
+                            || toEncode.getType() == BufferedImage.TYPE_INT_ARGB_PRE)
+                            && toEncode.getRaster().getDataBuffer() instanceof DataBufferInt dbi
+                            ? dbi.getData()
+                            : null;
+                    int encodeStride = toEncode.getWidth();
 
                     for (int row = 0; row < MOBILE_GRID_ROWS; row++) {
                         int ty = row * baseTileH;
@@ -1271,26 +1494,36 @@ public final class CongWebDiDong {
                             int tw = (col == MOBILE_GRID_COLS - 1) ? (encW - tx) : baseTileW;
                             int tileIdx = row * MOBILE_GRID_COLS + col;
 
-                            int pxCount = tw * th;
-                            if (tilePixels == null || tilePixels.length < pxCount) {
-                                tilePixels = new int[pxCount];
+                            long hash;
+                            BufferedImage tileToEncode;
+                            if (directPixels != null) {
+                                hash = computeTileHash2D(directPixels, encodeStride, tx, ty, tw, th, viaTunnel);
+                                if (!keyframe && previousTileHashes[tileIdx] == hash) {
+                                    continue;
+                                }
+                                previousTileHashes[tileIdx] = hash;
+                                tileToEncode = toEncode.getSubimage(tx, ty, tw, th);
+                            } else {
+                                int pxCount = tw * th;
+                                if (tilePixels == null || tilePixels.length < pxCount) {
+                                    tilePixels = new int[pxCount];
+                                }
+                                toEncode.getRGB(tx, ty, tw, th, tilePixels, 0, tw);
+                                hash = computeTileHash(tilePixels, pxCount, viaTunnel);
+                                if (!keyframe && previousTileHashes[tileIdx] == hash) {
+                                    continue;
+                                }
+                                previousTileHashes[tileIdx] = hash;
+                                if (reusableTileImg == null
+                                        || reusableTileImg.getWidth() != tw
+                                        || reusableTileImg.getHeight() != th) {
+                                    reusableTileImg = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
+                                }
+                                reusableTileImg.setRGB(0, 0, tw, th, tilePixels, 0, tw);
+                                tileToEncode = reusableTileImg;
                             }
-                            toEncode.getRGB(tx, ty, tw, th, tilePixels, 0, tw);
-                            long hash = computeTileHash(tilePixels, pxCount, viaTunnel);
 
-                            if (!keyframe && previousTileHashes[tileIdx] == hash) {
-                                continue;
-                            }
-                            previousTileHashes[tileIdx] = hash;
-
-                            if (reusableTileImg == null
-                                    || reusableTileImg.getWidth() != tw
-                                    || reusableTileImg.getHeight() != th) {
-                                reusableTileImg = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
-                            }
-                            reusableTileImg.setRGB(0, 0, tw, th, tilePixels, 0, tw);
-
-                            byte[] tileJpeg = encodeJpegFast(reusableTileImg, quality, reusableWriter, writeParam, tileJpegBuffer);
+                            byte[] tileJpeg = encodeJpegFast(tileToEncode, quality, reusableWriter, writeParam, tileJpegBuffer);
                             dirtyIndices[dirtyCount] = tileIdx;
                             tileXArr[dirtyCount] = tx;
                             tileYArr[dirtyCount] = ty;
@@ -1413,16 +1646,32 @@ public final class CongWebDiDong {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } finally {
+            fastCapture.close();
             if (reusableWriter != null) {
                 reusableWriter.dispose();
             }
         }
     }
 
+    private static long computeTileHash2D(int[] pixels, int stride, int tx, int ty, int tw, int th, boolean filterSubpixelJitter) {
+        long h = 0xcbf29ce484222325L;
+        long mask = filterSubpixelJitter ? 0x00F8F8F8L : 0x00FCFCFCL;
+        int endY = ty + th;
+        int endX = tx + tw;
+        for (int y = ty; y < endY; y += 2) {
+            int rowBase = y * stride;
+            for (int x = tx; x < endX; x += 3) {
+                h ^= (pixels[rowBase + x] & mask);
+                h *= 0x100000001b3L;
+            }
+        }
+        return h;
+    }
+
     private static long computeTileHash(int[] pixels, int length, boolean filterSubpixelJitter) {
         long h = 0xcbf29ce484222325L;
         long mask = filterSubpixelJitter ? 0x00F8F8F8L : 0x00FCFCFCL;
-        for (int i = 0; i < length; i += 2) {
+        for (int i = 0; i < length; i += 4) {
             h ^= (pixels[i] & mask);
             h *= 0x100000001b3L;
         }
@@ -1440,15 +1689,10 @@ public final class CongWebDiDong {
             ImageIO.write(img, "jpg", buffer);
             return buffer.toByteArray();
         }
-        if (param.canWriteCompressed()) {
-            param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-            param.setCompressionQuality(quality);
-        }
         try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(buffer)) {
             writer.setOutput(ios);
             writer.write(null, new IIOImage(img, null, null), param);
             ios.flush();
-            // Detach writer BEFORE try-with-resources closes ios so next tile never throws IOException("closed")
             writer.setOutput(null);
         }
         return buffer.toByteArray();
@@ -1587,6 +1831,9 @@ public final class CongWebDiDong {
                 messageBuffer = new ByteArrayOutputStream(Math.max(4096, data.length * 2));
                 messageBuffer.write(data, 0, data.length);
             } else {
+                if (messageBuffer.size() + data.length > 4 * 1024 * 1024) {
+                    throw new IOException("Oversized fragmented WS message");
+                }
                 messageBuffer.write(data, 0, data.length);
                 if (fin) {
                     return new WsFrame(initialOpcode, messageBuffer.toByteArray());

@@ -23,11 +23,23 @@ import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
@@ -45,7 +57,11 @@ public final class BoPhatManHinh {
     public static final int GRID_COLS = 8;
     public static final int GRID_ROWS = 8;
     public static final int TOTAL_TILES = GRID_COLS * GRID_ROWS;
-    private static final int AUTO_KEYFRAME_INTERVAL = 50;
+    // Keyframe mỗi ~4 giây ở 60 FPS (tránh khựng hình định kỳ mà vẫn tự đồng bộ khi mất gói UDP)
+    private static final int AUTO_KEYFRAME_INTERVAL = 240;
+    private static final int ENCODE_WORKERS = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
+    private static final boolean WINDOWS =
+            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
 
     @FunctionalInterface
     public interface TcpTileSender {
@@ -59,13 +75,35 @@ public final class BoPhatManHinh {
     private final AtomicBoolean forceKeyframeFlag = new AtomicBoolean(true);
     private final AtomicLong totalBytesSent = new AtomicLong(0);
     private final AtomicLong totalFramesSent = new AtomicLong(0);
+    private final ExecutorService encodePool = Executors.newFixedThreadPool(ENCODE_WORKERS, r -> {
+        Thread t = new Thread(r, "DieuKhienTuXa-TileEnc");
+        t.setDaemon(true);
+        t.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1));
+        return t;
+    });
+    private static final class TileEncoderCtx {
+        final ImageWriter writer;
+        final ImageWriteParam param;
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(24576);
+        float lastQuality = -1f;
+
+        TileEncoderCtx() {
+            Iterator<ImageWriter> it = ImageIO.getImageWritersByFormatName("jpg");
+            this.writer = it.hasNext() ? it.next() : null;
+            this.param = (this.writer != null) ? this.writer.getDefaultWriteParam() : null;
+            if (this.param != null && this.param.canWriteCompressed()) {
+                this.param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+            }
+        }
+    }
+    private final ThreadLocal<TileEncoderCtx> encoderCtxLocal = ThreadLocal.withInitial(TileEncoderCtx::new);
 
     private volatile DatagramSocket udpSocket;
     private volatile InetSocketAddress clientUdpTarget;
     private volatile TcpTileSender tcpTileSender;
     private volatile MaHoaPhien sessionCrypto;
-    private volatile float jpegQuality = 0.62f;
-    private volatile int targetFps = 36;
+    private volatile float jpegQuality = 0.58f;
+    private volatile int targetFps = 60;
     private volatile boolean dirtyTilesOnly = true;
 
     private volatile double currentFps;
@@ -122,13 +160,14 @@ public final class BoPhatManHinh {
             handshakeListenThread.setDaemon(true);
             handshakeListenThread.start();
         } else {
-            // Internet WebSocket / TCP-only cross-network mode: smooth 28 FPS with compact 54% JPEG tiles
-            this.targetFps = Math.min(this.targetFps, 28);
-            this.jpegQuality = Math.min(this.jpegQuality, 0.54f);
+            // Internet WebSocket / TCP-only cross-network mode: smooth up to 45 FPS with compact 50% JPEG tiles
+            this.targetFps = Math.min(this.targetFps, 45);
+            this.jpegQuality = Math.min(this.jpegQuality, 0.50f);
         }
 
         captureThread = new Thread(this::captureLoop, "DieuKhienTuXa-ScreenStreamer");
         captureThread.setDaemon(true);
+        captureThread.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 2));
         captureThread.start();
 
         return boundPort;
@@ -214,20 +253,28 @@ public final class BoPhatManHinh {
         long[] previousHashes = new long[TOTAL_TILES];
         Arrays.fill(previousHashes, Long.MIN_VALUE);
 
-        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
-        ImageWriter reusableWriter = writers.hasNext() ? writers.next() : null;
-        ImageWriteParam reusableParam = (reusableWriter != null) ? reusableWriter.getDefaultWriteParam() : null;
-        ByteArrayOutputStream reusableJpegOut = new ByteArrayOutputStream(16384);
+        BoChupManHinhNhanh fastCapture = new BoChupManHinhNhanh(robot);
+        TileEncoderCtx mainEnc = encoderCtxLocal.get();
         BufferedImage reusableTileImg = null;
+        int[] fallbackPixelBuf = null;
+        int[] dirtyIdx = new int[TOTAL_TILES];
+        int[] dirtyTx = new int[TOTAL_TILES];
+        int[] dirtyTy = new int[TOTAL_TILES];
+        int[] dirtyTw = new int[TOTAL_TILES];
+        int[] dirtyTh = new int[TOTAL_TILES];
+        BufferedImage[] dirtyImgs = new BufferedImage[TOTAL_TILES];
+        byte[][] dirtyJpegs = new byte[TOTAL_TILES][];
+        boolean[] dirtyEncrypted = new boolean[TOTAL_TILES];
 
         int frameCounter = 0;
         long statsWindowStart = System.nanoTime();
+        long nextFrameDeadlineNs = statsWindowStart;
         long windowBytes = 0;
         int windowFrames = 0;
 
+        TimerResolutionGuard timerGuard = TimerResolutionGuard.acquire1Ms();
         try {
             while (running.get()) {
-                long frameStartNs = System.nanoTime();
                 InetSocketAddress target = this.clientUdpTarget;
                 DatagramSocket sock = this.udpSocket;
                 TcpTileSender fallback = this.tcpTileSender;
@@ -250,8 +297,11 @@ public final class BoPhatManHinh {
                             forceKeyframeFlag.set(true);
                         }
 
-                        BufferedImage capture = robot.createScreenCapture(new Rectangle(
+                        BufferedImage capture = fastCapture.capture(new Rectangle(
                                 captureRect.x, captureRect.y, screenW, screenH));
+                        if (capture == null) {
+                            continue;
+                        }
                         overlayCursorIndicator(capture, captureRect.x, captureRect.y);
 
                         frameCounter++;
@@ -264,7 +314,10 @@ public final class BoPhatManHinh {
 
                         int baseTileW = screenW / GRID_COLS;
                         int baseTileH = screenH / GRID_ROWS;
-                        int[] pixelBuf = null;
+                        int[] rawPixels = fastCapture.getLastPixelArray(capture);
+                        int imgStride = capture.getWidth();
+                        float qualityNow = this.jpegQuality;
+                        int dirtyCount = 0;
 
                         for (int row = 0; row < GRID_ROWS; row++) {
                             int ty = row * baseTileH;
@@ -275,61 +328,135 @@ public final class BoPhatManHinh {
                                 int tw = (col == GRID_COLS - 1) ? (screenW - tx) : baseTileW;
                                 int tileIdx = row * GRID_COLS + col;
 
-                                int needed = tw * th;
-                                if (pixelBuf == null || pixelBuf.length < needed) {
-                                    pixelBuf = new int[needed];
-                                }
-                                capture.getRGB(tx, ty, tw, th, pixelBuf, 0, tw);
-                                long hash = computeFastHash(pixelBuf, needed);
-
-                                if (!keyframe && previousHashes[tileIdx] == hash) {
-                                    continue;
-                                }
-                                previousHashes[tileIdx] = hash;
-
-                                if (reusableTileImg == null
-                                        || reusableTileImg.getWidth() != tw
-                                        || reusableTileImg.getHeight() != th) {
-                                    reusableTileImg = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
-                                }
-                                reusableTileImg.setRGB(0, 0, tw, th, pixelBuf, 0, tw);
-
-                                byte[] jpegBytes = compressJpegFast(
-                                        reusableTileImg, jpegQuality, reusableWriter, reusableParam, reusableJpegOut);
-
-                                if (useUdp) {
-                                    MaHoaPhien crypto = this.sessionCrypto;
-                                    byte[] udpPayload = jpegBytes;
-                                    boolean isEnc = false;
-                                    if (crypto != null) {
-                                        byte[] aad = new byte[]{BoMaHoaManhUdp.MAGIC_0, BoMaHoaManhUdp.MAGIC_1, (byte) tileIdx};
-                                        udpPayload = crypto.encrypt(jpegBytes, aad);
-                                        isEnc = true;
+                                if (rawPixels != null) {
+                                    long hash = computeFastHash2D(rawPixels, imgStride, tx, ty, tw, th);
+                                    if (!keyframe && previousHashes[tileIdx] == hash) {
+                                        continue;
                                     }
-                                    List<byte[]> udpPackets = BoMaHoaManhUdp.encodeTile(
-                                            frameCounter,
-                                            tileIdx,
-                                            keyframe,
-                                            isEnc,
-                                            tx,
-                                            ty,
-                                            tw,
-                                            th,
-                                            screenW,
-                                            screenH,
-                                            udpPayload
-                                    );
-                                    for (byte[] datagramBytes : udpPackets) {
-                                        DatagramPacket packet = new DatagramPacket(datagramBytes, datagramBytes.length, target);
-                                        sock.send(packet);
-                                        sentBytesThisFrame += datagramBytes.length;
+                                    previousHashes[tileIdx] = hash;
+                                    dirtyIdx[dirtyCount] = tileIdx;
+                                    dirtyTx[dirtyCount] = tx;
+                                    dirtyTy[dirtyCount] = ty;
+                                    dirtyTw[dirtyCount] = tw;
+                                    dirtyTh[dirtyCount] = th;
+                                    dirtyImgs[dirtyCount] = capture.getSubimage(tx, ty, tw, th);
+                                    dirtyJpegs[dirtyCount] = null;
+                                    dirtyCount++;
+                                } else {
+                                    int needed = tw * th;
+                                    if (fallbackPixelBuf == null || fallbackPixelBuf.length < needed) {
+                                        fallbackPixelBuf = new int[needed];
                                     }
-                                } else if (fallback != null) {
-                                    fallback.sendTile(frameCounter, tileIdx, tx, ty, tw, th, screenW, screenH, jpegBytes);
-                                    sentBytesThisFrame += jpegBytes.length + 24;
+                                    capture.getRGB(tx, ty, tw, th, fallbackPixelBuf, 0, tw);
+                                    long hash = computeFastHash(fallbackPixelBuf, needed);
+                                    if (!keyframe && previousHashes[tileIdx] == hash) {
+                                        continue;
+                                    }
+                                    previousHashes[tileIdx] = hash;
+                                    if (reusableTileImg == null
+                                            || reusableTileImg.getWidth() != tw
+                                            || reusableTileImg.getHeight() != th) {
+                                        reusableTileImg = new BufferedImage(tw, th, BufferedImage.TYPE_INT_RGB);
+                                    }
+                                    reusableTileImg.setRGB(0, 0, tw, th, fallbackPixelBuf, 0, tw);
+                                    byte[] jpg = compressJpegWithCtx(reusableTileImg, qualityNow, mainEnc);
+                                    dirtyIdx[dirtyCount] = tileIdx;
+                                    dirtyTx[dirtyCount] = tx;
+                                    dirtyTy[dirtyCount] = ty;
+                                    dirtyTw[dirtyCount] = tw;
+                                    dirtyTh[dirtyCount] = th;
+                                    dirtyImgs[dirtyCount] = null;
+                                    dirtyJpegs[dirtyCount] = jpg;
+                                    dirtyCount++;
                                 }
-                                sentTilesThisFrame++;
                             }
+                        }
+
+                        // Mã hóa JPEG + AES-256-GCM song song tối đa 8 luồng khi có >= 4 ô thay đổi (khóa mượt 60 FPS)
+                        final MaHoaPhien cryptoForFrame = useUdp ? this.sessionCrypto : null;
+                        final int curFrameId = frameCounter;
+                        final boolean curKeyframe = keyframe;
+                        if (rawPixels != null && dirtyCount > 0) {
+                            if (dirtyCount <= 3) {
+                                for (int i = 0; i < dirtyCount; i++) {
+                                    byte[] jpg = compressJpegWithCtx(dirtyImgs[i], qualityNow, mainEnc);
+                                    dirtyImgs[i] = null;
+                                    if (cryptoForFrame != null && jpg != null && jpg.length > 0) {
+                                        byte[] aad = MaHoaPhien.buildUdpTileAad(curFrameId, dirtyIdx[i], curKeyframe);
+                                        dirtyJpegs[i] = cryptoForFrame.encrypt(jpg, aad);
+                                        dirtyEncrypted[i] = true;
+                                    } else {
+                                        dirtyJpegs[i] = jpg;
+                                        dirtyEncrypted[i] = false;
+                                    }
+                                }
+                            } else {
+                                final int totalDirty = dirtyCount;
+                                final int workers = Math.min(ENCODE_WORKERS, totalDirty);
+                                CountDownLatch latch = new CountDownLatch(workers);
+                                for (int w = 0; w < workers; w++) {
+                                    final int start = (w * totalDirty) / workers;
+                                    final int end = ((w + 1) * totalDirty) / workers;
+                                    encodePool.execute(() -> {
+                                        try {
+                                            TileEncoderCtx ctx = encoderCtxLocal.get();
+                                            for (int i = start; i < end; i++) {
+                                                byte[] jpg = compressJpegWithCtx(dirtyImgs[i], qualityNow, ctx);
+                                                dirtyImgs[i] = null;
+                                                if (cryptoForFrame != null && jpg != null && jpg.length > 0) {
+                                                    byte[] aad = MaHoaPhien.buildUdpTileAad(curFrameId, dirtyIdx[i], curKeyframe);
+                                                    dirtyJpegs[i] = cryptoForFrame.encrypt(jpg, aad);
+                                                    dirtyEncrypted[i] = true;
+                                                } else {
+                                                    dirtyJpegs[i] = jpg;
+                                                    dirtyEncrypted[i] = false;
+                                                }
+                                            }
+                                        } catch (Exception ignored) {
+                                        } finally {
+                                            latch.countDown();
+                                        }
+                                    });
+                                }
+                                latch.await();
+                            }
+                        }
+
+                        for (int i = 0; i < dirtyCount; i++) {
+                            byte[] tilePayload = dirtyJpegs[i];
+                            boolean isEnc = dirtyEncrypted[i];
+                            dirtyJpegs[i] = null;
+                            dirtyEncrypted[i] = false;
+                            if (tilePayload == null || tilePayload.length == 0) {
+                                continue;
+                            }
+                            int tileIdx = dirtyIdx[i];
+                            int tx = dirtyTx[i];
+                            int ty = dirtyTy[i];
+                            int tw = dirtyTw[i];
+                            int th = dirtyTh[i];
+
+                            if (useUdp) {
+                                byte[] udpPayload = tilePayload;
+                                if (!isEnc && cryptoForFrame != null) {
+                                    byte[] aad = MaHoaPhien.buildUdpTileAad(curFrameId, tileIdx, curKeyframe);
+                                    udpPayload = cryptoForFrame.encrypt(tilePayload, aad);
+                                    isEnc = true;
+                                }
+                                List<byte[]> udpPackets = BoMaHoaManhUdp.encodeTile(
+                                        curFrameId, tileIdx, curKeyframe, isEnc,
+                                        tx, ty, tw, th, screenW, screenH, udpPayload
+                                );
+                                for (byte[] datagramBytes : udpPackets) {
+                                    DatagramPacket packet = new DatagramPacket(datagramBytes, datagramBytes.length, target);
+                                    sock.send(packet);
+                                    sentBytesThisFrame += datagramBytes.length;
+                                }
+                            } else if (fallback != null) {
+                                fallback.sendTile(curFrameId, tileIdx, tx, ty, tw, th, screenW, screenH, tilePayload);
+                                sentBytesThisFrame += tilePayload.length + 24;
+                            }
+                            sentTilesThisFrame++;
                         }
 
                         lastActiveTiles = sentTilesThisFrame;
@@ -357,20 +484,84 @@ public final class BoPhatManHinh {
                 }
 
                 long frameBudgetNs = 1_000_000_000L / Math.max(10, targetFps);
-                long spentNs = System.nanoTime() - frameStartNs;
-                long sleepMs = (frameBudgetNs - spentNs) / 1_000_000L;
-                if (sleepMs > 1) {
-                    try {
-                        Thread.sleep(sleepMs);
-                    } catch (InterruptedException ex) {
-                        Thread.currentThread().interrupt();
-                        break;
+                nextFrameDeadlineNs += frameBudgetNs;
+                long remainNs = nextFrameDeadlineNs - nowNs;
+                if (remainNs < -frameBudgetNs * 2L) {
+                    // Nếu vừa khựng nặng (VD: UAC / GC pause), đặt lại mốc để không bắn dồn frame cũ
+                    nextFrameDeadlineNs = nowNs;
+                } else if (remainNs > 0L) {
+                    if (remainNs > 1_200_000L) {
+                        LockSupport.parkNanos(remainNs - 900_000L);
+                    }
+                    while (System.nanoTime() < nextFrameDeadlineNs && running.get()) {
+                        Thread.onSpinWait();
                     }
                 }
             }
         } finally {
-            if (reusableWriter != null) {
-                reusableWriter.dispose();
+            timerGuard.close();
+            fastCapture.close();
+        }
+    }
+
+    /**
+     * Bật độ phân giải bộ đếm Windows 1 ms (winmm.dll timeBeginPeriod/timeEndPeriod) trong lúc truyền hình
+     * để loại bỏ sai số ngủ lố ~15.6 ms và khóa nhịp 60.0 FPS ổn định.
+     */
+    private static final class TimerResolutionGuard implements AutoCloseable {
+        private static final TimerResolutionGuard NOOP = new TimerResolutionGuard(null, null);
+        private final Arena arena;
+        private final MethodHandle endPeriod;
+
+        private TimerResolutionGuard(Arena arena, MethodHandle endPeriod) {
+            this.arena = arena;
+            this.endPeriod = endPeriod;
+        }
+
+        static TimerResolutionGuard acquire1Ms() {
+            if (!WINDOWS) {
+                return NOOP;
+            }
+            Arena a = null;
+            try {
+                a = Arena.ofShared();
+                Linker linker = Linker.nativeLinker();
+                SymbolLookup winmm = SymbolLookup.libraryLookup("winmm", a);
+                MethodHandle begin = linker.downcallHandle(
+                        winmm.find("timeBeginPeriod").orElseThrow(),
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                MethodHandle end = linker.downcallHandle(
+                        winmm.find("timeEndPeriod").orElseThrow(),
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                int rc = (int) begin.invokeExact(1);
+                if (rc == 0) {
+                    return new TimerResolutionGuard(a, end);
+                }
+                a.close();
+            } catch (Throwable ignored) {
+                if (a != null) {
+                    try {
+                        a.close();
+                    } catch (Throwable ignored2) {
+                    }
+                }
+            }
+            return NOOP;
+        }
+
+        @Override
+        public void close() {
+            if (endPeriod != null) {
+                try {
+                    int ignored = (int) endPeriod.invokeExact(1);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (arena != null) {
+                try {
+                    arena.close();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -407,38 +598,47 @@ public final class BoPhatManHinh {
         }
     }
 
+    private static long computeFastHash2D(int[] pixels, int stride, int tx, int ty, int tw, int th) {
+        long h = 0xcbf29ce484222325L;
+        int endY = ty + th;
+        int endX = tx + tw;
+        // Bước nhảy nguyên tố 2x5 giúp băm siêu nhanh trực tiếp trên DataBufferInt mà vẫn bắt nhạy thay đổi nhỏ
+        for (int y = ty; y < endY; y += 2) {
+            int rowBase = y * stride;
+            for (int x = tx; x < endX; x += 5) {
+                h ^= (pixels[rowBase + x] & 0x00FFFFFFL);
+                h *= 0x100000001b3L;
+            }
+        }
+        return h;
+    }
+
     private static long computeFastHash(int[] pixels, int length) {
         long h = 0xcbf29ce484222325L;
-        // Stride of 3 pixels inspects 33% of all pixels including fine text changes in <0.2ms
-        for (int i = 0; i < length; i += 3) {
+        for (int i = 0; i < length; i += 7) {
             h ^= (pixels[i] & 0x00FFFFFFL);
             h *= 0x100000001b3L;
         }
         return h;
     }
 
-    private static byte[] compressJpegFast(
-            BufferedImage image,
-            float quality,
-            ImageWriter writer,
-            ImageWriteParam param,
-            ByteArrayOutputStream buffer) throws IOException {
-        buffer.reset();
-        if (writer == null || param == null) {
-            ImageIO.write(image, "jpg", buffer);
-            return buffer.toByteArray();
+    private static byte[] compressJpegWithCtx(BufferedImage image, float quality, TileEncoderCtx ctx)
+            throws IOException {
+        ctx.buf.reset();
+        if (ctx.writer == null || ctx.param == null) {
+            ImageIO.write(image, "jpg", ctx.buf);
+            return ctx.buf.toByteArray();
         }
-        if (param.canWriteCompressed()) {
-            param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-            param.setCompressionQuality(quality);
+        if (ctx.param.canWriteCompressed() && ctx.lastQuality != quality) {
+            ctx.param.setCompressionQuality(quality);
+            ctx.lastQuality = quality;
         }
-        try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(buffer)) {
-            writer.setOutput(ios);
-            writer.write(null, new IIOImage(image, null, null), param);
+        try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(ctx.buf)) {
+            ctx.writer.setOutput(ios);
+            ctx.writer.write(null, new IIOImage(image, null, null), ctx.param);
             ios.flush();
-            // Detach writer BEFORE ios closes so subsequent tiles never throw IOException("closed")
-            writer.setOutput(null);
+            ctx.writer.setOutput(null);
         }
-        return buffer.toByteArray();
+        return ctx.buf.toByteArray();
     }
 }

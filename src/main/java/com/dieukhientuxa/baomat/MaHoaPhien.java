@@ -16,15 +16,17 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
+import javax.crypto.Mac;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * End-to-End Encryption (E2EE) engine for DieuKhienTuXa v2.0.
- * Performs ephemeral Elliptic-Curve Diffie-Hellman (ECDH secp256r1 / NIST P-256) key exchange
- * bound to the session security PIN via SHA-256 key derivation, and authenticates + encrypts
- * both TCP control/file frames and UDP screen tiles with AES-256-GCM (12-byte IV, 128-bit Auth Tag).
+ * Bộ máy mã hóa đầu-cuối (E2EE) chuẩn hóa cho DieuKhienTuXa:
+ * - Trao đổi khóa tạm thời ECDH secp256r1 (NIST P-256) đảm bảo Forward Secrecy cho từng phiên.
+ * - Dẫn xuất khóa phiên 256-bit theo chuẩn HKDF-SHA256 (RFC 5869), ràng buộc PIN + cặp khóa công khai hai chiều.
+ * - Mã hóa & xác thực toàn vẹn AES-256-GCM (IV 12 byte không trùng lặp, Auth Tag 128-bit) cho cả TCP & UDP.
+ * - Xóa sạch vật liệu khóa nhạy cảm khỏi bộ nhớ ngay sau khi khởi tạo.
  */
 public final class MaHoaPhien {
 
@@ -33,6 +35,14 @@ public final class MaHoaPhien {
     public static final int GCM_OVERHEAD = GCM_IV_LENGTH + (GCM_TAG_BITS / 8); // 28 bytes
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final byte[] HKDF_INFO_PREFIX = "DieuKhienTuXa-v2-HKDF-AES256GCM".getBytes(StandardCharsets.UTF_8);
+    private static final ThreadLocal<Cipher> AES_GCM_CIPHER = ThreadLocal.withInitial(() -> {
+        try {
+            return Cipher.getInstance("AES/GCM/NoPadding");
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("Không thể khởi tạo AES/GCM/NoPadding: " + ex.getMessage(), ex);
+        }
+    });
 
     private final SecretKey aesKey;
     private final int nonceSaltPrefix;
@@ -45,24 +55,20 @@ public final class MaHoaPhien {
         this.fingerprintShort = fingerprintShort;
     }
 
-    /**
-     * Generates a fresh ephemeral NIST P-256 (secp256r1) keypair for 1 session (Forward Secrecy).
-     */
     public static KeyPair generateEphemeralEcKeyPair() throws GeneralSecurityException {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
         kpg.initialize(new ECGenParameterSpec("secp256r1"), SECURE_RANDOM);
         return kpg.generateKeyPair();
     }
 
-    /**
-     * Completes ECDH key agreement with peer's X.509-encoded EC public key and derives
-     * a 256-bit AES-GCM session key bound to the shared PIN and ordered public keys.
-     */
     public static MaHoaPhien deriveFromEcdh(
             KeyPair localKeyPair,
             byte[] peerPublicKeyX509,
             String pin,
             boolean isHostSide) throws GeneralSecurityException {
+        if (localKeyPair == null || peerPublicKeyX509 == null || peerPublicKeyX509.length == 0) {
+            throw new GeneralSecurityException("Thiếu khóa công khai ECDH để thiết lập E2EE.");
+        }
         KeyFactory kf = KeyFactory.getInstance("EC");
         PublicKey peerPub = kf.generatePublic(new X509EncodedKeySpec(peerPublicKeyX509));
 
@@ -75,48 +81,64 @@ public final class MaHoaPhien {
         byte[] hostPub = isHostSide ? localPubBytes : peerPublicKeyX509;
         byte[] clientPub = isHostSide ? peerPublicKeyX509 : localPubBytes;
 
-        MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-        sha256.update("DieuKhienTuXa-v2-E2EE-AES256GCM|".getBytes(StandardCharsets.UTF_8));
-        sha256.update((pin == null ? "" : pin.trim()).getBytes(StandardCharsets.UTF_8));
-        sha256.update((byte) '|');
-        sha256.update(sharedSecret);
-        sha256.update((byte) '|');
-        sha256.update(hostPub);
-        sha256.update((byte) '|');
-        sha256.update(clientPub);
-        byte[] keyMaterial = sha256.digest(); // 32 bytes = 256-bit AES key
+        byte[] salt = null;
+        byte[] prk = null;
+        byte[] keyMaterial = null;
+        try {
+            MessageDigest saltMd = MessageDigest.getInstance("SHA-256");
+            saltMd.update("DKTX-PIN-SALT|".getBytes(StandardCharsets.UTF_8));
+            saltMd.update((pin == null ? "" : pin.replaceAll("\\s+", "")).getBytes(StandardCharsets.UTF_8));
+            salt = saltMd.digest();
 
-        Arrays.fill(sharedSecret, (byte) 0);
+            // HKDF-Extract(salt, IKM = ECDH shared secret)
+            prk = hmacSha256(salt, sharedSecret);
 
-        SecretKey secretKey = new SecretKeySpec(keyMaterial, "AES");
+            // info = domain || len(hostPub) || hostPub || len(clientPub) || clientPub
+            ByteBuffer infoBuf = ByteBuffer.allocate(HKDF_INFO_PREFIX.length + 8 + hostPub.length + clientPub.length);
+            infoBuf.put(HKDF_INFO_PREFIX);
+            infoBuf.putInt(hostPub.length);
+            infoBuf.put(hostPub);
+            infoBuf.putInt(clientPub.length);
+            infoBuf.put(clientPub);
 
-        // Short human-verifiable key fingerprint (first 4 bytes hex)
-        MessageDigest fpDigest = MessageDigest.getInstance("SHA-256");
-        byte[] fpHash = fpDigest.digest(keyMaterial);
-        String fp = String.format("%02X%02X-%02X%02X",
-                fpHash[0] & 0xFF, fpHash[1] & 0xFF, fpHash[2] & 0xFF, fpHash[3] & 0xFF);
+            // HKDF-Expand(PRK, info, 32)
+            keyMaterial = hkdfExpandSingleBlock(prk, infoBuf.array());
+            SecretKey secretKey = new SecretKeySpec(keyMaterial, "AES");
 
-        // Distinct random 4-byte IV prefix + direction bit ensures Host and Client nonces never collide
-        int randomPrefix = SECURE_RANDOM.nextInt();
-        int directionalPrefix = isHostSide ? (randomPrefix | 0x80000000) : (randomPrefix & 0x7FFFFFFF);
+            MessageDigest fpDigest = MessageDigest.getInstance("SHA-256");
+            fpDigest.update("DKTX-FP|".getBytes(StandardCharsets.UTF_8));
+            byte[] fpHash = fpDigest.digest(keyMaterial);
+            String fp = String.format("%02X%02X-%02X%02X",
+                    fpHash[0] & 0xFF, fpHash[1] & 0xFF, fpHash[2] & 0xFF, fpHash[3] & 0xFF);
+            Arrays.fill(fpHash, (byte) 0);
 
-        return new MaHoaPhien(secretKey, directionalPrefix, fp);
+            int randomPrefix = SECURE_RANDOM.nextInt();
+            int directionalPrefix = isHostSide ? (randomPrefix | 0x80000000) : (randomPrefix & 0x7FFFFFFF);
+            return new MaHoaPhien(secretKey, directionalPrefix, fp);
+        } finally {
+            Arrays.fill(sharedSecret, (byte) 0);
+            if (salt != null) {
+                Arrays.fill(salt, (byte) 0);
+            }
+            if (prk != null) {
+                Arrays.fill(prk, (byte) 0);
+            }
+            if (keyMaterial != null) {
+                Arrays.fill(keyMaterial, (byte) 0);
+            }
+        }
     }
 
     public String getFingerprintShort() {
         return fingerprintShort;
     }
 
-    /**
-     * Encrypts payload with AES-256-GCM and prepends the 12-byte unique nonce:
-     * [Nonce (12B)] [Ciphertext (N B)] [GCM Tag (16B)].
-     */
     public byte[] encrypt(byte[] plaintext, byte[] aad) throws IOException {
         try {
             byte[] safePlain = plaintext == null ? new byte[0] : plaintext;
             byte[] iv = nextUniqueIv();
 
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            Cipher cipher = AES_GCM_CIPHER.get();
             cipher.init(Cipher.ENCRYPT_MODE, aesKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
             if (aad != null && aad.length > 0) {
                 cipher.updateAAD(aad);
@@ -134,15 +156,12 @@ public final class MaHoaPhien {
         }
     }
 
-    /**
-     * Verifies the 128-bit GCM authentication tag and decrypts [Nonce (12B) + Ciphertext + Tag (16B)].
-     */
     public byte[] decrypt(byte[] ivAndCiphertext, byte[] aad) throws IOException {
         if (ivAndCiphertext == null || ivAndCiphertext.length < GCM_OVERHEAD) {
             throw new IOException("Truncated AES-256-GCM packet (" + (ivAndCiphertext == null ? 0 : ivAndCiphertext.length) + "B)");
         }
         try {
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            Cipher cipher = AES_GCM_CIPHER.get();
             GCMParameterSpec spec = new GCMParameterSpec(GCM_TAG_BITS, ivAndCiphertext, 0, GCM_IV_LENGTH);
             cipher.init(Cipher.DECRYPT_MODE, aesKey, spec);
             if (aad != null && aad.length > 0) {
@@ -152,6 +171,30 @@ public final class MaHoaPhien {
         } catch (GeneralSecurityException ex) {
             throw new IOException("AES-256-GCM integrity/decrypt verification failed: " + ex.getMessage(), ex);
         }
+    }
+
+    public static byte[] buildUdpTileAad(int frameId, int tileIndex, boolean keyframe) {
+        ByteBuffer bb = ByteBuffer.allocate(8);
+        bb.put((byte) 0x44); // 'D'
+        bb.put((byte) 0x55); // 'U'
+        bb.putInt(frameId);
+        bb.put((byte) (tileIndex & 0xFF));
+        bb.put((byte) ((keyframe ? 0x01 : 0x00) | 0x02));
+        return bb.array();
+    }
+
+    private static byte[] hmacSha256(byte[] key, byte[] message) throws GeneralSecurityException {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(message);
+    }
+
+    private static byte[] hkdfExpandSingleBlock(byte[] prk, byte[] info) throws GeneralSecurityException {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+        mac.update(info);
+        mac.update((byte) 0x01); // RFC 5869 counter byte T(1) -> 32 bytes (256-bit key)
+        return mac.doFinal();
     }
 
     private byte[] nextUniqueIv() {

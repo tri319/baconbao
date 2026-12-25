@@ -79,7 +79,7 @@ public final class KhungHinhTuXa extends JPanel {
 
     public void updateFrame(BufferedImage frame) {
         this.latestFrame = frame;
-        repaint(6L);
+        repaint(12L);
     }
 
     public void setFitToWindow(boolean fit) {
@@ -400,7 +400,12 @@ public final class KhungHinhTuXa extends JPanel {
             }
             this.activeViewport = drawRect;
 
-            g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_SPEED);
+            if (drawRect.width == img.getWidth() && drawRect.height == img.getHeight()) {
+                g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            } else {
+                g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            }
             g2.drawImage(img, drawRect.x, drawRect.y, drawRect.width, drawRect.height, null);
 
             if (!localAnnotationPreview.isEmpty()) {

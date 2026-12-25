@@ -30,6 +30,7 @@ import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JPanel;
+import javax.swing.JPasswordField;
 import javax.swing.JTable;
 import javax.swing.JTextField;
 import javax.swing.SwingConstants;
@@ -595,6 +596,80 @@ public final class ChuDeGiaoDien {
                     enableAntialiasing(gp);
                     gp.setFont(FONT_BODY);
                     gp.setColor(darkTheme ? STUDIO_TEXT_MUTED : TEXT_MUTED);
+                    FontMetrics fm = gp.getFontMetrics();
+                    int y = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
+                    java.awt.Shape prev = gp.getClip();
+                    gp.clipRect(10, 0, Math.max(0, getWidth() - 20), getHeight());
+                    gp.drawString(placeholder, 12, y);
+                    gp.setClip(prev);
+                } finally {
+                    gp.dispose();
+                }
+            }
+        }
+    }
+
+    /**
+     * Ô nhập mật khẩu bo góc 40px đồng bộ với ModernTextField, hỗ trợ placeholder tiếng Việt và vòng focus xanh.
+     */
+    public static class ModernPasswordField extends JPasswordField {
+        private final String placeholder;
+        private boolean focused;
+
+        public ModernPasswordField(String placeholder, int columns) {
+            super(columns);
+            this.placeholder = placeholder;
+            setFont(FONT_BODY);
+            setForeground(TEXT_PRIMARY);
+            setCaretColor(ACCENT);
+            setBackground(Color.WHITE);
+            setOpaque(false);
+            setEchoChar('•');
+            setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
+            setPreferredSize(new Dimension(super.getPreferredSize().width, 40));
+
+            addFocusListener(new FocusAdapter() {
+                @Override
+                public void focusGained(FocusEvent e) {
+                    focused = true;
+                    repaint();
+                }
+
+                @Override
+                public void focusLost(FocusEvent e) {
+                    focused = false;
+                    repaint();
+                }
+            });
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                enableAntialiasing(g2);
+                int w = getWidth();
+                int h = getHeight();
+                if (focused) {
+                    g2.setColor(new Color(37, 99, 235, 26));
+                    g2.fillRoundRect(0, 0, w - 1, h - 1, 11, 11);
+                }
+                g2.setColor(isEditable() ? Color.WHITE : BG_ELEVATED);
+                g2.fillRoundRect(1, 1, w - 3, h - 3, 9, 9);
+                g2.setColor(focused ? ACCENT : BORDER_HAIRLINE);
+                g2.setStroke(new BasicStroke(focused ? 1.5f : 1f));
+                g2.drawRoundRect(1, 1, w - 3, h - 3, 9, 9);
+            } finally {
+                g2.dispose();
+            }
+            super.paintComponent(g);
+
+            if (getPassword().length == 0 && placeholder != null && !placeholder.isEmpty()) {
+                Graphics2D gp = (Graphics2D) g.create();
+                try {
+                    enableAntialiasing(gp);
+                    gp.setFont(FONT_BODY);
+                    gp.setColor(TEXT_MUTED);
                     FontMetrics fm = gp.getFontMetrics();
                     int y = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
                     java.awt.Shape prev = gp.getClip();
