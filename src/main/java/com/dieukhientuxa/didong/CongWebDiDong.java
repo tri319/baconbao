@@ -35,6 +35,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -455,7 +456,7 @@ public final class CongWebDiDong {
             String[] reqParts = requestLine.split("\\s+");
             String method = reqParts.length >= 1 ? reqParts[0].toUpperCase(Locale.ROOT) : "GET";
             String path = reqParts.length >= 2 ? reqParts[1] : "/";
-            boolean viaTunnel = detectTunnelOrigin(headers);
+            boolean viaTunnel = detectTunnelOrigin(socket, headers);
             String forwardedIp = extractClientIp(socket, headers);
 
             String upgrade = headers.getOrDefault("upgrade", "");
@@ -505,11 +506,13 @@ public final class CongWebDiDong {
         }
     }
 
-    private static boolean detectTunnelOrigin(Map<String, String> headers) {
-        if (headers.containsKey("x-forwarded-for")
+    private static boolean detectTunnelOrigin(Socket socket, Map<String, String> headers) {
+        InetAddress remoteAddr = socket.getInetAddress();
+        boolean fromLoopback = remoteAddr != null && remoteAddr.isLoopbackAddress();
+        if (fromLoopback && (headers.containsKey("x-forwarded-for")
                 || headers.containsKey("x-real-ip")
                 || headers.containsKey("forwarded")
-                || headers.containsKey("cf-connecting-ip")) {
+                || headers.containsKey("cf-connecting-ip"))) {
             return true;
         }
         String host = headers.getOrDefault("host", "").toLowerCase(Locale.ROOT).trim();
@@ -539,33 +542,39 @@ public final class CongWebDiDong {
     }
 
     private static String extractClientIp(Socket socket, Map<String, String> headers) {
-        for (String h : new String[]{"x-forwarded-for", "x-real-ip", "cf-connecting-ip"}) {
-            String val = headers.get(h);
-            if (val != null && !val.isBlank()) {
-                int comma = val.indexOf(',');
-                return (comma > 0 ? val.substring(0, comma) : val).trim();
-            }
-        }
-        String fwd = headers.get("forwarded");
-        if (fwd != null && !fwd.isBlank()) {
-            int idx = fwd.toLowerCase(Locale.ROOT).indexOf("for=");
-            if (idx >= 0) {
-                String sub = fwd.substring(idx + 4).trim();
-                int semi = sub.indexOf(';');
-                if (semi > 0) {
-                    sub = sub.substring(0, semi);
-                }
-                int comma = sub.indexOf(',');
-                if (comma > 0) {
-                    sub = sub.substring(0, comma);
-                }
-                sub = sub.replace("\"", "").replace("[", "").replace("]", "").trim();
-                if (!sub.isEmpty()) {
-                    return sub;
+        InetAddress remoteAddr = socket.getInetAddress();
+        if (remoteAddr != null && remoteAddr.isLoopbackAddress()) {
+            for (String h : new String[]{"x-forwarded-for", "x-real-ip", "cf-connecting-ip"}) {
+                String val = headers.get(h);
+                if (val != null && !val.isBlank()) {
+                    int comma = val.indexOf(',');
+                    String candidate = (comma > 0 ? val.substring(0, comma) : val).trim();
+                    if (!candidate.isEmpty()) {
+                        return candidate;
+                    }
                 }
             }
+            String fwd = headers.get("forwarded");
+            if (fwd != null && !fwd.isBlank()) {
+                int idx = fwd.toLowerCase(Locale.ROOT).indexOf("for=");
+                if (idx >= 0) {
+                    String sub = fwd.substring(idx + 4).trim();
+                    int semi = sub.indexOf(';');
+                    if (semi > 0) {
+                        sub = sub.substring(0, semi);
+                    }
+                    int comma = sub.indexOf(',');
+                    if (comma > 0) {
+                        sub = sub.substring(0, comma);
+                    }
+                    sub = sub.replace("\"", "").replace("[", "").replace("]", "").trim();
+                    if (!sub.isEmpty()) {
+                        return sub;
+                    }
+                }
+            }
         }
-        return socket.getInetAddress().getHostAddress();
+        return remoteAddr != null ? remoteAddr.getHostAddress() : "unknown";
     }
 
     private void handleDesktopWebSocketTunnel(Socket socket, DataInputStream wsIn, OutputStream wsRawOut, String remoteIp) {
@@ -693,6 +702,7 @@ public final class CongWebDiDong {
             writeHttpJson(out, "403 Forbidden", "{\"ok\":false,\"error\":\"Sai mã PIN xác thực\"}");
             return;
         }
+        mobilePinLimiter.recordSuccess(remoteIp);
         if (!hasActiveMobileClient()) {
             writeHttpJson(out, "409 Conflict", "{\"ok\":false,\"error\":\"Chưa có phiên di động đang mở\"}");
             return;
@@ -754,10 +764,10 @@ public final class CongWebDiDong {
         }
 
         String rawName = query.getOrDefault("name", "MobileFile_" + System.currentTimeMillis() + ".bin");
-        String safeName = sanitizeFileName(rawName);
+        String safeName = BoTruyenTepTin.sanitizeFileName(rawName, "MobileUpload.bin");
         Path dir = Path.of(System.getProperty("user.home", "."), "Downloads", "DieuKhienTuXa");
         Files.createDirectories(dir);
-        Path dest = resolveUniquePath(dir, safeName);
+        Path dest = BoTruyenTepTin.resolveSafeUniquePath(dir, safeName, "MobileUpload.bin");
 
         int txId = mobileTransferIdSeq.incrementAndGet();
         BoTruyenTepTin.TransferObserver obs = this.transferObserver;
@@ -893,47 +903,6 @@ public final class CongWebDiDong {
             }
         }
         return params;
-    }
-
-    private static String sanitizeFileName(String name) {
-        if (name == null || name.isBlank()) {
-            return "MobileUpload.bin";
-        }
-        String clean = name.replace('\\', '/');
-        int slash = clean.lastIndexOf('/');
-        if (slash >= 0) {
-            clean = clean.substring(slash + 1);
-        }
-        clean = clean.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1F]", "_").trim();
-        while (clean.startsWith(".")) {
-            clean = clean.substring(1).trim();
-        }
-        if (clean.isEmpty() || ".".equals(clean) || "..".equals(clean)) {
-            return "MobileUpload.bin";
-        }
-        return clean.length() > 180 ? clean.substring(clean.length() - 180) : clean;
-    }
-
-    private static Path resolveUniquePath(Path dir, String fileName) {
-        Path normalizedDir = dir.toAbsolutePath().normalize();
-        Path candidate = normalizedDir.resolve(fileName).normalize();
-        if (!candidate.startsWith(normalizedDir)) {
-            candidate = normalizedDir.resolve("MobileUpload.bin").normalize();
-            fileName = "MobileUpload.bin";
-        }
-        if (!Files.exists(candidate)) {
-            return candidate;
-        }
-        int dot = fileName.lastIndexOf('.');
-        String base = dot > 0 ? fileName.substring(0, dot) : fileName;
-        String ext = dot > 0 ? fileName.substring(dot) : "";
-        for (int i = 1; i < 1000; i++) {
-            Path alt = dir.resolve(base + "_" + i + ext);
-            if (!Files.exists(alt)) {
-                return alt;
-            }
-        }
-        return dir.resolve(System.currentTimeMillis() + "_" + fileName);
     }
 
     private byte[] loadMobileHtmlBytes() throws IOException {

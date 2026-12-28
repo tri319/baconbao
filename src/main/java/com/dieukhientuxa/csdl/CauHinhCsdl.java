@@ -26,6 +26,7 @@ public final class CauHinhCsdl {
     private String password = "";
     private boolean trustServerCertificate = true;
     private boolean enabled = true;
+    private String loadWarning = "";
 
     public static CauHinhCsdl load() {
         CauHinhCsdl cfg = new CauHinhCsdl();
@@ -34,19 +35,32 @@ public final class CauHinhCsdl {
             try (InputStream in = Files.newInputStream(CONFIG_PATH)) {
                 props.load(in);
                 cfg.host = props.getProperty("db.host", cfg.host).trim();
-                cfg.port = Integer.parseInt(props.getProperty("db.port", String.valueOf(cfg.port)).trim());
+                try {
+                    cfg.port = Integer.parseInt(props.getProperty("db.port", String.valueOf(cfg.port)).trim());
+                } catch (NumberFormatException ex) {
+                    cfg.loadWarning = "Giá trị db.port không hợp lệ trong cauhinh-csdl.properties, dùng cổng mặc định " + cfg.port + ".";
+                    System.err.println("[DieuKhienTuXa] " + cfg.loadWarning);
+                }
                 cfg.databaseName = props.getProperty("db.name", cfg.databaseName).trim();
                 cfg.username = props.getProperty("db.user", cfg.username).trim();
-                String encPwd = props.getProperty("db.password.enc", "").trim();
-                if (!encPwd.isEmpty()) {
-                    cfg.password = BaoVeDuLieuCucBo.unprotect(encPwd);
-                } else {
-                    cfg.password = props.getProperty("db.password", "");
-                }
                 cfg.trustServerCertificate = Boolean.parseBoolean(
                         props.getProperty("db.trustServerCertificate", "true").trim());
                 cfg.enabled = Boolean.parseBoolean(props.getProperty("db.enabled", "true").trim());
-            } catch (Exception ignored) {
+                String encPwd = props.getProperty("db.password.enc", "").trim();
+                if (!encPwd.isEmpty()) {
+                    try {
+                        cfg.password = BaoVeDuLieuCucBo.unprotect(encPwd);
+                    } catch (Exception ex) {
+                        cfg.password = "";
+                        cfg.loadWarning = "Không thể giải mã db.password.enc: " + ex.getMessage();
+                        System.err.println("[DieuKhienTuXa] Cảnh báo: " + cfg.loadWarning);
+                    }
+                } else {
+                    cfg.password = props.getProperty("db.password", "");
+                }
+            } catch (IOException ex) {
+                cfg.loadWarning = "Không thể đọc tệp cauhinh-csdl.properties: " + ex.getMessage();
+                System.err.println("[DieuKhienTuXa] Cảnh báo: " + cfg.loadWarning);
             }
         }
 
@@ -152,5 +166,9 @@ public final class CauHinhCsdl {
 
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
+    }
+
+    public String getLoadWarning() {
+        return loadWarning;
     }
 }

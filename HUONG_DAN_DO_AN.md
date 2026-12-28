@@ -27,7 +27,7 @@
 Tệp kịch bản T-SQL: `sql/KhoiTao_CSDL_3NF_SQLServer.sql`  
 Tệp chuyển đổi giữ nguyên dữ liệu từ bản cũ (nếu có): `sql/DiChuyen_Sang_TiengViet_3NF.sql`
 
-### Cấu trúc 10 bảng chuẩn 3NF (100% tiếng Việt) + 2 View tổng hợp:
+### Cấu trúc 12 bảng chuẩn 3NF (100% tiếng Việt) + 3 View tổng hợp:
 **Phân hệ A — Điều khiển từ xa & Nhật ký:**
 1. `dbo.CheDoPhanQuyen` (`MaCheDo` PK, `KhoaCheDo`, `TenCheDo`, `ChoPhepDieuKhien`) — Bảng danh mục quyền.
 2. `dbo.ThietBi` (`MaThietBi` PK, `MaDinhDanhThietBi` UQ, `TenMay`, `LoaiThietBi` [`MAY_TINH` / `DI_DONG_WEB`], `HeDieuHanh`, `ChieuRongManHinh`, `ChieuCaoManHinh`, `DiaChiIpCuoi`, `NgayDangKyDau`, `LanHoatDongCuoi`) — Bảng thiết bị mạng.
@@ -42,9 +42,14 @@ Tệp chuyển đổi giữ nguyên dữ liệu từ bản cũ (nếu có): `sql
 9. `dbo.MaKhoiPhucMatKhau` (`MaKhoiPhuc` PK, `MaTaiKhoan` FK, `MaXacNhanBam`, `TaoLuc`, `HetHanLuc`, `DaSuDung`) — Hỗ trợ chức năng **Quên mật khẩu** bằng mã OTP 6 số có thời hạn 15 phút.
 10. `dbo.DanhBaOnline` (`MaLienHe` PK, `MaTaiKhoan` FK, `TenGoiNho`, `NhomLienHe`, `DiaChiKetNoi`, `CongKetNoi`, `GhiChu`, `LanKetNoiCuoi`, `NgayTao`) — Lưu danh sách máy tính online theo từng tài khoản.
 
+**Phân hệ C — AI cục bộ (Phát hiện bất thường & Phụ đề / Tóm tắt hỗ trợ):**
+11. `dbo.CanhBaoBatThuongAi` (`MaCanhBao` PK, `MaPhien` FK, `LoaiCanhBao`, `MucDoRuiRo`, `DiemRuiRo`, `NguonPhatHien`, `MoTa`, `HanhDongTuDong`, `DaXuLy`, `TaoLuc`) — Lưu cảnh báo bất thường bảo mật & mạng từ bộ phát hiện AI cục bộ (EWMA/Z-score).
+12. `dbo.TomTatPhienAi` (`MaTomTat` PK, `MaPhien` FK, `TenDoiTac`, `NoiDungPhuDe`, `BanTomTat`, `DeXuatKhacPhuc`, `NguonXuLy`, `TaoLuc`) — Lưu phụ đề trực tuyến, bản tóm tắt phiên hỗ trợ và đề xuất khắc phục.
+
 **View tổng hợp:**
 - `dbo.vw_LichSuPhien3NF` — Kết nối (`INNER JOIN`) các bảng 3NF và tính động thời lượng phiên (`ThoiLuongGiay` qua `DATEDIFF`).
 - `dbo.vw_DanhBaOnlineChiTiet` — Kết nối `DanhBaOnline` với thông tin không nhạy cảm của `TaiKhoanNguoiDung`.
+- `dbo.vw_CanhBaoBaoMatMoiNhat` — Tổng hợp danh sách cảnh báo bảo mật & mạng từ `dbo.CanhBaoBatThuongAi`.
 
 ### Chứng minh đạt chuẩn 3NF (Dùng khi thuyết trình & viết báo cáo):
 - **Đạt 1NF:** Tất cả cột đều nguyên tử (tách riêng `ChieuRongManHinh`, `ChieuCaoManHinh`, không gộp chuỗi đa trị).
@@ -65,4 +70,4 @@ Tệp chuyển đổi giữ nguyên dữ liệu từ bản cũ (nếu có): `sql
    - Trên Điện thoại: Mở Camera quét mã QR trên màn hình Laptop -> nhấn **Kết nối vào máy tính** -> rê ngón tay trên màn hình (chế độ Trackpad) để điều khiển chuột PC, mở **Bàn phím** để gõ tiếng Việt lên PC, hoặc nhắn tin Chat.
    - Khi đang có 1 thiết bị điều khiển, mọi thiết bị thứ 2 cố tình truy cập sẽ tự động bị chặn để tránh xung đột chuột/phím.
 3. **Xem dữ liệu lưu tự động trong SQL Server 3NF:**
-   - Toàn bộ thiết bị, phiên điều khiển (PC & Điện thoại), tin nhắn, lịch sử truyền tệp, tài khoản đăng nhập và danh bạ online được lưu ngầm tự động vào cơ sở dữ liệu **SQL Server (`DieuKhienTuXaDB`)** để kiểm tra trực tiếp trong **SQL Server Management Studio (SSMS)** qua 10 bảng tiếng Việt chuẩn 3NF và 2 View (`dbo.vw_LichSuPhien3NF`, `dbo.vw_DanhBaOnlineChiTiet`).
+   - Toàn bộ thiết bị, phiên điều khiển (PC & Điện thoại), tin nhắn, lịch sử truyền tệp, tài khoản đăng nhập, danh bạ online và dữ liệu AI (cảnh báo bất thường, phụ đề/tóm tắt) được lưu ngầm tự động vào cơ sở dữ liệu **SQL Server (`DieuKhienTuXaDB`)** để kiểm tra trực tiếp trong **SQL Server Management Studio (SSMS)** qua 12 bảng tiếng Việt chuẩn 3NF và 3 View (`dbo.vw_LichSuPhien3NF`, `dbo.vw_DanhBaOnlineChiTiet`, `dbo.vw_CanhBaoBaoMatMoiNhat`).

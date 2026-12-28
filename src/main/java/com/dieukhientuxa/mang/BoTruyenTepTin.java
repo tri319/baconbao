@@ -136,9 +136,9 @@ public final class BoTruyenTepTin {
                 long totalSize = in.readLong();
                 String expectedSha = in.readUTF();
 
-                String cleanName = Path.of(rawName).getFileName().toString();
+                String cleanName = sanitizeFileName(rawName, "ReceivedFile.bin");
                 Files.createDirectories(downloadDirectory);
-                Path target = uniqueTargetPath(downloadDirectory, cleanName);
+                Path target = resolveSafeUniquePath(downloadDirectory, cleanName, "ReceivedFile.bin");
 
                 try {
                     IncomingTransfer incoming = new IncomingTransfer(id, cleanName, totalSize, expectedSha, target);
@@ -214,21 +214,72 @@ public final class BoTruyenTepTin {
         sendPool.shutdownNow();
     }
 
-    private static Path uniqueTargetPath(Path dir, String fileName) {
-        Path candidate = dir.resolve(fileName);
+    public static String sanitizeFileName(String name, String fallback) {
+        String safeFallback = (fallback == null || fallback.isBlank()) ? "ReceivedFile.bin" : fallback;
+        if (name == null || name.isBlank()) {
+            return safeFallback;
+        }
+        String clean = name.replace('\\', '/');
+        int slash = clean.lastIndexOf('/');
+        if (slash >= 0) {
+            clean = clean.substring(slash + 1);
+        }
+        clean = clean.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1F]", "_").trim();
+        while (clean.startsWith(".")) {
+            clean = clean.substring(1).trim();
+        }
+        while (clean.endsWith(".") || clean.endsWith(" ")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        if (clean.isEmpty() || ".".equals(clean) || "..".equals(clean)) {
+            return safeFallback;
+        }
+        int dot = clean.indexOf('.');
+        String stem = (dot > 0 ? clean.substring(0, dot) : clean).toUpperCase(java.util.Locale.ROOT);
+        if (stem.matches("^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$")) {
+            clean = "_" + clean;
+        }
+        if (clean.length() > 180) {
+            clean = clean.substring(clean.length() - 180);
+            while (clean.startsWith(".")) {
+                clean = clean.substring(1).trim();
+            }
+            if (clean.isEmpty()) {
+                return safeFallback;
+            }
+        }
+        return clean;
+    }
+
+    public static Path resolveSafeUniquePath(Path dir, String fileName, String fallback) {
+        String safeFallback = sanitizeFileName(fallback, "ReceivedFile.bin");
+        String safeName = sanitizeFileName(fileName, safeFallback);
+        Path normalizedDir = dir.toAbsolutePath().normalize();
+        Path candidate;
+        try {
+            candidate = normalizedDir.resolve(safeName).normalize();
+        } catch (java.nio.file.InvalidPathException ex) {
+            candidate = normalizedDir.resolve(safeFallback).normalize();
+            safeName = safeFallback;
+        }
+        if (!candidate.startsWith(normalizedDir) || candidate.equals(normalizedDir)) {
+            candidate = normalizedDir.resolve(safeFallback).normalize();
+            safeName = safeFallback;
+        }
         if (!Files.exists(candidate)) {
             return candidate;
         }
-        int dot = fileName.lastIndexOf('.');
-        String base = dot > 0 ? fileName.substring(0, dot) : fileName;
-        String ext = dot > 0 ? fileName.substring(dot) : "";
+        int dot = safeName.lastIndexOf('.');
+        String base = dot > 0 ? safeName.substring(0, dot) : safeName;
+        String ext = dot > 0 ? safeName.substring(dot) : "";
         for (int i = 1; i < 1000; i++) {
-            Path alt = dir.resolve(base + " (" + i + ")" + ext);
-            if (!Files.exists(alt)) {
+            Path alt = normalizedDir.resolve(base + "_" + i + ext).normalize();
+            if (alt.startsWith(normalizedDir) && !Files.exists(alt)) {
                 return alt;
             }
         }
-        return dir.resolve(System.currentTimeMillis() + "_" + fileName);
+        Path stamped = normalizedDir.resolve(System.currentTimeMillis() + "_" + safeName).normalize();
+        return stamped.startsWith(normalizedDir) ? stamped : normalizedDir.resolve(System.currentTimeMillis() + "_" + safeFallback).normalize();
     }
 
     private static final class IncomingTransfer {

@@ -1,12 +1,6 @@
 package com.dieukhientuxa.tienich;
 
 import java.awt.Window;
-import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.SymbolLookup;
-import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -14,10 +8,10 @@ import javax.swing.JDialog;
 import javax.swing.JFrame;
 
 /**
- * Uses JDK 22 Foreign Function & Memory API (user32.dll) on Windows 10/11 for:
- * 1. {@code SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)} — eliminates infinite nested mirror screens.
- * 2. {@code SetWindowLongPtrW(GWL_EXSTYLE, WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)}
- *    — makes the live screen annotation laser overlay 100% mouse-click-through and focus-transparent.
+ * Gọi user32.dll qua {@link CauNoiNativeFfm} (tương thích cả JDK 21 & JDK 22+) trên Windows 10/11:
+ * 1. {@code SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)} — chống gương lồng & màn chắn riêng tư.
+ * 2. {@code SetWindowLongW(GWL_EXSTYLE, WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)}
+ *    — giúp lớp bút vẽ Laser xuyên chuột hoàn toàn.
  */
 public final class BaoVeChupCuaSo {
 
@@ -32,7 +26,7 @@ public final class BaoVeChupCuaSo {
     }
 
     public static boolean excludeFromScreenCapture(Window window) {
-        if (window == null || !isWindows()) {
+        if (window == null || !isWindows() || !CauNoiNativeFfm.isAvailable()) {
             return false;
         }
         String originalTitle = getWindowTitle(window);
@@ -42,33 +36,31 @@ public final class BaoVeChupCuaSo {
         String uniqueTitle = originalTitle + " [#" + System.identityHashCode(window) + "]";
         setWindowTitle(window, uniqueTitle);
 
-        try (Arena arena = Arena.ofConfined()) {
-            Linker linker = Linker.nativeLinker();
-            SymbolLookup user32 = SymbolLookup.libraryLookup("user32", arena);
+        Object arena = null;
+        try {
+            arena = CauNoiNativeFfm.openConfinedArena();
+            Object user32 = CauNoiNativeFfm.loadLibrary("user32", arena);
 
-            MemorySegment hwnd = findHwndByTitle(linker, user32, arena, uniqueTitle);
-            if (hwnd == null || hwnd.address() == 0L) {
+            Object hwnd = findHwndByTitle(user32, arena, uniqueTitle);
+            if (CauNoiNativeFfm.isNull(hwnd)) {
                 return false;
             }
-            MethodHandle setDisplayAffinity = linker.downcallHandle(
-                    user32.find("SetWindowDisplayAffinity").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+            MethodHandle setDisplayAffinity = CauNoiNativeFfm.downcallFrom(
+                    user32, "SetWindowDisplayAffinity",
+                    CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT
             );
-            int res = (int) setDisplayAffinity.invokeExact(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            int res = (int) setDisplayAffinity.invoke(hwnd, WDA_EXCLUDEFROMCAPTURE);
             return res != 0;
         } catch (Throwable ignored) {
             return false;
         } finally {
+            CauNoiNativeFfm.closeArena(arena);
             setWindowTitle(window, originalTitle);
         }
     }
 
-    /**
-     * Makes a transparent overlay JFrame/JDialog completely mouse-click-through on Windows
-     * so remote/local mouse clicks pass right through the drawn laser annotations onto the desktop apps underneath.
-     */
     public static boolean makeWindowClickThrough(Window window) {
-        if (window == null || !isWindows()) {
+        if (window == null || !isWindows() || !CauNoiNativeFfm.isAvailable()) {
             return false;
         }
         String originalTitle = getWindowTitle(window);
@@ -78,50 +70,51 @@ public final class BaoVeChupCuaSo {
         String uniqueTitle = originalTitle + " [#" + System.identityHashCode(window) + "]";
         setWindowTitle(window, uniqueTitle);
 
-        try (Arena arena = Arena.ofConfined()) {
-            Linker linker = Linker.nativeLinker();
-            SymbolLookup user32 = SymbolLookup.libraryLookup("user32", arena);
+        Object arena = null;
+        try {
+            arena = CauNoiNativeFfm.openConfinedArena();
+            Object user32 = CauNoiNativeFfm.loadLibrary("user32", arena);
 
-            MemorySegment hwnd = findHwndByTitle(linker, user32, arena, uniqueTitle);
-            if (hwnd == null || hwnd.address() == 0L) {
+            Object hwnd = findHwndByTitle(user32, arena, uniqueTitle);
+            if (CauNoiNativeFfm.isNull(hwnd)) {
                 return false;
             }
 
-            MethodHandle getWindowLong = linker.downcallHandle(
-                    user32.find("GetWindowLongW").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+            MethodHandle getWindowLong = CauNoiNativeFfm.downcallFrom(
+                    user32, "GetWindowLongW",
+                    CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT
             );
-            MethodHandle setWindowLong = linker.downcallHandle(
-                    user32.find("SetWindowLongW").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+            MethodHandle setWindowLong = CauNoiNativeFfm.downcallFrom(
+                    user32, "SetWindowLongW",
+                    CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT
             );
 
-            int curStyle = (int) getWindowLong.invokeExact(hwnd, GWL_EXSTYLE);
+            int curStyle = (int) getWindowLong.invoke(hwnd, GWL_EXSTYLE);
             int newStyle = curStyle | (int) (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
-            int prev = (int) setWindowLong.invokeExact(hwnd, GWL_EXSTYLE, newStyle);
+            int prev = (int) setWindowLong.invoke(hwnd, GWL_EXSTYLE, newStyle);
             return prev != 0 || curStyle == 0;
         } catch (Throwable ignored) {
             return false;
         } finally {
+            CauNoiNativeFfm.closeArena(arena);
             setWindowTitle(window, originalTitle);
         }
     }
 
-    private static MemorySegment findHwndByTitle(Linker linker, SymbolLookup user32, Arena arena, String title)
-            throws Throwable {
-        MethodHandle findWindowW = linker.downcallHandle(
-                user32.find("FindWindowW").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+    private static Object findHwndByTitle(Object user32, Object arena, String title) throws Throwable {
+        MethodHandle findWindowW = CauNoiNativeFfm.downcallFrom(
+                user32, "FindWindowW",
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS
         );
-        MemorySegment wideTitle = allocateWideString(arena, title);
-        return (MemorySegment) findWindowW.invokeExact(MemorySegment.NULL, wideTitle);
+        Object wideTitle = allocateWideString(arena, title);
+        return findWindowW.invoke(CauNoiNativeFfm.NULL_SEGMENT, wideTitle);
     }
 
-    private static MemorySegment allocateWideString(Arena arena, String text) {
+    private static Object allocateWideString(Object arena, String text) throws Throwable {
         byte[] utf16le = text.getBytes(StandardCharsets.UTF_16LE);
-        MemorySegment seg = arena.allocate(utf16le.length + 2L, 2L);
-        MemorySegment.copy(utf16le, 0, seg, ValueLayout.JAVA_BYTE, 0, utf16le.length);
-        seg.set(ValueLayout.JAVA_SHORT, utf16le.length, (short) 0);
+        Object seg = CauNoiNativeFfm.allocate(arena, utf16le.length + 2L, 2L);
+        CauNoiNativeFfm.copyBytesToSegment(utf16le, 0, seg, 0L, utf16le.length);
+        CauNoiNativeFfm.setShort(seg, utf16le.length, (short) 0);
         return seg;
     }
 

@@ -23,11 +23,7 @@ import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
-import java.lang.foreign.SymbolLookup;
-import java.lang.foreign.ValueLayout;
+import com.dieukhientuxa.tienich.CauNoiNativeFfm;
 import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -510,41 +506,32 @@ public final class BoPhatManHinh {
      */
     private static final class TimerResolutionGuard implements AutoCloseable {
         private static final TimerResolutionGuard NOOP = new TimerResolutionGuard(null, null);
-        private final Arena arena;
+        private final Object arena;
         private final MethodHandle endPeriod;
 
-        private TimerResolutionGuard(Arena arena, MethodHandle endPeriod) {
+        private TimerResolutionGuard(Object arena, MethodHandle endPeriod) {
             this.arena = arena;
             this.endPeriod = endPeriod;
         }
 
         static TimerResolutionGuard acquire1Ms() {
-            if (!WINDOWS) {
+            if (!WINDOWS || !CauNoiNativeFfm.isAvailable()) {
                 return NOOP;
             }
-            Arena a = null;
+            Object a = null;
             try {
-                a = Arena.ofShared();
-                Linker linker = Linker.nativeLinker();
-                SymbolLookup winmm = SymbolLookup.libraryLookup("winmm", a);
-                MethodHandle begin = linker.downcallHandle(
-                        winmm.find("timeBeginPeriod").orElseThrow(),
-                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                MethodHandle end = linker.downcallHandle(
-                        winmm.find("timeEndPeriod").orElseThrow(),
-                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                int rc = (int) begin.invokeExact(1);
-                if (rc == 0) {
+                a = CauNoiNativeFfm.openSharedArena();
+                Object winmm = CauNoiNativeFfm.loadLibrary("winmm", a);
+                MethodHandle begin = CauNoiNativeFfm.downcallFrom(
+                        winmm, "timeBeginPeriod", CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT);
+                MethodHandle end = CauNoiNativeFfm.downcallFrom(
+                        winmm, "timeEndPeriod", CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT);
+                if ((int) begin.invoke(1) == 0) {
                     return new TimerResolutionGuard(a, end);
                 }
-                a.close();
+                CauNoiNativeFfm.closeArena(a);
             } catch (Throwable ignored) {
-                if (a != null) {
-                    try {
-                        a.close();
-                    } catch (Throwable ignored2) {
-                    }
-                }
+                CauNoiNativeFfm.closeArena(a);
             }
             return NOOP;
         }
@@ -553,16 +540,11 @@ public final class BoPhatManHinh {
         public void close() {
             if (endPeriod != null) {
                 try {
-                    int ignored = (int) endPeriod.invokeExact(1);
+                    Object ignored = endPeriod.invoke(1);
                 } catch (Throwable ignored) {
                 }
             }
-            if (arena != null) {
-                try {
-                    arena.close();
-                } catch (Throwable ignored) {
-                }
-            }
+            CauNoiNativeFfm.closeArena(arena);
         }
     }
 

@@ -1,5 +1,6 @@
 package com.dieukhientuxa.maychu;
 
+import com.dieukhientuxa.tienich.CauNoiNativeFfm;
 import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
@@ -11,24 +12,15 @@ import java.awt.image.DataBufferInt;
 import java.awt.image.DirectColorModel;
 import java.awt.image.Raster;
 import java.awt.image.WritableRaster;
-import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.SymbolLookup;
-import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.util.Locale;
 
 /**
- * Bộ chụp màn hình 3 tầng tốc độ cao cho Windows 10/11 (thuần JDK 22 FFM, không cần DLL ngoài):
+ * Bộ chụp màn hình 3 tầng tốc độ cao cho Windows 10/11 (tương thích JDK 21 & JDK 22+, không cần DLL ngoài):
  * 1. DXGI Desktop Duplication (d3d11.dll + dxgi.dll): đọc trực tiếp GPU framebuffer (~8–12 ms ở 1080p,
- *    tối ưu cho 45–60 FPS, trả về khung hình sạch cached tức thì khi màn hình đứng yên).
- * 2. Windows GDI BitBlt / StretchBlt (gdi32.dll + user32.dll): dự phòng tốc độ cao (~28–37 ms) khi UAC,
- *    màn hình khóa, GPU bận hoặc vùng chụp trải nhiều màn hình.
- * 3. java.awt.Robot.createScreenCapture: dự phòng đa nền tảng (Linux/macOS hoặc trường hợp đặc biệt).
- *
- * Tất cả đều tôn trọng WDA_EXCLUDEFROMCAPTURE của ManChanRiengTu & chống gương lồng trên Windows 10 2004+/11.
+ *    tối ưu cho 60 FPS, trả về khung hình sạch cached tức thì khi màn hình đứng yên).
+ * 2. Windows GDI BitBlt / StretchBlt (gdi32.dll + user32.dll): dự phòng tốc độ cao (~28–37 ms).
+ * 3. java.awt.Robot.createScreenCapture: dự phòng đa nền tảng (hoặc khi JDK 21 chạy không kèm --enable-preview).
  */
 public final class BoChupManHinhNhanh {
 
@@ -54,22 +46,22 @@ public final class BoChupManHinhNhanh {
     private static final boolean WINDOWS =
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     private static final boolean DXGI_ENABLED = WINDOWS
+            && CauNoiNativeFfm.isAvailable()
             && !"false".equalsIgnoreCase(System.getProperty("dieukhientuxa.capture.dxgi", "true"));
 
     private final Robot fallbackRobot;
-    private final Linker linker = Linker.nativeLinker();
 
     // --- Tầng 1: DXGI Desktop Duplication ---
-    private Arena dxgiArena;
-    private MemorySegment d3dDevice = MemorySegment.NULL;
-    private MemorySegment d3dContext = MemorySegment.NULL;
-    private MemorySegment dxgiDupl = MemorySegment.NULL;
-    private MemorySegment dxgiStaging = MemorySegment.NULL;
-    private MemorySegment dxgiIidTex2d = MemorySegment.NULL;
-    private MemorySegment dxgiFrameInfo = MemorySegment.NULL;
-    private MemorySegment dxgiMapped = MemorySegment.NULL;
-    private MemorySegment dxgiOutPtr = MemorySegment.NULL;
-    private MemorySegment dxgiTexPtr = MemorySegment.NULL;
+    private Object dxgiArena;
+    private Object d3dDevice;
+    private Object d3dContext;
+    private Object dxgiDupl;
+    private Object dxgiStaging;
+    private Object dxgiIidTex2d;
+    private Object dxgiFrameInfo;
+    private Object dxgiMapped;
+    private Object dxgiOutPtr;
+    private Object dxgiTexPtr;
     private MethodHandle dxgiAcquireNextFrame;
     private MethodHandle dxgiReleaseFrame;
     private MethodHandle dxgiCopyResource;
@@ -85,7 +77,6 @@ public final class BoChupManHinhNhanh {
     private int dxgiOutputTop = 0;
     private int dxgiOutputW = 0;
     private int dxgiOutputH = 0;
-    private int dxgiOutputIndex = -1;
     private boolean dxgiHasFirstFrame = false;
     private int[] dxgiNativePixels;
     private int[] dxgiCleanScaledPixels;
@@ -99,7 +90,7 @@ public final class BoChupManHinhNhanh {
     private int[] scaleMapY;
 
     // --- Tầng 2: Windows GDI ---
-    private Arena gdiArena;
+    private Object gdiArena;
     private MethodHandle releaseDC;
     private MethodHandle createDIBSection;
     private MethodHandle selectObject;
@@ -109,15 +100,15 @@ public final class BoChupManHinhNhanh {
     private MethodHandle deleteObject;
     private MethodHandle deleteDC;
 
-    private MemorySegment screenDC = MemorySegment.NULL;
-    private MemorySegment memDC = MemorySegment.NULL;
-    private MemorySegment hBmp = MemorySegment.NULL;
-    private MemorySegment oldBmp = MemorySegment.NULL;
-    private MemorySegment dibBits = MemorySegment.NULL;
+    private Object screenDC;
+    private Object memDC;
+    private Object hBmp;
+    private Object oldBmp;
+    private Object dibBits;
     private boolean gdiInitialized = false;
     private boolean gdiFailed = false;
 
-    // --- Bộ đệm ảnh tái sử dụng dùng chung cho cả DXGI & GDI ---
+    // --- Bộ đệm ảnh tái sử dụng ---
     private int bufW = -1;
     private int bufH = -1;
     private int[] pixelArray;
@@ -128,17 +119,10 @@ public final class BoChupManHinhNhanh {
         this.fallbackRobot = fallbackRobot;
     }
 
-    /**
-     * Tên backend đang hoạt động thực tế ("dxgi", "gdi", hoặc "robot") phục vụ chẩn đoán/benchmark.
-     */
     public synchronized String getActiveBackend() {
         return activeBackend;
     }
 
-    /**
-     * Chụp vùng màn hình logic (logicalRect theo tọa độ Swing/Robot) và trả về BufferedImage TYPE_INT_RGB.
-     * Lưu ý: ảnh trả về luôn là bản sạch (chưa vẽ đè con trỏ trước đó) và tái sử dụng backing int[] để giảm GC.
-     */
     public synchronized BufferedImage capture(Rectangle logicalRect) {
         if (logicalRect == null || logicalRect.width <= 0 || logicalRect.height <= 0) {
             return null;
@@ -151,7 +135,6 @@ public final class BoChupManHinhNhanh {
         int srcW = Math.max(1, (int) Math.round(logicalRect.width * scale[0]));
         int srcH = Math.max(1, (int) Math.round(logicalRect.height * scale[1]));
 
-        // Tầng 1: DXGI Desktop Duplication (nhanh nhất, đọc thẳng từ GPU)
         if (DXGI_ENABLED && !dxgiPermanentlyDisabled) {
             BufferedImage dxgiImg = tryCaptureDxgi(srcX, srcY, srcW, srcH, outW, outH);
             if (dxgiImg != null) {
@@ -160,8 +143,7 @@ public final class BoChupManHinhNhanh {
             }
         }
 
-        // Tầng 2: Windows GDI BitBlt / StretchBlt
-        if (WINDOWS && !gdiFailed) {
+        if (WINDOWS && CauNoiNativeFfm.isAvailable() && !gdiFailed) {
             BufferedImage gdiImg = tryCaptureGdi(srcX, srcY, srcW, srcH, outW, outH);
             if (gdiImg != null) {
                 activeBackend = "gdi";
@@ -169,14 +151,10 @@ public final class BoChupManHinhNhanh {
             }
         }
 
-        // Tầng 3: java.awt.Robot fallback
         activeBackend = "robot";
         return fallbackRobot.createScreenCapture(logicalRect);
     }
 
-    /**
-     * Trả về trực tiếp mảng int[] backing của ảnh tái sử dụng nếu đến từ DXGI/GDI fast path.
-     */
     public synchronized int[] getLastPixelArray(BufferedImage img) {
         if (img == reusableImage && pixelArray != null) {
             return pixelArray;
@@ -208,7 +186,6 @@ public final class BoChupManHinhNhanh {
                 }
             }
 
-            // Nếu vùng chụp không nằm gọn trong output hiện tại (VD: kéo sang màn hình khác), dùng GDI cho chính xác
             if (srcX < dxgiOutputLeft
                     || srcY < dxgiOutputTop
                     || (srcX + srcW) > (dxgiOutputLeft + dxgiOutputW)
@@ -224,11 +201,9 @@ public final class BoChupManHinhNhanh {
             int relSrcX = srcX - dxgiOutputLeft;
             int relSrcY = srcY - dxgiOutputTop;
 
-            // Timeout 0ms = non-blocking: lấy ngay khung mới nhất nếu GPU vừa trình diễn, không chờ stall vòng lặp
-            int hr = (int) dxgiAcquireNextFrame.invokeExact(dxgiDupl, 0, dxgiFrameInfo, dxgiOutPtr);
+            int hr = (int) dxgiAcquireNextFrame.invoke(dxgiDupl, 0, dxgiFrameInfo, dxgiOutPtr);
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
                 if (!dxgiHasFirstFrame) {
-                    // Khung đầu tiên chưa có trên DXGI -> để GDI/Robot cung cấp tức thì
                     return null;
                 }
                 if (geomChanged || dxgiCleanScaledPixels == null) {
@@ -239,61 +214,55 @@ public final class BoChupManHinhNhanh {
                 return reusableImage;
             }
 
-            if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr != 0) {
                 dxgiNextRetryNs = nowNs + DXGI_RETRY_COOLDOWN_NS;
                 releaseDxgi();
                 return null;
             }
 
-            if (hr != 0) {
-                dxgiNextRetryNs = nowNs + DXGI_RETRY_COOLDOWN_NS;
-                releaseDxgi();
-                return null;
-            }
-
-            MemorySegment resource = dxgiOutPtr.get(ValueLayout.ADDRESS, 0);
+            Object resource = CauNoiNativeFfm.getAddress(dxgiOutPtr, 0);
             boolean copiedNewPixels = false;
             try {
-                long lastPresentTime = dxgiFrameInfo.get(ValueLayout.JAVA_LONG, 0);
-                // Khi chỉ di chuyển chuột, LastPresentTime == 0 -> không cần GPU CopyResource tốn băng thông
+                long lastPresentTime = CauNoiNativeFfm.getLong(dxgiFrameInfo, 0);
                 if (lastPresentTime != 0L || !dxgiHasFirstFrame) {
                     if (dxgiResQueryInterface == null) {
-                        dxgiResQueryInterface = linker.downcallHandle(vfn(resource, 0),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-                        dxgiResRelease = linker.downcallHandle(vfn(resource, 2),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                        dxgiResQueryInterface = CauNoiNativeFfm.downcall(
+                                vfn(resource, 0),
+                                CauNoiNativeFfm.JAVA_INT,
+                                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+                        dxgiResRelease = CauNoiNativeFfm.downcall(
+                                vfn(resource, 2),
+                                CauNoiNativeFfm.JAVA_INT,
+                                CauNoiNativeFfm.ADDRESS);
                     }
-                    int qhr = (int) dxgiResQueryInterface.invokeExact(resource, dxgiIidTex2d, dxgiTexPtr);
+                    int qhr = (int) dxgiResQueryInterface.invoke(resource, dxgiIidTex2d, dxgiTexPtr);
                     if (qhr == 0) {
-                        MemorySegment srcTex = dxgiTexPtr.get(ValueLayout.ADDRESS, 0);
+                        Object srcTex = CauNoiNativeFfm.getAddress(dxgiTexPtr, 0);
                         try {
-                            dxgiCopyResource.invokeExact(d3dContext, dxgiStaging, srcTex);
-                            int mhr = (int) dxgiMap.invokeExact(
-                                    d3dContext, dxgiStaging, 0, D3D11_MAP_READ, 0, dxgiMapped);
+                            dxgiCopyResource.invoke(d3dContext, dxgiStaging, srcTex);
+                            int mhr = (int) dxgiMap.invoke(d3dContext, dxgiStaging, 0, D3D11_MAP_READ, 0, dxgiMapped);
                             if (mhr == 0) {
                                 try {
-                                    int rowPitch = dxgiMapped.get(ValueLayout.JAVA_INT, 8);
+                                    int rowPitch = CauNoiNativeFfm.getInt(dxgiMapped, 8);
                                     int expectedLen = dxgiOutputW * dxgiOutputH;
                                     if (dxgiNativePixels == null || dxgiNativePixels.length != expectedLen) {
                                         dxgiNativePixels = new int[expectedLen];
                                     }
-                                    MemorySegment pData = dxgiMapped.get(ValueLayout.ADDRESS, 0)
-                                            .reinterpret((long) rowPitch * dxgiOutputH);
+                                    Object pData = CauNoiNativeFfm.reinterpret(
+                                            CauNoiNativeFfm.getAddress(dxgiMapped, 0),
+                                            (long) rowPitch * dxgiOutputH);
                                     if (rowPitch == dxgiOutputW * 4) {
-                                        MemorySegment.copy(pData, ValueLayout.JAVA_INT, 0,
-                                                dxgiNativePixels, 0, expectedLen);
+                                        CauNoiNativeFfm.copySegmentToInts(pData, 0L, dxgiNativePixels, 0, expectedLen);
                                     } else {
                                         for (int y = 0; y < dxgiOutputH; y++) {
-                                            MemorySegment.copy(pData, ValueLayout.JAVA_INT,
-                                                    (long) y * rowPitch, dxgiNativePixels,
-                                                    y * dxgiOutputW, dxgiOutputW);
+                                            CauNoiNativeFfm.copySegmentToInts(
+                                                    pData, (long) y * rowPitch, dxgiNativePixels, y * dxgiOutputW, dxgiOutputW);
                                         }
                                     }
                                     copiedNewPixels = true;
                                     dxgiHasFirstFrame = true;
                                 } finally {
-                                    dxgiUnmap.invokeExact(d3dContext, dxgiStaging, 0);
+                                    dxgiUnmap.invoke(d3dContext, dxgiStaging, 0);
                                 }
                             }
                         } finally {
@@ -302,14 +271,14 @@ public final class BoChupManHinhNhanh {
                     }
                 }
             } finally {
-                if (resource.address() != 0L) {
+                if (!CauNoiNativeFfm.isNull(resource)) {
                     if (dxgiResRelease != null) {
-                        int ignored = (int) dxgiResRelease.invokeExact(resource);
+                        Object ignored = dxgiResRelease.invoke(resource);
                     } else {
                         releaseCom(resource);
                     }
                 }
-                int ignored = (int) dxgiReleaseFrame.invokeExact(dxgiDupl);
+                Object ignored = dxgiReleaseFrame.invoke(dxgiDupl);
             }
 
             if (!dxgiHasFirstFrame) {
@@ -342,7 +311,6 @@ public final class BoChupManHinhNhanh {
             }
         } else {
             ensureScaleTables(relSrcX, relSrcY, srcW, srcH, outW, outH);
-            // Downscale nhanh bằng bảng tra cố định (giữ nét chữ HiDPI 125%/150% và chỉ tốn ~0.8 ms)
             int[] nat = dxgiNativePixels;
             int[] dst = dxgiCleanScaledPixels;
             int natW = dxgiOutputW;
@@ -385,185 +353,180 @@ public final class BoChupManHinhNhanh {
     }
 
     private boolean initDxgi(int targetCenterX, int targetCenterY) throws Throwable {
-        dxgiArena = Arena.ofShared();
-        SymbolLookup d3d11Lib = SymbolLookup.libraryLookup("d3d11", dxgiArena);
-        MethodHandle createDevice = linker.downcallHandle(
-                d3d11Lib.find("D3D11CreateDevice").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        dxgiArena = CauNoiNativeFfm.openSharedArena();
+        Object d3d11Lib = CauNoiNativeFfm.loadLibrary("d3d11", dxgiArena);
+        MethodHandle createDevice = CauNoiNativeFfm.downcallFrom(
+                d3d11Lib, "D3D11CreateDevice",
+                CauNoiNativeFfm.JAVA_INT,
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT,
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT,
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
 
-        MemorySegment ppDev = dxgiArena.allocate(ValueLayout.ADDRESS);
-        MemorySegment pFeat = dxgiArena.allocate(ValueLayout.JAVA_INT);
-        MemorySegment ppCtx = dxgiArena.allocate(ValueLayout.ADDRESS);
-        int hr = (int) createDevice.invokeExact(
-                MemorySegment.NULL, D3D_DRIVER_TYPE_HARDWARE, MemorySegment.NULL, 0,
-                MemorySegment.NULL, 0, D3D11_SDK_VERSION,
+        Object ppDev = CauNoiNativeFfm.allocateLayout(dxgiArena, CauNoiNativeFfm.ADDRESS);
+        Object pFeat = CauNoiNativeFfm.allocateLayout(dxgiArena, CauNoiNativeFfm.JAVA_INT);
+        Object ppCtx = CauNoiNativeFfm.allocateLayout(dxgiArena, CauNoiNativeFfm.ADDRESS);
+        int hr = (int) createDevice.invoke(
+                CauNoiNativeFfm.NULL_SEGMENT, D3D_DRIVER_TYPE_HARDWARE, CauNoiNativeFfm.NULL_SEGMENT, 0,
+                CauNoiNativeFfm.NULL_SEGMENT, 0, D3D11_SDK_VERSION,
                 ppDev, pFeat, ppCtx);
         if (hr != 0) {
             return false;
         }
-        d3dDevice = ppDev.get(ValueLayout.ADDRESS, 0);
-        d3dContext = ppCtx.get(ValueLayout.ADDRESS, 0);
+        d3dDevice = CauNoiNativeFfm.getAddress(ppDev, 0);
+        d3dContext = CauNoiNativeFfm.getAddress(ppCtx, 0);
 
-        MemorySegment iidDxgiDev = makeGuid(dxgiArena,
+        Object iidDxgiDev = makeGuid(dxgiArena,
                 0x54ec77fa, (short) 0x1377, (short) 0x44e6,
                 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c);
-        MemorySegment iidAdapter = makeGuid(dxgiArena,
+        Object iidAdapter = makeGuid(dxgiArena,
                 0x2411e7e1, (short) 0x12ac, (short) 0x4ccf,
                 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0);
-        MemorySegment iidOut1 = makeGuid(dxgiArena,
+        Object iidOut1 = makeGuid(dxgiArena,
                 0x00cddea8, (short) 0x939b, (short) 0x4b83,
                 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc);
         dxgiIidTex2d = makeGuid(dxgiArena,
                 0x6f15aaf2, (short) 0xd208, (short) 0x4e89,
                 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c);
 
-        dxgiOutPtr = dxgiArena.allocate(ValueLayout.ADDRESS);
-        dxgiTexPtr = dxgiArena.allocate(ValueLayout.ADDRESS);
-        dxgiFrameInfo = dxgiArena.allocate(64);
-        dxgiMapped = dxgiArena.allocate(24);
+        dxgiOutPtr = CauNoiNativeFfm.allocateLayout(dxgiArena, CauNoiNativeFfm.ADDRESS);
+        dxgiTexPtr = CauNoiNativeFfm.allocateLayout(dxgiArena, CauNoiNativeFfm.ADDRESS);
+        dxgiFrameInfo = CauNoiNativeFfm.allocate(dxgiArena, 64);
+        dxgiMapped = CauNoiNativeFfm.allocate(dxgiArena, 24);
 
-        MemorySegment dxgiDev = MemorySegment.NULL;
-        MemorySegment adapter = MemorySegment.NULL;
-        MemorySegment selectedOut = MemorySegment.NULL;
-        MemorySegment out1 = MemorySegment.NULL;
+        Object dxgiDev = null;
+        Object adapter = null;
+        Object selectedOut = null;
+        Object out1 = null;
         try {
             if (queryInterface(d3dDevice, iidDxgiDev, dxgiOutPtr) != 0) {
                 return false;
             }
-            dxgiDev = dxgiOutPtr.get(ValueLayout.ADDRESS, 0);
+            dxgiDev = CauNoiNativeFfm.getAddress(dxgiOutPtr, 0);
 
-            MethodHandle getParent = linker.downcallHandle(vfn(dxgiDev, 6),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            if ((int) getParent.invokeExact(dxgiDev, iidAdapter, dxgiOutPtr) != 0) {
+            MethodHandle getParent = CauNoiNativeFfm.downcall(vfn(dxgiDev, 6),
+                    CauNoiNativeFfm.JAVA_INT,
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+            if ((int) getParent.invoke(dxgiDev, iidAdapter, dxgiOutPtr) != 0) {
                 return false;
             }
-            adapter = dxgiOutPtr.get(ValueLayout.ADDRESS, 0);
+            adapter = CauNoiNativeFfm.getAddress(dxgiOutPtr, 0);
 
-            MethodHandle enumOutputs = linker.downcallHandle(vfn(adapter, 7),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-            MemorySegment outDesc = dxgiArena.allocate(96);
-            MemorySegment firstOut = MemorySegment.NULL;
-            int firstLeft = 0, firstTop = 0, firstRight = 0, firstBottom = 0;
+            MethodHandle enumOutputs = CauNoiNativeFfm.downcall(vfn(adapter, 7),
+                    CauNoiNativeFfm.JAVA_INT,
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS);
+            Object outDesc = CauNoiNativeFfm.allocate(dxgiArena, 96);
+            Object firstOut = null;
+            int firstLeft = 0, firstTop = 0;
 
             for (int i = 0; i < 8; i++) {
-                int ehr = (int) enumOutputs.invokeExact(adapter, i, dxgiOutPtr);
+                int ehr = (int) enumOutputs.invoke(adapter, i, dxgiOutPtr);
                 if (ehr == DXGI_ERROR_NOT_FOUND || ehr != 0) {
                     break;
                 }
-                MemorySegment cand = dxgiOutPtr.get(ValueLayout.ADDRESS, 0);
-                MethodHandle getOutDesc = linker.downcallHandle(vfn(cand, 7),
-                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-                if ((int) getOutDesc.invokeExact(cand, outDesc) == 0) {
-                    int left = outDesc.get(ValueLayout.JAVA_INT, 64);
-                    int top = outDesc.get(ValueLayout.JAVA_INT, 68);
-                    int right = outDesc.get(ValueLayout.JAVA_INT, 72);
-                    int bottom = outDesc.get(ValueLayout.JAVA_INT, 76);
-                    if (firstOut.address() == 0L) {
+                Object cand = CauNoiNativeFfm.getAddress(dxgiOutPtr, 0);
+                MethodHandle getOutDesc = CauNoiNativeFfm.downcall(vfn(cand, 7),
+                        CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+                if ((int) getOutDesc.invoke(cand, outDesc) == 0) {
+                    int left = CauNoiNativeFfm.getInt(outDesc, 64);
+                    int top = CauNoiNativeFfm.getInt(outDesc, 68);
+                    int right = CauNoiNativeFfm.getInt(outDesc, 72);
+                    int bottom = CauNoiNativeFfm.getInt(outDesc, 76);
+                    if (CauNoiNativeFfm.isNull(firstOut)) {
                         firstOut = cand;
                         firstLeft = left;
                         firstTop = top;
-                        firstRight = right;
-                        firstBottom = bottom;
-                        dxgiOutputIndex = 0;
                     }
                     if (targetCenterX >= left && targetCenterX < right
                             && targetCenterY >= top && targetCenterY < bottom) {
-                        if (selectedOut.address() != 0L && selectedOut.address() != firstOut.address()) {
+                        if (!CauNoiNativeFfm.isNull(selectedOut)
+                                && CauNoiNativeFfm.address(selectedOut) != CauNoiNativeFfm.address(firstOut)) {
                             releaseCom(selectedOut);
                         }
                         selectedOut = cand;
                         dxgiOutputLeft = left;
                         dxgiOutputTop = top;
-                        dxgiOutputIndex = i;
-                        if (cand.address() != firstOut.address()) {
+                        if (CauNoiNativeFfm.address(cand) != CauNoiNativeFfm.address(firstOut)) {
                             releaseCom(firstOut);
-                            firstOut = MemorySegment.NULL;
+                            firstOut = null;
                         }
                         break;
                     }
-                    if (cand.address() != firstOut.address()) {
+                    if (CauNoiNativeFfm.address(cand) != CauNoiNativeFfm.address(firstOut)) {
                         releaseCom(cand);
                     }
                 } else {
                     releaseCom(cand);
                 }
             }
-            if (selectedOut.address() == 0L) {
+            if (CauNoiNativeFfm.isNull(selectedOut)) {
                 selectedOut = firstOut;
                 dxgiOutputLeft = firstLeft;
                 dxgiOutputTop = firstTop;
             }
-            if (selectedOut.address() == 0L) {
+            if (CauNoiNativeFfm.isNull(selectedOut)) {
                 return false;
             }
 
             if (queryInterface(selectedOut, iidOut1, dxgiOutPtr) != 0) {
                 return false;
             }
-            out1 = dxgiOutPtr.get(ValueLayout.ADDRESS, 0);
+            out1 = CauNoiNativeFfm.getAddress(dxgiOutPtr, 0);
 
-            MethodHandle dupOutput = linker.downcallHandle(vfn(out1, 22),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            hr = (int) dupOutput.invokeExact(out1, d3dDevice, dxgiOutPtr);
-            if (hr != 0) {
+            MethodHandle dupOutput = CauNoiNativeFfm.downcall(vfn(out1, 22),
+                    CauNoiNativeFfm.JAVA_INT,
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+            if ((int) dupOutput.invoke(out1, d3dDevice, dxgiOutPtr) != 0) {
                 return false;
             }
-            dxgiDupl = dxgiOutPtr.get(ValueLayout.ADDRESS, 0);
+            dxgiDupl = CauNoiNativeFfm.getAddress(dxgiOutPtr, 0);
 
-            MemorySegment outduplDesc = dxgiArena.allocate(48);
-            MethodHandle getDuplDesc = linker.downcallHandle(vfn(dxgiDupl, 7),
-                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            getDuplDesc.invokeExact(dxgiDupl, outduplDesc);
-            int width = outduplDesc.get(ValueLayout.JAVA_INT, 0);
-            int height = outduplDesc.get(ValueLayout.JAVA_INT, 4);
-            int format = outduplDesc.get(ValueLayout.JAVA_INT, 16);
-            // Hỗ trợ chuẩn DXGI_FORMAT_B8G8R8A8_UNORM (87) khớp trực tiếp DirectColorModel 24-bit RGB
+            Object outduplDesc = CauNoiNativeFfm.allocate(dxgiArena, 48);
+            MethodHandle getDuplDesc = CauNoiNativeFfm.downcallVoid(vfn(dxgiDupl, 7),
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+            getDuplDesc.invoke(dxgiDupl, outduplDesc);
+            int width = CauNoiNativeFfm.getInt(outduplDesc, 0);
+            int height = CauNoiNativeFfm.getInt(outduplDesc, 4);
+            int format = CauNoiNativeFfm.getInt(outduplDesc, 16);
             if (width <= 0 || height <= 0 || format != 87) {
                 return false;
             }
             dxgiOutputW = width;
             dxgiOutputH = height;
 
-            MemorySegment texDesc = dxgiArena.allocate(44);
-            texDesc.set(ValueLayout.JAVA_INT, 0, width);
-            texDesc.set(ValueLayout.JAVA_INT, 4, height);
-            texDesc.set(ValueLayout.JAVA_INT, 8, 1);
-            texDesc.set(ValueLayout.JAVA_INT, 12, 1);
-            texDesc.set(ValueLayout.JAVA_INT, 16, format);
-            texDesc.set(ValueLayout.JAVA_INT, 20, 1);
-            texDesc.set(ValueLayout.JAVA_INT, 24, 0);
-            texDesc.set(ValueLayout.JAVA_INT, 28, D3D11_USAGE_STAGING);
-            texDesc.set(ValueLayout.JAVA_INT, 32, 0);
-            texDesc.set(ValueLayout.JAVA_INT, 36, D3D11_CPU_ACCESS_READ);
-            texDesc.set(ValueLayout.JAVA_INT, 40, 0);
+            Object texDesc = CauNoiNativeFfm.allocate(dxgiArena, 44);
+            CauNoiNativeFfm.setInt(texDesc, 0, width);
+            CauNoiNativeFfm.setInt(texDesc, 4, height);
+            CauNoiNativeFfm.setInt(texDesc, 8, 1);
+            CauNoiNativeFfm.setInt(texDesc, 12, 1);
+            CauNoiNativeFfm.setInt(texDesc, 16, format);
+            CauNoiNativeFfm.setInt(texDesc, 20, 1);
+            CauNoiNativeFfm.setInt(texDesc, 24, 0);
+            CauNoiNativeFfm.setInt(texDesc, 28, D3D11_USAGE_STAGING);
+            CauNoiNativeFfm.setInt(texDesc, 32, 0);
+            CauNoiNativeFfm.setInt(texDesc, 36, D3D11_CPU_ACCESS_READ);
+            CauNoiNativeFfm.setInt(texDesc, 40, 0);
 
-            MethodHandle createTex2D = linker.downcallHandle(vfn(d3dDevice, 5),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            if ((int) createTex2D.invokeExact(d3dDevice, texDesc, MemorySegment.NULL, dxgiOutPtr) != 0) {
+            MethodHandle createTex2D = CauNoiNativeFfm.downcall(vfn(d3dDevice, 5),
+                    CauNoiNativeFfm.JAVA_INT,
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+            if ((int) createTex2D.invoke(d3dDevice, texDesc, CauNoiNativeFfm.NULL_SEGMENT, dxgiOutPtr) != 0) {
                 return false;
             }
-            dxgiStaging = dxgiOutPtr.get(ValueLayout.ADDRESS, 0);
+            dxgiStaging = CauNoiNativeFfm.getAddress(dxgiOutPtr, 0);
 
-            dxgiAcquireNextFrame = linker.downcallHandle(vfn(dxgiDupl, 8),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            dxgiReleaseFrame = linker.downcallHandle(vfn(dxgiDupl, 14),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-            dxgiCopyResource = linker.downcallHandle(vfn(d3dContext, 47),
-                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            dxgiMap = linker.downcallHandle(vfn(d3dContext, 14),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-            dxgiUnmap = linker.downcallHandle(vfn(d3dContext, 15),
-                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            dxgiAcquireNextFrame = CauNoiNativeFfm.downcall(vfn(dxgiDupl, 8),
+                    CauNoiNativeFfm.JAVA_INT,
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+            dxgiReleaseFrame = CauNoiNativeFfm.downcall(vfn(dxgiDupl, 14),
+                    CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS);
+            dxgiCopyResource = CauNoiNativeFfm.downcallVoid(vfn(d3dContext, 47),
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+            dxgiMap = CauNoiNativeFfm.downcall(vfn(d3dContext, 14),
+                    CauNoiNativeFfm.JAVA_INT,
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT,
+                    CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS);
+            dxgiUnmap = CauNoiNativeFfm.downcallVoid(vfn(d3dContext, 15),
+                    CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT);
 
             dxgiHasFirstFrame = false;
             dxgiReady = true;
@@ -584,12 +547,12 @@ public final class BoChupManHinhNhanh {
             ensureDibBuffer(outW, outH);
             int ok;
             if (srcW == outW && srcH == outH) {
-                ok = (int) bitBlt.invokeExact(memDC, 0, 0, outW, outH, screenDC, srcX, srcY, SRCCOPY);
+                ok = (int) bitBlt.invoke(memDC, 0, 0, outW, outH, screenDC, srcX, srcY, SRCCOPY);
             } else {
-                ok = (int) stretchBlt.invokeExact(memDC, 0, 0, outW, outH, screenDC, srcX, srcY, srcW, srcH, SRCCOPY);
+                ok = (int) stretchBlt.invoke(memDC, 0, 0, outW, outH, screenDC, srcX, srcY, srcW, srcH, SRCCOPY);
             }
             if (ok != 0) {
-                MemorySegment.copy(dibBits, ValueLayout.JAVA_INT, 0, pixelArray, 0, pixelArray.length);
+                CauNoiNativeFfm.copySegmentToInts(dibBits, 0L, pixelArray, 0, pixelArray.length);
                 return reusableImage;
             }
         } catch (Throwable ignored) {
@@ -600,46 +563,46 @@ public final class BoChupManHinhNhanh {
     }
 
     private void initGdi() throws Throwable {
-        gdiArena = Arena.ofShared();
-        SymbolLookup user32 = SymbolLookup.libraryLookup("user32", gdiArena);
-        SymbolLookup gdi32 = SymbolLookup.libraryLookup("gdi32", gdiArena);
+        gdiArena = CauNoiNativeFfm.openSharedArena();
+        Object user32 = CauNoiNativeFfm.loadLibrary("user32", gdiArena);
+        Object gdi32 = CauNoiNativeFfm.loadLibrary("gdi32", gdiArena);
 
-        MethodHandle getDC = linker.downcallHandle(user32.find("GetDC").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-        releaseDC = linker.downcallHandle(user32.find("ReleaseDC").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-        MethodHandle createCompatibleDC = linker.downcallHandle(gdi32.find("CreateCompatibleDC").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-        createDIBSection = linker.downcallHandle(gdi32.find("CreateDIBSection").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-        selectObject = linker.downcallHandle(gdi32.find("SelectObject").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-        bitBlt = linker.downcallHandle(gdi32.find("BitBlt").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-        stretchBlt = linker.downcallHandle(gdi32.find("StretchBlt").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                        ValueLayout.JAVA_INT));
-        setStretchBltMode = linker.downcallHandle(gdi32.find("SetStretchBltMode").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-        deleteObject = linker.downcallHandle(gdi32.find("DeleteObject").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-        deleteDC = linker.downcallHandle(gdi32.find("DeleteDC").orElseThrow(),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MethodHandle getDC = CauNoiNativeFfm.downcallFrom(user32, "GetDC",
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+        releaseDC = CauNoiNativeFfm.downcallFrom(user32, "ReleaseDC",
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+        MethodHandle createCompatibleDC = CauNoiNativeFfm.downcallFrom(gdi32, "CreateCompatibleDC",
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+        createDIBSection = CauNoiNativeFfm.downcallFrom(gdi32, "CreateDIBSection",
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS,
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT);
+        selectObject = CauNoiNativeFfm.downcallFrom(gdi32, "SelectObject",
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+        bitBlt = CauNoiNativeFfm.downcallFrom(gdi32, "BitBlt",
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT,
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS,
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT);
+        stretchBlt = CauNoiNativeFfm.downcallFrom(gdi32, "StretchBlt",
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT,
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS,
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT,
+                CauNoiNativeFfm.JAVA_INT);
+        setStretchBltMode = CauNoiNativeFfm.downcallFrom(gdi32, "SetStretchBltMode",
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.JAVA_INT);
+        deleteObject = CauNoiNativeFfm.downcallFrom(gdi32, "DeleteObject",
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS);
+        deleteDC = CauNoiNativeFfm.downcallFrom(gdi32, "DeleteDC",
+                CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS);
 
-        screenDC = (MemorySegment) getDC.invokeExact(MemorySegment.NULL);
-        if (screenDC.address() == 0L) {
+        screenDC = getDC.invoke(CauNoiNativeFfm.NULL_SEGMENT);
+        if (CauNoiNativeFfm.isNull(screenDC)) {
             throw new IllegalStateException("GetDC(NULL) returned NULL");
         }
-        memDC = (MemorySegment) createCompatibleDC.invokeExact(screenDC);
-        if (memDC.address() == 0L) {
+        memDC = createCompatibleDC.invoke(screenDC);
+        if (CauNoiNativeFfm.isNull(memDC)) {
             throw new IllegalStateException("CreateCompatibleDC returned NULL");
         }
-        int ignoredMode = (int) setStretchBltMode.invokeExact(memDC, 3);
+        Object ignored = setStretchBltMode.invoke(memDC, 3);
         gdiInitialized = true;
     }
 
@@ -659,28 +622,27 @@ public final class BoChupManHinhNhanh {
     }
 
     private void ensureDibBuffer(int width, int height) throws Throwable {
-        if (width == bufW && height == bufH && hBmp.address() != 0L && reusableImage != null) {
+        if (width == bufW && height == bufH && !CauNoiNativeFfm.isNull(hBmp) && reusableImage != null) {
             return;
         }
         releaseBitmap();
 
-        MemorySegment bmi = gdiArena.allocate(40);
-        bmi.set(ValueLayout.JAVA_INT, 0, 40);
-        bmi.set(ValueLayout.JAVA_INT, 4, width);
-        bmi.set(ValueLayout.JAVA_INT, 8, -height);
-        bmi.set(ValueLayout.JAVA_SHORT, 12, (short) 1);
-        bmi.set(ValueLayout.JAVA_SHORT, 14, (short) 32);
-        bmi.set(ValueLayout.JAVA_INT, 16, BI_RGB);
+        Object bmi = CauNoiNativeFfm.allocate(gdiArena, 40);
+        CauNoiNativeFfm.setInt(bmi, 0, 40);
+        CauNoiNativeFfm.setInt(bmi, 4, width);
+        CauNoiNativeFfm.setInt(bmi, 8, -height);
+        CauNoiNativeFfm.setShort(bmi, 12, (short) 1);
+        CauNoiNativeFfm.setShort(bmi, 14, (short) 32);
+        CauNoiNativeFfm.setInt(bmi, 16, BI_RGB);
 
-        MemorySegment ppBits = gdiArena.allocate(ValueLayout.ADDRESS);
-        MemorySegment bmp = (MemorySegment) createDIBSection.invokeExact(
-                memDC, bmi, DIB_RGB_COLORS, ppBits, MemorySegment.NULL, 0);
-        if (bmp.address() == 0L) {
+        Object ppBits = CauNoiNativeFfm.allocateLayout(gdiArena, CauNoiNativeFfm.ADDRESS);
+        Object bmp = createDIBSection.invoke(memDC, bmi, DIB_RGB_COLORS, ppBits, CauNoiNativeFfm.NULL_SEGMENT, 0);
+        if (CauNoiNativeFfm.isNull(bmp)) {
             throw new IllegalStateException("CreateDIBSection returned NULL");
         }
         hBmp = bmp;
-        oldBmp = (MemorySegment) selectObject.invokeExact(memDC, hBmp);
-        dibBits = ppBits.get(ValueLayout.ADDRESS, 0).reinterpret((long) width * height * 4L);
+        oldBmp = selectObject.invoke(memDC, hBmp);
+        dibBits = CauNoiNativeFfm.reinterpret(CauNoiNativeFfm.getAddress(ppBits, 0), (long) width * height * 4L);
 
         ensureReusableImage(width, height);
     }
@@ -704,45 +666,46 @@ public final class BoChupManHinhNhanh {
         }
     }
 
-    private MemorySegment vfn(MemorySegment comObj, int index) {
-        MemorySegment vtbl = comObj.reinterpret(8).get(ValueLayout.ADDRESS, 0).reinterpret((index + 1L) * 8L);
-        return vtbl.get(ValueLayout.ADDRESS, index * 8L);
+    private Object vfn(Object comObj, int index) throws Throwable {
+        Object vtblPtr = CauNoiNativeFfm.getAddress(CauNoiNativeFfm.reinterpret(comObj, 8L), 0L);
+        Object vtbl = CauNoiNativeFfm.reinterpret(vtblPtr, (index + 1L) * 8L);
+        return CauNoiNativeFfm.getAddress(vtbl, index * 8L);
     }
 
-    private int queryInterface(MemorySegment obj, MemorySegment iid, MemorySegment ppOut) throws Throwable {
-        MethodHandle mh = linker.downcallHandle(vfn(obj, 0),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT,
-                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-        return (int) mh.invokeExact(obj, iid, ppOut);
+    private int queryInterface(Object obj, Object iid, Object ppOut) throws Throwable {
+        MethodHandle mh = CauNoiNativeFfm.downcall(vfn(obj, 0),
+                CauNoiNativeFfm.JAVA_INT,
+                CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS, CauNoiNativeFfm.ADDRESS);
+        return (int) mh.invoke(obj, iid, ppOut);
     }
 
-    private void releaseCom(MemorySegment obj) {
-        if (obj == null || obj.address() == 0L) {
+    private void releaseCom(Object obj) {
+        if (CauNoiNativeFfm.isNull(obj)) {
             return;
         }
         try {
-            MethodHandle mh = linker.downcallHandle(vfn(obj, 2),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-            int ignored = (int) mh.invokeExact(obj);
+            MethodHandle mh = CauNoiNativeFfm.downcall(vfn(obj, 2),
+                    CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.ADDRESS);
+            Object ignored = mh.invoke(obj);
         } catch (Throwable ignored) {
         }
     }
 
-    private static MemorySegment makeGuid(
-            Arena arena, int d1, short d2, short d3,
-            int b0, int b1, int b2, int b3, int b4, int b5, int b6, int b7) {
-        MemorySegment g = arena.allocate(16);
-        g.set(ValueLayout.JAVA_INT, 0, d1);
-        g.set(ValueLayout.JAVA_SHORT, 4, d2);
-        g.set(ValueLayout.JAVA_SHORT, 6, d3);
-        g.set(ValueLayout.JAVA_BYTE, 8, (byte) b0);
-        g.set(ValueLayout.JAVA_BYTE, 9, (byte) b1);
-        g.set(ValueLayout.JAVA_BYTE, 10, (byte) b2);
-        g.set(ValueLayout.JAVA_BYTE, 11, (byte) b3);
-        g.set(ValueLayout.JAVA_BYTE, 12, (byte) b4);
-        g.set(ValueLayout.JAVA_BYTE, 13, (byte) b5);
-        g.set(ValueLayout.JAVA_BYTE, 14, (byte) b6);
-        g.set(ValueLayout.JAVA_BYTE, 15, (byte) b7);
+    private static Object makeGuid(
+            Object arena, int d1, short d2, short d3,
+            int b0, int b1, int b2, int b3, int b4, int b5, int b6, int b7) throws Throwable {
+        Object g = CauNoiNativeFfm.allocate(arena, 16);
+        CauNoiNativeFfm.setInt(g, 0, d1);
+        CauNoiNativeFfm.setShort(g, 4, d2);
+        CauNoiNativeFfm.setShort(g, 6, d3);
+        CauNoiNativeFfm.setByte(g, 8, (byte) b0);
+        CauNoiNativeFfm.setByte(g, 9, (byte) b1);
+        CauNoiNativeFfm.setByte(g, 10, (byte) b2);
+        CauNoiNativeFfm.setByte(g, 11, (byte) b3);
+        CauNoiNativeFfm.setByte(g, 12, (byte) b4);
+        CauNoiNativeFfm.setByte(g, 13, (byte) b5);
+        CauNoiNativeFfm.setByte(g, 14, (byte) b6);
+        CauNoiNativeFfm.setByte(g, 15, (byte) b7);
         return g;
     }
 
@@ -757,43 +720,37 @@ public final class BoChupManHinhNhanh {
         dxgiResQueryInterface = null;
         dxgiResRelease = null;
         releaseCom(dxgiStaging);
-        dxgiStaging = MemorySegment.NULL;
+        dxgiStaging = null;
         releaseCom(dxgiDupl);
-        dxgiDupl = MemorySegment.NULL;
+        dxgiDupl = null;
         releaseCom(d3dContext);
-        d3dContext = MemorySegment.NULL;
+        d3dContext = null;
         releaseCom(d3dDevice);
-        d3dDevice = MemorySegment.NULL;
-        if (dxgiArena != null) {
-            try {
-                dxgiArena.close();
-            } catch (Throwable ignored) {
-            }
-            dxgiArena = null;
-        }
-        dxgiIidTex2d = MemorySegment.NULL;
-        dxgiFrameInfo = MemorySegment.NULL;
-        dxgiMapped = MemorySegment.NULL;
-        dxgiOutPtr = MemorySegment.NULL;
-        dxgiTexPtr = MemorySegment.NULL;
+        d3dDevice = null;
+        CauNoiNativeFfm.closeArena(dxgiArena);
+        dxgiArena = null;
+        dxgiIidTex2d = null;
+        dxgiFrameInfo = null;
+        dxgiMapped = null;
+        dxgiOutPtr = null;
+        dxgiTexPtr = null;
         dxgiNativePixels = null;
         dxgiCleanScaledPixels = null;
-        dxgiOutputIndex = -1;
     }
 
     private void releaseBitmap() {
         try {
-            if (oldBmp.address() != 0L && memDC.address() != 0L && selectObject != null) {
-                MemorySegment ignored = (MemorySegment) selectObject.invokeExact(memDC, oldBmp);
-                oldBmp = MemorySegment.NULL;
+            if (!CauNoiNativeFfm.isNull(oldBmp) && !CauNoiNativeFfm.isNull(memDC) && selectObject != null) {
+                Object ignored = selectObject.invoke(memDC, oldBmp);
+                oldBmp = null;
             }
-            if (hBmp.address() != 0L && deleteObject != null) {
-                int ignored = (int) deleteObject.invokeExact(hBmp);
-                hBmp = MemorySegment.NULL;
+            if (!CauNoiNativeFfm.isNull(hBmp) && deleteObject != null) {
+                Object ignored = deleteObject.invoke(hBmp);
+                hBmp = null;
             }
         } catch (Throwable ignored) {
         }
-        dibBits = MemorySegment.NULL;
+        dibBits = null;
         bufW = -1;
         bufH = -1;
         reusableImage = null;
@@ -803,23 +760,18 @@ public final class BoChupManHinhNhanh {
     private void releaseGdi() {
         releaseBitmap();
         try {
-            if (memDC.address() != 0L && deleteDC != null) {
-                int ignored = (int) deleteDC.invokeExact(memDC);
-                memDC = MemorySegment.NULL;
+            if (!CauNoiNativeFfm.isNull(memDC) && deleteDC != null) {
+                Object ignored = deleteDC.invoke(memDC);
+                memDC = null;
             }
-            if (screenDC.address() != 0L && releaseDC != null) {
-                int ignored = (int) releaseDC.invokeExact(MemorySegment.NULL, screenDC);
-                screenDC = MemorySegment.NULL;
+            if (!CauNoiNativeFfm.isNull(screenDC) && releaseDC != null) {
+                Object ignored = releaseDC.invoke(CauNoiNativeFfm.NULL_SEGMENT, screenDC);
+                screenDC = null;
             }
         } catch (Throwable ignored) {
         }
-        if (gdiArena != null) {
-            try {
-                gdiArena.close();
-            } catch (Throwable ignored) {
-            }
-            gdiArena = null;
-        }
+        CauNoiNativeFfm.closeArena(gdiArena);
+        gdiArena = null;
         gdiInitialized = false;
     }
 

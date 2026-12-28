@@ -208,7 +208,9 @@ public final class QuanLyCsdlSql {
             return true;
         } catch (SQLException ex) {
             this.online = false;
-            this.lastStatusMessage = "Không thể kết nối SQL Server: " + ex.getMessage();
+            String warn = config.getLoadWarning();
+            this.lastStatusMessage = "Không thể kết nối SQL Server: " + ex.getMessage()
+                    + (warn != null && !warn.isEmpty() ? " (" + warn + ")" : "");
             return false;
         }
     }

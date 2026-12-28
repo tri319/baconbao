@@ -21,11 +21,7 @@ import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
-import java.lang.foreign.SymbolLookup;
-import java.lang.foreign.ValueLayout;
+import com.dieukhientuxa.tienich.CauNoiNativeFfm;
 import java.lang.invoke.MethodHandle;
 import java.net.Socket;
 import java.net.URI;
@@ -677,40 +673,32 @@ public final class BoQuanLyWebRtc {
 
     private static final class Timer1MsGuard implements AutoCloseable {
         private static final Timer1MsGuard NOOP = new Timer1MsGuard(null, null);
-        private final Arena arena;
+        private final Object arena;
         private final MethodHandle endPeriod;
 
-        private Timer1MsGuard(Arena arena, MethodHandle endPeriod) {
+        private Timer1MsGuard(Object arena, MethodHandle endPeriod) {
             this.arena = arena;
             this.endPeriod = endPeriod;
         }
 
         static Timer1MsGuard acquire() {
-            if (!WINDOWS) {
+            if (!WINDOWS || !CauNoiNativeFfm.isAvailable()) {
                 return NOOP;
             }
-            Arena a = null;
+            Object a = null;
             try {
-                a = Arena.ofShared();
-                Linker linker = Linker.nativeLinker();
-                SymbolLookup winmm = SymbolLookup.libraryLookup("winmm", a);
-                MethodHandle begin = linker.downcallHandle(
-                        winmm.find("timeBeginPeriod").orElseThrow(),
-                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                MethodHandle end = linker.downcallHandle(
-                        winmm.find("timeEndPeriod").orElseThrow(),
-                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                if ((int) begin.invokeExact(1) == 0) {
+                a = CauNoiNativeFfm.openSharedArena();
+                Object winmm = CauNoiNativeFfm.loadLibrary("winmm", a);
+                MethodHandle begin = CauNoiNativeFfm.downcallFrom(
+                        winmm, "timeBeginPeriod", CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT);
+                MethodHandle end = CauNoiNativeFfm.downcallFrom(
+                        winmm, "timeEndPeriod", CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT);
+                if ((int) begin.invoke(1) == 0) {
                     return new Timer1MsGuard(a, end);
                 }
-                a.close();
+                CauNoiNativeFfm.closeArena(a);
             } catch (Throwable ignored) {
-                if (a != null) {
-                    try {
-                        a.close();
-                    } catch (Throwable ignored2) {
-                    }
-                }
+                CauNoiNativeFfm.closeArena(a);
             }
             return NOOP;
         }
@@ -719,16 +707,11 @@ public final class BoQuanLyWebRtc {
         public void close() {
             if (endPeriod != null) {
                 try {
-                    int ignored = (int) endPeriod.invokeExact(1);
+                    Object ignored = endPeriod.invoke(1);
                 } catch (Throwable ignored) {
                 }
             }
-            if (arena != null) {
-                try {
-                    arena.close();
-                } catch (Throwable ignored) {
-                }
-            }
+            CauNoiNativeFfm.closeArena(arena);
         }
     }
 }
