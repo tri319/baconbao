@@ -7,6 +7,9 @@ netpulse_audit.csv
 benchmark_*.csv
 *.log
 
+# Local secret overrides (do not commit machine-specific DPAPI blobs)
+*.local.properties
+
 # NetBeans / IDE local metadata
 nbproject/private/
 .idea/
@@ -17,5 +20,12 @@ nbproject/private/
 .DS_Store
 Thumbs.db
 
-# External large FFmpeg binary (>100MB GitHub limit; auto-detected via PATH / WinGet)
+# External large FFmpeg binaries (>100 MB GitHub limit)
+# Run Cai_Dat_FFmpeg.bat (or sidecar-webrtc/cai_dat_ffmpeg.ps1) to install on demand.
 sidecar-webrtc/ffmpeg.exe
+sidecar-webrtc/ffprobe.exe
+sidecar-webrtc/ffplay.exe
+sidecar-webrtc/*.zip
+sidecar-webrtc/*.7z
+sidecar-webrtc/*.gz
+sidecar-webrtc/*.part*

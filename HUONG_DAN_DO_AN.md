@@ -71,3 +71,15 @@ Tệp chuyển đổi giữ nguyên dữ liệu từ bản cũ (nếu có): `sql
    - Khi đang có 1 thiết bị điều khiển, mọi thiết bị thứ 2 cố tình truy cập sẽ tự động bị chặn để tránh xung đột chuột/phím.
 3. **Xem dữ liệu lưu tự động trong SQL Server 3NF:**
    - Toàn bộ thiết bị, phiên điều khiển (PC & Điện thoại), tin nhắn, lịch sử truyền tệp, tài khoản đăng nhập, danh bạ online và dữ liệu AI (cảnh báo bất thường, phụ đề/tóm tắt) được lưu ngầm tự động vào cơ sở dữ liệu **SQL Server (`DieuKhienTuXaDB`)** để kiểm tra trực tiếp trong **SQL Server Management Studio (SSMS)** qua 12 bảng tiếng Việt chuẩn 3NF và 3 View (`dbo.vw_LichSuPhien3NF`, `dbo.vw_DanhBaOnlineChiTiet`, `dbo.vw_CanhBaoBaoMatMoiNhat`).
+
+---
+
+## 4. Tổ chức Mã nguồn & Cài đặt FFmpeg (Dưới giới hạn 100 MB của GitHub)
+
+Để kho mã nguồn GitHub luôn gọn nhẹ và **không có tệp nào vượt 100 MB** (tệp nhị phân lớn nhất trong repo là `sidecar-webrtc/dieukhientuxa-webrtc.exe` ≈ 10.22 MB):
+- **Đã loại trừ trong `.gitignore`:**
+  - `target/` — sản phẩm biên dịch (tự tạo lại khi chạy `Chay_Ung_Dung.bat` hoặc `mvn package`).
+  - `sidecar-webrtc/ffmpeg.exe` (và `ffprobe.exe`, `ffplay.exe`, `*.zip`, `*.7z`, `*.gz`, `*.part*`) — FFmpeg đầy đủ nặng ~220 MB.
+- **Cài đặt FFmpeg trên máy mới (tùy chọn cho WebRTC H.264 phần cứng):**
+  - Chạy `Cai_Dat_FFmpeg.bat` (gọi `sidecar-webrtc/cai_dat_ffmpeg.ps1`). Script tự kiểm tra FFmpeg sẵn có trên máy, nếu thiếu sẽ cài qua **WinGet (`Gyan.FFmpeg`)** hoặc tải bản chính thức **FFmpeg Essentials** từ `gyan.dev` và giải nén `ffmpeg.exe` vào `sidecar-webrtc/`.
+  - `sidecar-webrtc/main.go` tự nhận diện FFmpeg từ `DKTX_FFMPEG_PATH`, `sidecar-webrtc/ffmpeg.exe`, `PATH`, hoặc thư mục cài đặt WinGet. Nếu chưa cài FFmpeg, ứng dụng vẫn hoạt động bình thường với luồng **WebSocket 8x6 Dirty-Tile JPEG**.
