@@ -76,12 +76,23 @@ public final class BoPhatHienBatThuongAi {
     }
 
     private static final class EwmaTracker {
+        private final double minStd;
         private int count = 0;
         private double mean = 0.0;
         private double variance = 0.0;
         private static final double ALPHA = 0.15;
 
-        double updateAndZScore(double value) {
+        EwmaTracker(double minStd) {
+            this.minStd = minStd;
+        }
+
+        synchronized void reset() {
+            count = 0;
+            mean = 0.0;
+            variance = 0.0;
+        }
+
+        synchronized double updateAndZScore(double value) {
             count++;
             if (count == 1) {
                 mean = value;
@@ -89,19 +100,31 @@ public final class BoPhatHienBatThuongAi {
                 return 0.0;
             }
             double diff = value - mean;
-            double std = Math.sqrt(Math.max(variance, 1e-6));
+            double std = Math.max(minStd, Math.sqrt(Math.max(variance, 0.0)));
             double z = (count >= 10) ? (diff / std) : 0.0;
-            mean = mean + ALPHA * diff;
-            variance = (1.0 - ALPHA) * (variance + ALPHA * diff * diff);
+            // Không để các mẫu đột biến cực lớn làm nhiễu nền bình thường
+            if (count < 10 || Math.abs(z) < 4.0) {
+                mean = mean + ALPHA * diff;
+                variance = (1.0 - ALPHA) * (variance + ALPHA * diff * diff);
+            }
             return z;
         }
 
-        int getCount() {
+        synchronized int getCount() {
             return count;
         }
 
-        double getMean() {
+        synchronized double getMean() {
             return mean;
+        }
+    }
+
+    private static final class AlertSlot {
+        volatile AnomalyAlert alert;
+        volatile boolean pendingDbResolve;
+
+        AlertSlot(AnomalyAlert alert) {
+            this.alert = alert;
         }
     }
 
@@ -112,13 +135,14 @@ public final class BoPhatHienBatThuongAi {
         return t;
     });
 
-    private final List<AnomalyAlert> alerts = new ArrayList<>();
+    private final List<AlertSlot> slots = new ArrayList<>();
     private final Map<String, Integer> failedPinByPeer = new ConcurrentHashMap<>();
     private final Map<String, Long> lastAlertTimestamp = new ConcurrentHashMap<>();
     private final Set<String> knownIps = ConcurrentHashMap.newKeySet();
 
-    private final EwmaTracker rttTracker = new EwmaTracker();
-    private final EwmaTracker kbpsTracker = new EwmaTracker();
+    private final EwmaTracker rttTracker = new EwmaTracker(15.0);
+    private final EwmaTracker kbpsTracker = new EwmaTracker(150.0);
+    private volatile String lastTelemetryPeer = "";
 
     private volatile int currentRiskScore = 0;
     private volatile boolean autoProtectViewOnly = true;
@@ -148,7 +172,7 @@ public final class BoPhatHienBatThuongAi {
         this.autoProtectViewOnly = enabled;
     }
 
-    public int getCurrentRiskScore() {
+    public synchronized int getCurrentRiskScore() {
         decayRiskScoreIfNeeded();
         return currentRiskScore;
     }
@@ -166,13 +190,17 @@ public final class BoPhatHienBatThuongAi {
     }
 
     public synchronized List<AnomalyAlert> snapshotAlerts() {
-        return new ArrayList<>(alerts);
+        List<AnomalyAlert> out = new ArrayList<>(slots.size());
+        for (AlertSlot s : slots) {
+            out.add(s.alert);
+        }
+        return out;
     }
 
     public synchronized int countUnresolved() {
         int count = 0;
-        for (AnomalyAlert a : alerts) {
-            if (!a.resolved()) {
+        for (AlertSlot s : slots) {
+            if (!s.alert.resolved()) {
                 count++;
             }
         }
@@ -186,38 +214,120 @@ public final class BoPhatHienBatThuongAi {
     }
 
     public synchronized void replaceWithDbAlerts(List<AnomalyAlertRow> rows) {
-        alerts.clear();
-        int maxActive = 0;
+        // Giữ lại các cảnh báo chỉ nằm trong bộ nhớ (kết quả Quét lịch sử SQL hoặc đang ghi DB)
+        List<AlertSlot> memOnly = new ArrayList<>();
+        Set<String> dbKeys = new java.util.HashSet<>();
+        for (AnomalyAlertRow r : rows) {
+            dbKeys.add(r.alertType() + "|" + r.source() + "|" + r.description());
+        }
+        for (AlertSlot s : slots) {
+            AnomalyAlert a = s.alert;
+            if (a.dbAlertId() <= 0 && !dbKeys.contains(a.alertType() + "|" + a.source() + "|" + a.description())) {
+                memOnly.add(s);
+            }
+        }
+
+        slots.clear();
+        slots.addAll(memOnly);
         for (AnomalyAlertRow r : rows) {
             Severity sev = Severity.fromCode(r.severity());
             String t = r.createdAt().length() >= 19 ? r.createdAt().substring(11, 19) : r.createdAt();
-            alerts.add(new AnomalyAlert(
+            slots.add(new AlertSlot(new AnomalyAlert(
                     r.alertId(), t, r.alertType(), sev, r.riskScore(),
                     r.source(), r.description(), r.autoAction(), r.resolved()
-            ));
-            if (!r.resolved() && r.riskScore() > maxActive) {
-                maxActive = r.riskScore();
-            }
+            )));
         }
-        if (maxActive > currentRiskScore) {
-            currentRiskScore = Math.min(100, maxActive);
+        while (slots.size() > MAX_MEMORY_ALERTS) {
+            slots.remove(slots.size() - 1);
+        }
+        recomputeActiveRiskScoreLocked();
+        lastDecayMs = System.currentTimeMillis();
+    }
+
+    /**
+     * Đánh dấu đã xử lý cả trong bộ nhớ lẫn đồng bộ SQL Server (an toàn ngay cả khi bản ghi SQL vừa chèn bất đồng bộ).
+     */
+    public void markResolved(AnomalyAlert target) {
+        if (target == null) {
+            return;
+        }
+        long dbIdToPersist = -1L;
+        synchronized (this) {
+            AlertSlot matched = findMatchingSlotLocked(target);
+            if (matched != null) {
+                AnomalyAlert cur = matched.alert;
+                matched.alert = new AnomalyAlert(
+                        cur.dbAlertId(), cur.time(), cur.alertType(), cur.severity(), cur.riskScore(),
+                        cur.source(), cur.description(), cur.autoAction(), true
+                );
+                if (cur.dbAlertId() > 0) {
+                    dbIdToPersist = cur.dbAlertId();
+                } else {
+                    matched.pendingDbResolve = true;
+                }
+            } else if (target.dbAlertId() > 0) {
+                dbIdToPersist = target.dbAlertId();
+            }
+            recomputeActiveRiskScoreLocked();
+        }
+        if (dbIdToPersist > 0 && dbManager != null && dbManager.isOnline()) {
+            final long idFinal = dbIdToPersist;
+            submitWorker(() -> dbManager.markAnomalyAlertResolved(idFinal, true));
         }
     }
 
+    public void markResolvedLocal(AnomalyAlert target) {
+        markResolved(target);
+    }
+
     public synchronized void markResolvedLocal(long dbAlertId, int listIndex) {
-        for (int i = 0; i < alerts.size(); i++) {
-            AnomalyAlert a = alerts.get(i);
+        for (int i = 0; i < slots.size(); i++) {
+            AnomalyAlert a = slots.get(i).alert;
             if ((dbAlertId > 0 && a.dbAlertId() == dbAlertId) || (dbAlertId <= 0 && i == listIndex)) {
-                alerts.set(i, new AnomalyAlert(
+                slots.get(i).alert = new AnomalyAlert(
                         a.dbAlertId(), a.time(), a.alertType(), a.severity(), a.riskScore(),
                         a.source(), a.description(), a.autoAction(), true
-                ));
+                );
+                if (a.dbAlertId() <= 0) {
+                    slots.get(i).pendingDbResolve = true;
+                }
                 break;
             }
         }
-        if (countUnresolved() == 0) {
-            currentRiskScore = 0;
+        recomputeActiveRiskScoreLocked();
+    }
+
+    private AlertSlot findMatchingSlotLocked(AnomalyAlert target) {
+        for (AlertSlot s : slots) {
+            AnomalyAlert a = s.alert;
+            if (target.dbAlertId() > 0 && a.dbAlertId() == target.dbAlertId()) {
+                return s;
+            }
+            if (a.equals(target)) {
+                return s;
+            }
         }
+        // Fallback khớp theo nội dung nếu dbAlertId đã được cập nhật bất đồng bộ sau khi bảng UI render
+        for (AlertSlot s : slots) {
+            AnomalyAlert a = s.alert;
+            if (a.time().equals(target.time())
+                    && a.alertType().equals(target.alertType())
+                    && a.source().equals(target.source())
+                    && a.description().equals(target.description())) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private void recomputeActiveRiskScoreLocked() {
+        int maxActive = 0;
+        for (AlertSlot s : slots) {
+            if (!s.alert.resolved() && s.alert.riskScore() > maxActive) {
+                maxActive = s.alert.riskScore();
+            }
+        }
+        currentRiskScore = Math.min(100, maxActive);
     }
 
     /**
@@ -232,30 +342,35 @@ public final class BoPhatHienBatThuongAi {
         String msg = entry.message() == null ? "" : entry.message().trim();
         String lowerCat = cat.toLowerCase(Locale.ROOT);
         String lowerMsg = msg.toLowerCase(Locale.ROOT);
+        String ipKey = extractIp(peer);
+        String normalizedPeerKey = ipKey.isEmpty() ? peer : ipKey;
 
-        // 1. Dò mã PIN / bị tạm khóa
-        if ("auth_fail".equals(lowerCat) || lowerCat.contains("từ chối đt") || lowerMsg.contains("sai mã pin")) {
-            int fails = failedPinByPeer.merge(peer, 1, Integer::sum);
-            boolean locked = lowerMsg.contains("tạm khóa") || fails >= 5;
+        // 1. Dò mã PIN / bị tạm khóa hoặc tạm chặn
+        if ("auth_fail".equals(lowerCat)
+                || lowerCat.contains("từ chối đt")
+                || lowerMsg.contains("sai mã pin")
+                || lowerMsg.contains("tạm chặn")) {
+            int fails = failedPinByPeer.merge(normalizedPeerKey, 1, Integer::sum);
+            boolean locked = lowerMsg.contains("tạm khóa") || lowerMsg.contains("tạm chặn") || fails >= 5;
             if (locked) {
                 return emitAlert(
-                        "DO_MA_PIN", Severity.NGHIEM_TRONG, 95, peer,
-                        "Phát hiện dấu hiệu dò mã PIN từ " + peer + " (" + fails + " lần sai). " + msg,
+                        "DO_MA_PIN", Severity.NGHIEM_TRONG, 95, normalizedPeerKey,
+                        "Phát hiện dấu hiệu dò mã PIN từ " + normalizedPeerKey + " (" + fails + " lần sai). " + msg,
                         autoProtectViewOnly ? "Đã tạm khóa IP & kích hoạt bảo vệ" : "Khuyến nghị đổi mã PIN ngay",
                         true
                 );
             }
             if (fails >= 3) {
                 return emitAlert(
-                        "DO_MA_PIN", Severity.CAO, Math.min(90, 65 + fails * 5), peer,
-                        "Địa chỉ " + peer + " đã nhập sai mã PIN " + fails + " lần liên tiếp.",
+                        "DO_MA_PIN", Severity.CAO, Math.min(84, 65 + fails * 4), normalizedPeerKey,
+                        "Địa chỉ " + normalizedPeerKey + " đã nhập sai mã PIN " + fails + " lần liên tiếp.",
                         "Theo dõi chặt chẽ / chuẩn bị đổi PIN",
                         false
                 );
             }
             return emitAlert(
-                    "SAI_MA_PIN", Severity.TRUNG_BINH, 45, peer,
-                    "Kết nối bị từ chối do sai mã PIN từ " + peer + " (lần " + fails + ").",
+                    "SAI_MA_PIN", Severity.TRUNG_BINH, 45, normalizedPeerKey,
+                    "Kết nối bị từ chối do sai mã PIN từ " + normalizedPeerKey + " (lần " + fails + ").",
                     "",
                     false
             );
@@ -271,7 +386,7 @@ public final class BoPhatHienBatThuongAi {
                         false
                 );
             }
-            if (lowerMsg.contains("tạm khóa") || lowerMsg.contains("hủy")) {
+            if (lowerMsg.contains("tạm khóa") || lowerMsg.contains("tạm chặn") || lowerMsg.contains("hủy")) {
                 return emitAlert(
                         "KHOA_TAI_KHOAN", Severity.CAO, 80, peer,
                         msg,
@@ -291,15 +406,14 @@ public final class BoPhatHienBatThuongAi {
             );
         }
 
-        // 4. Kết nối mới từ IP lạ & kết nối ngoài giờ hành chính (22:00 - 06:00)
-        if (lowerCat.equals("kết nối") || lowerCat.equals("đã kết nối")) {
-            failedPinByPeer.remove(peer);
-            String ip = extractIp(peer);
-            if (!ip.isEmpty() && !knownIps.contains(ip)) {
-                knownIps.add(ip);
+        // 4. Kết nối mới từ IP lạ & kết nối ngoài giờ hành chính (22:00 - 06:00) — áp dụng cả PC và Điện thoại
+        if (lowerCat.equals("kết nối") || lowerCat.equals("đã kết nối") || lowerCat.equals("điện thoại kết nối")) {
+            failedPinByPeer.remove(normalizedPeerKey);
+            if (!ipKey.isEmpty() && !knownIps.contains(ipKey)) {
+                knownIps.add(ipKey);
                 emitAlert(
-                        "IP_LA", Severity.TRUNG_BINH, 50, ip,
-                        "Phát hiện kết nối từ địa chỉ IP mới chưa từng ghi nhận: " + ip + " (" + peer + ").",
+                        "IP_LA", Severity.TRUNG_BINH, 50, ipKey,
+                        "Phát hiện kết nối từ địa chỉ IP mới chưa từng ghi nhận: " + ipKey + " (" + peer + ").",
                         "Xác nhận thiết bị hợp lệ",
                         false
                 );
@@ -349,36 +463,44 @@ public final class BoPhatHienBatThuongAi {
         if (stats == null || stats.fps() <= 0.1) {
             return null;
         }
+        String safePeer = (peer == null || peer.isBlank()) ? "Mạng phiên" : peer.trim();
+        if (!safePeer.equals(this.lastTelemetryPeer)) {
+            this.lastTelemetryPeer = safePeer;
+            rttTracker.reset();
+            kbpsTracker.reset();
+        }
         double rtt = stats.rttMs();
         double kbps = stats.throughputKbps();
 
         if (rtt > 0.0) {
+            double baselineRtt = rttTracker.getMean();
             double zRtt = rttTracker.updateAndZScore(rtt);
-            if (rttTracker.getCount() >= 10 && zRtt >= 3.0 && rtt >= 180.0) {
+            if (rttTracker.getCount() >= 10 && zRtt >= 3.0 && rtt >= 180.0 && rtt >= baselineRtt * 1.6) {
                 return emitAlert(
                         "BIEN_DONG_MANG_RTT",
                         rtt >= 400.0 ? Severity.CAO : Severity.TRUNG_BINH,
                         rtt >= 400.0 ? 70 : 48,
-                        peer == null || peer.isBlank() ? "Mạng phiên" : peer,
+                        safePeer,
                         String.format(Locale.ROOT,
                                 "Độ trễ RTT tăng đột biến: %.0f ms (nền TB: %.0f ms, Z=%.1f). Có thể nghẽn mạng hoặc đường truyền chập chờn.",
-                                rtt, rttTracker.getMean(), zRtt),
-                        "Khuyến nghị giảm chất lượng hình ảnh / FPS",
+                                rtt, baselineRtt, zRtt),
+                        "Khuyến nghị kiểm tra đường truyền mạng hoặc dùng mạng dây/LAN ổn định",
                         false
                 );
             }
         }
         if (kbps > 0.0) {
+            double baselineBw = kbpsTracker.getMean();
             double zBw = kbpsTracker.updateAndZScore(kbps);
-            if (kbpsTracker.getCount() >= 10 && zBw >= 3.5 && kbps >= 2500.0) {
+            if (kbpsTracker.getCount() >= 10 && zBw >= 3.5 && kbps >= 2500.0 && kbps >= baselineBw * 1.6) {
                 return emitAlert(
                         "DOT_BIEN_BANG_THONG",
                         Severity.THAP,
                         35,
-                        peer == null || peer.isBlank() ? "Mạng phiên" : peer,
+                        safePeer,
                         String.format(Locale.ROOT,
                                 "Lưu lượng truyền tải tăng vọt: %.0f KB/s (nền TB: %.0f KB/s, Z=%.1f).",
-                                kbps, kbpsTracker.getMean(), zBw),
+                                kbps, baselineBw, zBw),
                         "Đang giám sát luồng",
                         false
                 );
@@ -392,6 +514,12 @@ public final class BoPhatHienBatThuongAi {
      */
     public int scanHistoricalAuditLines(List<String> tabSeparatedRows) {
         int found = 0;
+        Set<String> existingDescs = new java.util.HashSet<>();
+        synchronized (this) {
+            for (AlertSlot s : slots) {
+                existingDescs.add(s.alert.description());
+            }
+        }
         for (String line : tabSeparatedRows) {
             String[] parts = line.split("\\t", 4);
             if (parts.length < 4) {
@@ -405,10 +533,14 @@ public final class BoPhatHienBatThuongAi {
             String lc = cat.toLowerCase(Locale.ROOT);
             String lm = msg.toLowerCase(Locale.ROOT);
             if (lc.equals("auth_fail") || lm.contains("sai mã pin") || lm.contains("tạm khóa") || lc.contains("lỗi tệp")) {
+                String desc = "[" + timeOnly + "] " + cat + ": " + msg;
+                if (!existingDescs.add(desc)) {
+                    continue;
+                }
                 Severity sev = lm.contains("tạm khóa") ? Severity.CAO : Severity.TRUNG_BINH;
                 int score = sev == Severity.CAO ? 75 : 50;
-                if (emitAlertInternal("QUAT_LICH_SU_BAO_MAT", sev, score, peer,
-                        "[" + timeOnly + "] " + cat + ": " + msg, "Phát hiện khi quét lịch sử SQL", false, false) != null) {
+                if (emitAlertInternal("QUET_LICH_SU_BAO_MAT", sev, score, peer,
+                        desc, "Phát hiện khi quét lịch sử SQL", false, false) != null) {
                     found++;
                 }
             }
@@ -425,10 +557,14 @@ public final class BoPhatHienBatThuongAi {
     private AnomalyAlert emitAlertInternal(
             String type, Severity severity, int score, String source,
             String description, String autoAction, boolean allowProtection, boolean persistToDb) {
-        String cooldownKey = type + "|" + source;
+        // Bao gồm mức độ nghiêm trọng trong khóa cooldown để mức NGHIEM_TRONG không bị chặn bởi cảnh báo CAO trước đó
+        String cooldownKey = type + "|" + severity.name() + "|" + source;
         long now = System.currentTimeMillis();
         Long prev = lastAlertTimestamp.get(cooldownKey);
-        if (persistToDb && prev != null && (now - prev) < RULE_COOLDOWN_MS) {
+        if (persistToDb && severity != Severity.NGHIEM_TRONG && prev != null && (now - prev) < RULE_COOLDOWN_MS) {
+            return null;
+        }
+        if (persistToDb && severity == Severity.NGHIEM_TRONG && prev != null && (now - prev) < 3_000L) {
             return null;
         }
         lastAlertTimestamp.put(cooldownKey, now);
@@ -436,24 +572,27 @@ public final class BoPhatHienBatThuongAi {
         String timeStr = LocalDateTime.now().format(TIME_FMT);
         AnomalyAlert alert = new AnomalyAlert(-1L, timeStr, type, severity, Math.min(100, Math.max(0, score)),
                 source, description, autoAction, false);
+        AlertSlot slot = new AlertSlot(alert);
 
         synchronized (this) {
-            alerts.add(0, alert);
-            while (alerts.size() > MAX_MEMORY_ALERTS) {
-                alerts.remove(alerts.size() - 1);
+            slots.add(0, slot);
+            while (slots.size() > MAX_MEMORY_ALERTS) {
+                slots.remove(slots.size() - 1);
             }
             currentRiskScore = Math.max(currentRiskScore, alert.riskScore());
             lastDecayMs = now;
         }
 
         if (persistToDb && dbManager != null && dbManager.isOnline()) {
-            final AnomalyAlert captured = alert;
-            worker.execute(() -> {
+            submitWorker(() -> {
                 long dbId = dbManager.recordAnomalyAlertSync(
-                        null, captured.alertType(), captured.severity().name(),
-                        captured.riskScore(), captured.source(), captured.description(), captured.autoAction());
+                        null, alert.alertType(), alert.severity().name(),
+                        alert.riskScore(), alert.source(), alert.description(), alert.autoAction());
                 if (dbId > 0) {
-                    updateAlertDbId(captured, dbId);
+                    boolean needResolveInDb = updateSlotDbId(slot, dbId);
+                    if (needResolveInDb) {
+                        dbManager.markAnomalyAlertResolved(dbId, true);
+                    }
                 }
             });
         }
@@ -471,15 +610,22 @@ public final class BoPhatHienBatThuongAi {
         return alert;
     }
 
-    private synchronized void updateAlertDbId(AnomalyAlert target, long dbId) {
-        for (int i = 0; i < alerts.size(); i++) {
-            AnomalyAlert a = alerts.get(i);
-            if (a == target) {
-                alerts.set(i, new AnomalyAlert(
-                        dbId, a.time(), a.alertType(), a.severity(), a.riskScore(),
-                        a.source(), a.description(), a.autoAction(), a.resolved()
-                ));
-                break;
+    private synchronized boolean updateSlotDbId(AlertSlot slot, long dbId) {
+        AnomalyAlert cur = slot.alert;
+        slot.alert = new AnomalyAlert(
+                dbId, cur.time(), cur.alertType(), cur.severity(), cur.riskScore(),
+                cur.source(), cur.description(), cur.autoAction(), cur.resolved()
+        );
+        boolean shouldResolve = slot.pendingDbResolve || cur.resolved();
+        slot.pendingDbResolve = false;
+        return shouldResolve;
+    }
+
+    private void submitWorker(Runnable task) {
+        if (!worker.isShutdown()) {
+            try {
+                worker.execute(task);
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
             }
         }
     }
@@ -505,9 +651,9 @@ public final class BoPhatHienBatThuongAi {
     public List<AnomalyAlert> copyUnresolvedSorted() {
         synchronized (this) {
             List<AnomalyAlert> out = new ArrayList<>();
-            for (AnomalyAlert a : alerts) {
-                if (!a.resolved()) {
-                    out.add(a);
+            for (AlertSlot s : slots) {
+                if (!s.alert.resolved()) {
+                    out.add(s.alert);
                 }
             }
             return Collections.unmodifiableList(out);

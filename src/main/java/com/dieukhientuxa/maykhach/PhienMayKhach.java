@@ -75,17 +75,26 @@ public final class PhienMayKhach {
         void onDisconnected(String reason);
     }
 
+    private static final HttpClient SHARED_TUNNEL_HTTP = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
+
     private final KhoNhatKyHeThong auditLog;
     private final SessionObserver observer;
     private final BoTruyenTepTin.TransferObserver transferObserver;
     private final BoThuManHinh tileReceiver;
     private final BoXuLyDamThoai voiceEngine = new BoXuLyDamThoai(this::sendEncryptedAudioPacket);
     private final AtomicLong receivedAudioFrames = new AtomicLong(0);
+    private final AtomicBoolean connecting = new AtomicBoolean(false);
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final Object writeLock = new Object();
+    private final java.util.concurrent.ConcurrentLinkedQueue<Runnable> priorityControlQueue =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final BlockingQueue<Runnable> controlQueue = new LinkedBlockingQueue<>(512);
     private final AtomicReference<int[]> pendingMouseMove = new AtomicReference<>();
 
+    private volatile long lastInboundActivityNs = 0L;
     private volatile Closeable activeTransport;
     private volatile DataOutputStream outStream;
     private volatile MaHoaPhien sessionCrypto;
@@ -181,6 +190,14 @@ public final class PhienMayKhach {
         sendEncryptedAudioPacket(ulawPacket);
     }
 
+    public void setVoiceSpeechListener(BoXuLyDamThoai.SpeechFrameListener listener) {
+        this.voiceEngine.setSpeechFrameListener(listener);
+    }
+
+    public Object getCanvasLock() {
+        return tileReceiver.getCanvasLock();
+    }
+
     public BufferedImage getSnapshotImage() {
         return tileReceiver.getCanvasSnapshot();
     }
@@ -231,11 +248,18 @@ public final class PhienMayKhach {
     }
 
     public void connectAsync(String hostInput, int tcpPort, String pin, boolean requestViewOnly) {
+        if (connected.get() || !connecting.compareAndSet(false, true)) {
+            return;
+        }
         Thread connectThread = new Thread(() -> {
-            if (isInternetTunnelAddress(hostInput)) {
-                connectViaWebSocketTunnel(hostInput, pin, requestViewOnly);
-            } else {
-                connectViaDirectLanSocket(hostInput, tcpPort, pin, requestViewOnly);
+            try {
+                if (isInternetTunnelAddress(hostInput)) {
+                    connectViaWebSocketTunnel(hostInput, pin, requestViewOnly);
+                } else {
+                    connectViaDirectLanSocket(hostInput, tcpPort, pin, requestViewOnly);
+                }
+            } finally {
+                connecting.set(false);
             }
         }, "DieuKhienTuXa-Client-Connect");
         connectThread.setDaemon(true);
@@ -244,14 +268,11 @@ public final class PhienMayKhach {
 
     private void connectViaWebSocketTunnel(String hostInput, String pin, boolean requestViewOnly) {
         LuongDauVaoHangDoi queueIn = new LuongDauVaoHangDoi();
+        queueIn.setReadTimeoutMs(15_000L);
+        WebSocket openedWs = null;
         try {
             URI wsUri = resolveWebSocketDesktopUri(hostInput);
             String endpointDisplay = wsUri.getHost() + (wsUri.getPort() > 0 ? (":" + wsUri.getPort()) : " (Internet)");
-
-            HttpClient httpClient = HttpClient.newBuilder()
-                    .version(HttpClient.Version.HTTP_1_1)
-                    .connectTimeout(Duration.ofSeconds(10))
-                    .build();
 
             WebSocket.Listener wsListener = new WebSocket.Listener() {
                 private final ByteArrayOutputStream partial = new ByteArrayOutputStream(8192);
@@ -264,7 +285,10 @@ public final class PhienMayKhach {
                     if (last) {
                         byte[] complete = partial.toByteArray();
                         partial.reset();
-                        queueIn.push(complete);
+                        if (!queueIn.push(complete)) {
+                            webSocket.abort();
+                            return null;
+                        }
                     }
                     webSocket.request(1);
                     return null;
@@ -286,7 +310,7 @@ public final class PhienMayKhach {
             Exception lastConnectErr = null;
             for (int attempt = 1; attempt <= 3; attempt++) {
                 try {
-                    ws = httpClient.newWebSocketBuilder()
+                    ws = SHARED_TUNNEL_HTTP.newWebSocketBuilder()
                             .header("X-Pinggy-No-Screen", "1")
                             .connectTimeout(Duration.ofSeconds(10))
                             .buildAsync(wsUri, wsListener)
@@ -302,6 +326,7 @@ public final class PhienMayKhach {
             if (ws == null) {
                 throw lastConnectErr != null ? lastConnectErr : new IOException("WebSocket tunnel unreachable");
             }
+            openedWs = ws;
             final WebSocket activeWs = ws;
 
             OutputStream wsPacketOut = new OutputStream() {
@@ -337,6 +362,10 @@ public final class PhienMayKhach {
                         activeWs.sendClose(WebSocket.NORMAL_CLOSURE, "EXIT");
                     } catch (Exception ignored) {
                     }
+                    try {
+                        activeWs.abort();
+                    } catch (Exception ignored) {
+                    }
                 }
             };
 
@@ -350,6 +379,7 @@ public final class PhienMayKhach {
 
             completeHandshakeAndRunLoop(
                     transportClose,
+                    queueIn,
                     endpointDisplay,
                     wsUri.getHost(),
                     443,
@@ -361,6 +391,12 @@ public final class PhienMayKhach {
             );
         } catch (Exception ex) {
             queueIn.signalEof();
+            if (openedWs != null) {
+                try {
+                    openedWs.abort();
+                } catch (Exception ignored) {
+                }
+            }
             if (!connected.get()) {
                 String msg = "Không thể kết nối xuyên mạng tới " + hostInput + " (" + ex.getMessage() + ")";
                 auditLog.log("Lỗi kết nối", hostInput, msg);
@@ -385,6 +421,7 @@ public final class PhienMayKhach {
 
             completeHandshakeAndRunLoop(
                     sock,
+                    null,
                     hostIp + ":" + tcpPort,
                     hostIp,
                     tcpPort,
@@ -409,6 +446,7 @@ public final class PhienMayKhach {
 
     private void completeHandshakeAndRunLoop(
             Closeable transport,
+            LuongDauVaoHangDoi tunnelQueueIn,
             String endpointLabel,
             String hostIpOrDomain,
             int tcpPort,
@@ -489,6 +527,9 @@ public final class PhienMayKhach {
         if (transport instanceof Socket sock) {
             sock.setSoTimeout(0);
         }
+        if (tunnelQueueIn != null) {
+            tunnelQueueIn.setReadTimeoutMs(0L);
+        }
         this.activeTransport = transport;
         synchronized (writeLock) {
             this.outStream = out;
@@ -505,8 +546,10 @@ public final class PhienMayKhach {
         this.receivedAudioFrames.set(0);
         this.permissionMode = granted;
         this.fileEngine = new BoTruyenTepTin(this::sendFrame, transferObserver);
+        this.priorityControlQueue.clear();
         this.controlQueue.clear();
         this.pendingMouseMove.set(null);
+        this.lastInboundActivityNs = System.nanoTime();
         this.connected.set(true);
         startControlDispatcher();
 
@@ -524,11 +567,26 @@ public final class PhienMayKhach {
         }
 
         if (localUdpPort > 0 && srvUdpPort > 0) {
+            final long[] lastRecoveryReqMs = {0L};
+            tileReceiver.setOnPacketLossDetected(() -> {
+                long now = System.currentTimeMillis();
+                if (connected.get() && (now - lastRecoveryReqMs[0]) >= 1200L) {
+                    lastRecoveryReqMs[0] = now;
+                    // fps = -2: báo nghẽn / rớt gói UDP để Máy chủ tự hạ nhịp & đồng bộ keyframe thay vì xả bão NACK
+                    sendStreamConfig(80, -2, true, true);
+                }
+            });
             Thread punchRetry = new Thread(() -> {
                 try {
                     Thread.sleep(250);
                     if (connected.get()) {
                         tileReceiver.sendUdpReadyPunch(hostIpOrDomain, srvUdpPort);
+                    }
+                    Thread.sleep(1250);
+                    if (connected.get() && tileReceiver.getTotalFramesObserved() == 0L) {
+                        // Tường lửa phía máy khách đang chặn gói UDP chiều về -> tự chuyển luồng sang TCP dự phòng
+                        auditLog.log("Mạng", remoteEndpoint, "UDP chiều về bị chặn, tự chuyển sang luồng hình ảnh TCP dự phòng");
+                        sendStreamConfig(80, -1, true, true);
                     }
                 } catch (InterruptedException ignored) {
                 }
@@ -548,9 +606,19 @@ public final class PhienMayKhach {
         while (connected.get()) {
             try {
                 long sentNs = System.nanoTime();
+                if (this.lastInboundActivityNs > 0L && (sentNs - this.lastInboundActivityNs) > 15_000_000_000L) {
+                    teardownInternal("Mất kết nối mạng (không nhận được phản hồi từ máy chủ)");
+                    break;
+                }
                 sendFrame(LoaiGoiTin.PING, out -> out.writeLong(sentNs));
                 Thread.sleep(1800);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (Exception ex) {
+                if (connected.get()) {
+                    teardownInternal("Mất kết nối mạng: " + ex.getMessage());
+                }
                 break;
             }
         }
@@ -561,6 +629,7 @@ public final class PhienMayKhach {
         try {
             while (connected.get()) {
                 KhungGoiTcp frame = KhungGoiTcp.read(in, this.sessionCrypto);
+                this.lastInboundActivityNs = System.nanoTime();
                 DataInputStream payload = frame.payloadReader();
                 switch (frame.getType()) {
                     case SCREEN_TILE -> {
@@ -620,7 +689,7 @@ public final class PhienMayKhach {
                         }
                     }
                     case CLIPBOARD_TEXT -> {
-                        String text = payload.readUTF();
+                        String text = KhungGoiTcp.readLargeString(payload, 2 * 1024 * 1024);
                         try {
                             Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
                         } catch (Exception ignored) {
@@ -698,9 +767,16 @@ public final class PhienMayKhach {
         Thread dispatcher = new Thread(() -> {
             while (connected.get()) {
                 try {
+                    Runnable prio;
+                    while (connected.get() && (prio = priorityControlQueue.poll()) != null) {
+                        prio.run();
+                    }
                     flushPendingMouseMoveSync();
-                    Runnable task = controlQueue.poll(12, TimeUnit.MILLISECONDS);
+                    Runnable task = controlQueue.poll(8, TimeUnit.MILLISECONDS);
                     if (task != null) {
+                        while (connected.get() && (prio = priorityControlQueue.poll()) != null) {
+                            prio.run();
+                        }
                         flushPendingMouseMoveSync();
                         task.run();
                     }
@@ -721,11 +797,15 @@ public final class PhienMayKhach {
         int[] coords = pendingMouseMove.getAndSet(null);
         if (coords != null && connected.get() && permissionMode.canControlInput()) {
             try {
+                lastMouseMoveSentNs = System.nanoTime();
                 sendFrame(LoaiGoiTin.MOUSE_MOVE, out -> {
                     out.writeInt(coords[0]);
                     out.writeInt(coords[1]);
                 });
-            } catch (IOException ignored) {
+            } catch (IOException ex) {
+                if (connected.get()) {
+                    teardownInternal("Mất kết nối mạng: " + ex.getMessage());
+                }
             }
         }
     }
@@ -737,23 +817,40 @@ public final class PhienMayKhach {
         controlQueue.offer(() -> {
             try {
                 sendFrame(type, writer);
-            } catch (IOException ignored) {
+            } catch (IOException ex) {
+                if (connected.get()) {
+                    teardownInternal("Mất kết nối mạng: " + ex.getMessage());
+                }
             }
         });
+    }
+
+    private void enqueuePriorityControlPacket(LoaiGoiTin type, KhungGoiTcp.PayloadWriter writer) {
+        if (!connected.get()) {
+            return;
+        }
+        priorityControlQueue.offer(() -> {
+            try {
+                sendFrame(type, writer);
+            } catch (IOException ex) {
+                if (connected.get()) {
+                    teardownInternal("Mất kết nối mạng: " + ex.getMessage());
+                }
+            }
+        });
+        if (controlQueue.isEmpty()) {
+            controlQueue.offer(() -> { });
+        }
     }
 
     public void sendMouseMove(int normX, int normY) {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        long now = System.nanoTime();
-        if (now - lastMouseMoveSentNs < 6_000_000L) {
-            return;
-        }
-        lastMouseMoveSentNs = now;
+        // Luôn cập nhật tọa độ mới nhất vào AtomicReference để không bao giờ rơi điểm dừng cuối của chuột
         pendingMouseMove.set(new int[]{normX, normY});
-        // Wake controlQueue.poll immediately if idle so cross-network mouse latency stays minimal
-        if (controlQueue.isEmpty()) {
+        long now = System.nanoTime();
+        if (now - lastMouseMoveSentNs >= 6_000_000L && controlQueue.isEmpty()) {
             controlQueue.offer(() -> { });
         }
     }
@@ -762,7 +859,7 @@ public final class PhienMayKhach {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        enqueueControlPacket(LoaiGoiTin.MOUSE_BUTTON, out -> {
+        enqueuePriorityControlPacket(LoaiGoiTin.MOUSE_BUTTON, out -> {
             out.writeByte(button);
             out.writeBoolean(pressed);
             out.writeInt(normX);
@@ -781,28 +878,39 @@ public final class PhienMayKhach {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        enqueueControlPacket(LoaiGoiTin.KEY_EVENT, out -> {
+        enqueuePriorityControlPacket(LoaiGoiTin.KEY_EVENT, out -> {
             out.writeInt(keyCode);
             out.writeBoolean(pressed);
         });
+    }
+
+    public void sendUnicodeText(String text) {
+        if (!connected.get() || !permissionMode.canControlInput() || text == null || text.isEmpty()) {
+            return;
+        }
+        String safe = text.length() > 256 ? text.substring(0, 256) : text;
+        enqueuePriorityControlPacket(LoaiGoiTin.TEXT_INPUT, out -> out.writeUTF(safe));
     }
 
     public void sendSystemShortcut(byte shortcutId) {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        enqueueControlPacket(LoaiGoiTin.SYSTEM_SHORTCUT, out -> out.writeByte(shortcutId));
+        enqueuePriorityControlPacket(LoaiGoiTin.SYSTEM_SHORTCUT, out -> out.writeByte(shortcutId));
     }
 
     public void cycleRemoteMonitor() {
         if (!connected.get()) {
             return;
         }
-        enqueueControlPacket(LoaiGoiTin.MONITOR_SELECT, out -> out.writeShort(-99));
+        enqueuePriorityControlPacket(LoaiGoiTin.MONITOR_SELECT, out -> out.writeShort(-99));
     }
 
     public void sendAnnotationStroke(int normX1, int normY1, int normX2, int normY2, byte colorId) {
         if (!connected.get()) {
+            return;
+        }
+        if (controlQueue.remainingCapacity() < 64) {
             return;
         }
         enqueueControlPacket(LoaiGoiTin.ANNOTATION_EVENT, out -> {
@@ -819,14 +927,14 @@ public final class PhienMayKhach {
         if (!connected.get()) {
             return;
         }
-        enqueueControlPacket(LoaiGoiTin.ANNOTATION_EVENT, out -> out.writeByte(KhungGoiTcp.ANNOTATION_CLEAR));
+        enqueuePriorityControlPacket(LoaiGoiTin.ANNOTATION_EVENT, out -> out.writeByte(KhungGoiTcp.ANNOTATION_CLEAR));
     }
 
     public void setRemotePrivacyMode(boolean enable) {
         if (!connected.get() || !permissionMode.canControlInput()) {
             return;
         }
-        enqueueControlPacket(LoaiGoiTin.PRIVACY_MODE, out -> out.writeBoolean(enable));
+        enqueuePriorityControlPacket(LoaiGoiTin.PRIVACY_MODE, out -> out.writeBoolean(enable));
     }
 
     public String toggleVoiceCall() {
@@ -835,7 +943,7 @@ public final class PhienMayKhach {
         }
         if (voiceEngine.isCallActive()) {
             voiceEngine.stopCall();
-            enqueueControlPacket(LoaiGoiTin.VOICE_STATE, out -> {
+            enqueuePriorityControlPacket(LoaiGoiTin.VOICE_STATE, out -> {
                 out.writeBoolean(false);
                 out.writeUTF("Người điều khiển đã tắt đàm thoại");
             });
@@ -846,7 +954,7 @@ public final class PhienMayKhach {
             return "Đã tắt đàm thoại giọng nói";
         } else {
             String status = voiceEngine.startCall(true);
-            enqueueControlPacket(LoaiGoiTin.VOICE_STATE, out -> {
+            enqueuePriorityControlPacket(LoaiGoiTin.VOICE_STATE, out -> {
                 out.writeBoolean(true);
                 out.writeUTF(status);
             });
@@ -862,7 +970,7 @@ public final class PhienMayKhach {
         if (!connected.get() || ulawPacket == null || ulawPacket.length == 0) {
             return;
         }
-        if (controlQueue.remainingCapacity() < 48) {
+        if (controlQueue.remainingCapacity() < 64) {
             // Drop real-time voice frame rather than building latency if network temporarily congests
             return;
         }
@@ -876,7 +984,7 @@ public final class PhienMayKhach {
         if (!connected.get()) {
             return;
         }
-        enqueueControlPacket(LoaiGoiTin.STREAM_CONFIG, out -> {
+        enqueuePriorityControlPacket(LoaiGoiTin.STREAM_CONFIG, out -> {
             out.writeInt(qualityPercent);
             out.writeInt(targetFps);
             out.writeBoolean(dirtyOnly);
@@ -888,27 +996,32 @@ public final class PhienMayKhach {
         if (!connected.get() || text == null || text.isBlank()) {
             return;
         }
+        String trimmed = text.trim();
+        String safeText = trimmed.length() > 16_000 ? trimmed.substring(0, 16_000) : trimmed;
         String sender = TienIchMang.getLocalHostName() + " (Điều khiển)";
         long now = System.currentTimeMillis();
-        enqueueControlPacket(LoaiGoiTin.CHAT_MESSAGE, out -> {
+        enqueuePriorityControlPacket(LoaiGoiTin.CHAT_MESSAGE, out -> {
             out.writeUTF(sender);
-            out.writeUTF(text.trim());
+            out.writeUTF(safeText);
             out.writeLong(now);
         });
     }
 
-    public void pushLocalClipboard() {
+    public boolean pushLocalClipboard() {
         if (!connected.get()) {
-            return;
+            return false;
         }
         try {
             Object data = Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
             if (data instanceof String text && !text.isBlank()) {
-                enqueueControlPacket(LoaiGoiTin.CLIPBOARD_TEXT, out -> out.writeUTF(text));
+                enqueuePriorityControlPacket(LoaiGoiTin.CLIPBOARD_TEXT, out ->
+                        KhungGoiTcp.writeLargeString(out, text, 2 * 1024 * 1024));
                 auditLog.log("Clipboard", remoteEndpoint, "Đã gửi nội dung Copy (" + text.length() + " ký tự)");
+                return true;
             }
         } catch (Exception ignored) {
         }
+        return false;
     }
 
     public void sendFile(Path file) {
@@ -922,11 +1035,20 @@ public final class PhienMayKhach {
         if (!connected.get()) {
             return;
         }
-        try {
-            sendFrame(LoaiGoiTin.EXIT, out -> out.writeUTF("Người điều khiển chủ động thoát (EXIT)"));
-        } catch (IOException ignored) {
+        Runnable task = () -> {
+            try {
+                sendFrame(LoaiGoiTin.EXIT, out -> out.writeUTF("Người điều khiển chủ động thoát (EXIT)"));
+            } catch (IOException ignored) {
+            }
+            teardownInternal("Đã ngắt kết nối (EXIT)");
+        };
+        if (javax.swing.SwingUtilities.isEventDispatchThread()) {
+            Thread t = new Thread(task, "DieuKhienTuXa-Client-Disconnect");
+            t.setDaemon(true);
+            t.start();
+        } else {
+            task.run();
         }
-        teardownInternal("Đã ngắt kết nối (EXIT)");
     }
 
     private void teardownInternal(String reason) {
@@ -934,6 +1056,7 @@ public final class PhienMayKhach {
         voiceEngine.stopCall();
         remotePrivacyActive = false;
         pendingMouseMove.set(null);
+        priorityControlQueue.clear();
         controlQueue.clear();
         Thread disp = this.controlDispatchThread;
         this.controlDispatchThread = null;

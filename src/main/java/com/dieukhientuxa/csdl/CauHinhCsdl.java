@@ -34,18 +34,28 @@ public final class CauHinhCsdl {
             try (InputStream in = Files.newInputStream(CONFIG_PATH)) {
                 props.load(in);
                 cfg.host = props.getProperty("db.host", cfg.host).trim();
-                cfg.port = Integer.parseInt(props.getProperty("db.port", String.valueOf(cfg.port)).trim());
+                try {
+                    int parsedPort = Integer.parseInt(props.getProperty("db.port", String.valueOf(cfg.port)).trim());
+                    if (parsedPort >= 1 && parsedPort <= 65535) {
+                        cfg.port = parsedPort;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
                 cfg.databaseName = props.getProperty("db.name", cfg.databaseName).trim();
                 cfg.username = props.getProperty("db.user", cfg.username).trim();
-                String encPwd = props.getProperty("db.password.enc", "").trim();
-                if (!encPwd.isEmpty()) {
-                    cfg.password = BaoVeDuLieuCucBo.unprotect(encPwd);
-                } else {
-                    cfg.password = props.getProperty("db.password", "");
-                }
                 cfg.trustServerCertificate = Boolean.parseBoolean(
                         props.getProperty("db.trustServerCertificate", "true").trim());
                 cfg.enabled = Boolean.parseBoolean(props.getProperty("db.enabled", "true").trim());
+                String encPwd = props.getProperty("db.password.enc", "").trim();
+                if (!encPwd.isEmpty()) {
+                    try {
+                        cfg.password = BaoVeDuLieuCucBo.unprotect(encPwd);
+                    } catch (Exception ignored) {
+                        cfg.password = "";
+                    }
+                } else {
+                    cfg.password = props.getProperty("db.password", "");
+                }
             } catch (Exception ignored) {
             }
         }
@@ -54,7 +64,10 @@ public final class CauHinhCsdl {
         applyEnvOverride("DKTX_DB_HOST", v -> cfg.host = v);
         applyEnvOverride("DKTX_DB_PORT", v -> {
             try {
-                cfg.port = Integer.parseInt(v);
+                int p = Integer.parseInt(v);
+                if (p >= 1 && p <= 65535) {
+                    cfg.port = p;
+                }
             } catch (NumberFormatException ignored) {
             }
         });
@@ -67,28 +80,58 @@ public final class CauHinhCsdl {
 
     public void save() {
         Properties props = new Properties();
-        props.setProperty("db.host", host);
+        props.setProperty("db.host", host == null ? "localhost" : host.trim());
         props.setProperty("db.port", String.valueOf(port));
-        props.setProperty("db.name", databaseName);
-        props.setProperty("db.user", username);
+        props.setProperty("db.name", databaseName == null ? "DieuKhienTuXaDB" : databaseName.trim());
+        props.setProperty("db.user", username == null ? "" : username.trim());
         if (password != null && !password.isEmpty()) {
-            props.setProperty("db.password.enc", BaoVeDuLieuCucBo.protect(password));
+            try {
+                props.setProperty("db.password.enc", BaoVeDuLieuCucBo.protect(password));
+            } catch (Exception ignored) {
+            }
         }
         props.setProperty("db.trustServerCertificate", String.valueOf(trustServerCertificate));
         props.setProperty("db.enabled", String.valueOf(enabled));
-        try (OutputStream out = Files.newOutputStream(CONFIG_PATH)) {
-            props.store(out, "DieuKhienTuXa 3NF SQL Server Configuration (mat khau ma hoa Windows DPAPI)");
+        Path tmp = CONFIG_PATH.resolveSibling("cauhinh-csdl.properties.tmp");
+        try {
+            try (OutputStream out = Files.newOutputStream(tmp)) {
+                props.store(out, "DieuKhienTuXa 3NF SQL Server Configuration (mat khau ma hoa Windows DPAPI)");
+            }
+            BaoVeDuLieuCucBo.restrictFileToOwner(tmp);
+            try {
+                Files.move(tmp, CONFIG_PATH, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicFallback) {
+                Files.move(tmp, CONFIG_PATH, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            BaoVeDuLieuCucBo.restrictFileToOwner(CONFIG_PATH);
         } catch (IOException ignored) {
-            return;
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignoredDel) {
+            }
         }
-        BaoVeDuLieuCucBo.restrictFileToOwner(CONFIG_PATH);
     }
 
     public String buildJdbcUrl(String targetDb) {
-        return "jdbc:sqlserver://" + host + ":" + port
-                + ";databaseName=" + targetDb
+        String safeHost = sanitizeJdbcParam(host, "localhost");
+        String safeDb = sanitizeJdbcParam(targetDb, "DieuKhienTuXaDB");
+        int safePort = (port >= 1 && port <= 65535) ? port : 1433;
+        return "jdbc:sqlserver://" + safeHost + ":" + safePort
+                + ";databaseName=" + safeDb
                 + ";encrypt=true;trustServerCertificate=" + trustServerCertificate
                 + ";loginTimeout=4;";
+    }
+
+    private static String sanitizeJdbcParam(String raw, String fallback) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.indexOf(';') >= 0 || trimmed.indexOf('{') >= 0 || trimmed.indexOf('}') >= 0) {
+            throw new IllegalArgumentException("Tham số kết nối SQL không được chứa ký tự ';', '{' hoặc '}'");
+        }
+        return trimmed;
     }
 
     private static void applyEnvOverride(String name, java.util.function.Consumer<String> setter) {

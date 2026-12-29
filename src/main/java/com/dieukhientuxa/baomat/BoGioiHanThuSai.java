@@ -12,11 +12,12 @@ public final class BoGioiHanThuSai {
     private static final int MAX_ATTEMPTS = 5;
     private static final long WINDOW_MS = 2 * 60_000L;
     private static final long BLOCK_MS = 2 * 60_000L;
+    private static final int PRUNE_THRESHOLD = 512;
 
     private static final class Entry {
         int failCount;
         long windowStartMs;
-        long blockedUntilMs;
+        volatile long blockedUntilMs;
     }
 
     private final Map<String, Entry> buckets = new ConcurrentHashMap<>();
@@ -42,24 +43,32 @@ public final class BoGioiHanThuSai {
             return false;
         }
         long now = System.currentTimeMillis();
-        Entry e = buckets.computeIfAbsent(clientKey, k -> {
-            Entry n = new Entry();
-            n.windowStartMs = now;
-            return n;
-        });
-        synchronized (e) {
-            if (now - e.windowStartMs > WINDOW_MS) {
-                e.failCount = 0;
-                e.windowStartMs = now;
-            }
-            e.failCount++;
-            if (e.failCount >= MAX_ATTEMPTS) {
-                e.blockedUntilMs = now + BLOCK_MS;
-                e.failCount = 0;
-                return true;
-            }
-            return false;
+        if (buckets.size() > PRUNE_THRESHOLD) {
+            buckets.entrySet().removeIf(it -> {
+                Entry en = it.getValue();
+                synchronized (en) {
+                    return en.blockedUntilMs <= now && (now - en.windowStartMs) > WINDOW_MS;
+                }
+            });
         }
+        boolean[] blockedNow = {false};
+        buckets.compute(clientKey, (k, existing) -> {
+            Entry e = (existing != null) ? existing : new Entry();
+            synchronized (e) {
+                if (existing == null || now - e.windowStartMs > WINDOW_MS) {
+                    e.failCount = 0;
+                    e.windowStartMs = now;
+                }
+                e.failCount++;
+                if (e.failCount >= MAX_ATTEMPTS) {
+                    e.blockedUntilMs = now + BLOCK_MS;
+                    e.failCount = 0;
+                    blockedNow[0] = true;
+                }
+            }
+            return e;
+        });
+        return blockedNow[0];
     }
 
     public void recordSuccess(String clientKey) {

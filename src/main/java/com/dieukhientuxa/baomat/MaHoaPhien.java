@@ -46,12 +46,74 @@ public final class MaHoaPhien {
 
     private final SecretKey aesKey;
     private final int nonceSaltPrefix;
-    private final AtomicLong txPacketCounter = new AtomicLong(1L);
+    private final boolean isHostSide;
+    private final AtomicLong txTcpCounter = new AtomicLong(1L);
+    private final AtomicLong txUdpCounter = new AtomicLong(1L);
     private final String fingerprintShort;
 
-    private MaHoaPhien(SecretKey aesKey, int nonceSaltPrefix, String fingerprintShort) {
+    private static final long UDP_CHANNEL_SEQ_BIT = 0x4000_0000_0000_0000L;
+    private static final long SEQ_VALUE_MASK = 0x3FFF_FFFF_FFFF_FFFFL;
+
+    // Separate anti-replay windows for TCP vs UDP so high-rate UDP video bursts can NEVER evict TCP control/file packets
+    private final ReplayWindow tcpReplay = new ReplayWindow(4096);
+    private final ReplayWindow udpReplay = new ReplayWindow(8192);
+
+    private static final class ReplayWindow {
+        private final int windowBits;
+        private final int windowMask;
+        private final long[] bitmap;
+        private long highestSeq = 0L;
+
+        ReplayWindow(int windowBits) {
+            this.windowBits = windowBits;
+            this.windowMask = windowBits - 1;
+            this.bitmap = new long[windowBits / 64];
+        }
+
+        synchronized boolean isReplayed(long seq) {
+            if (seq > highestSeq) {
+                return false;
+            }
+            long diff = highestSeq - seq;
+            if (diff >= windowBits) {
+                return true;
+            }
+            int idx = (int) (seq & windowMask);
+            return (bitmap[idx >>> 6] & (1L << (idx & 63))) != 0L;
+        }
+
+        synchronized boolean markSeen(long seq) {
+            if (seq > highestSeq) {
+                long shift = seq - highestSeq;
+                if (shift >= windowBits) {
+                    Arrays.fill(bitmap, 0L);
+                } else {
+                    for (long s = highestSeq + 1; s <= seq; s++) {
+                        int idx = (int) (s & windowMask);
+                        bitmap[idx >>> 6] &= ~(1L << (idx & 63));
+                    }
+                }
+                highestSeq = seq;
+            } else {
+                long diff = highestSeq - seq;
+                if (diff >= windowBits) {
+                    return false;
+                }
+                int idx = (int) (seq & windowMask);
+                if ((bitmap[idx >>> 6] & (1L << (idx & 63))) != 0L) {
+                    return false;
+                }
+            }
+            int idx = (int) (seq & windowMask);
+            bitmap[idx >>> 6] |= (1L << (idx & 63));
+            return true;
+        }
+    }
+
+    private MaHoaPhien(SecretKey aesKey, int nonceSaltPrefix, boolean isHostSide, String fingerprintShort) {
         this.aesKey = aesKey;
         this.nonceSaltPrefix = nonceSaltPrefix;
+        this.isHostSide = isHostSide;
         this.fingerprintShort = fingerprintShort;
     }
 
@@ -114,7 +176,7 @@ public final class MaHoaPhien {
 
             int randomPrefix = SECURE_RANDOM.nextInt();
             int directionalPrefix = isHostSide ? (randomPrefix | 0x80000000) : (randomPrefix & 0x7FFFFFFF);
-            return new MaHoaPhien(secretKey, directionalPrefix, fp);
+            return new MaHoaPhien(secretKey, directionalPrefix, isHostSide, fp);
         } finally {
             Arrays.fill(sharedSecret, (byte) 0);
             if (salt != null) {
@@ -133,10 +195,14 @@ public final class MaHoaPhien {
         return fingerprintShort;
     }
 
+    private static boolean isUdpTileAad(byte[] aad) {
+        return aad != null && aad.length == 8 && aad[0] == 0x44 && aad[1] == 0x55;
+    }
+
     public byte[] encrypt(byte[] plaintext, byte[] aad) throws IOException {
         try {
             byte[] safePlain = plaintext == null ? new byte[0] : plaintext;
-            byte[] iv = nextUniqueIv();
+            byte[] iv = nextUniqueIv(isUdpTileAad(aad));
 
             Cipher cipher = AES_GCM_CIPHER.get();
             cipher.init(Cipher.ENCRYPT_MODE, aesKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
@@ -160,6 +226,25 @@ public final class MaHoaPhien {
         if (ivAndCiphertext == null || ivAndCiphertext.length < GCM_OVERHEAD) {
             throw new IOException("Truncated AES-256-GCM packet (" + (ivAndCiphertext == null ? 0 : ivAndCiphertext.length) + "B)");
         }
+        // Reject same-direction packet reflection attacks (Host MSB=1, Client MSB=0)
+        boolean senderIsHost = (ivAndCiphertext[0] & 0x80) != 0;
+        if (senderIsHost == this.isHostSide) {
+            throw new IOException("Rejected reflected AES-256-GCM packet (invalid IV direction bit)");
+        }
+        long rawSeq = ByteBuffer.wrap(ivAndCiphertext, 4, 8).getLong();
+        boolean ivIsUdp = (rawSeq & UDP_CHANNEL_SEQ_BIT) != 0L;
+        boolean aadIsUdp = isUdpTileAad(aad);
+        if (ivIsUdp != aadIsUdp) {
+            throw new IOException("Rejected cross-channel AES-256-GCM packet");
+        }
+        long rxSeq = rawSeq & SEQ_VALUE_MASK;
+        if (rxSeq <= 0L) {
+            throw new IOException("Rejected AES-256-GCM packet with non-positive sequence number");
+        }
+        ReplayWindow window = ivIsUdp ? udpReplay : tcpReplay;
+        if (window.isReplayed(rxSeq)) {
+            throw new IOException("Rejected replayed AES-256-GCM packet (seq=" + rxSeq + ")");
+        }
         try {
             Cipher cipher = AES_GCM_CIPHER.get();
             GCMParameterSpec spec = new GCMParameterSpec(GCM_TAG_BITS, ivAndCiphertext, 0, GCM_IV_LENGTH);
@@ -167,7 +252,11 @@ public final class MaHoaPhien {
             if (aad != null && aad.length > 0) {
                 cipher.updateAAD(aad);
             }
-            return cipher.doFinal(ivAndCiphertext, GCM_IV_LENGTH, ivAndCiphertext.length - GCM_IV_LENGTH);
+            byte[] plain = cipher.doFinal(ivAndCiphertext, GCM_IV_LENGTH, ivAndCiphertext.length - GCM_IV_LENGTH);
+            if (!window.markSeen(rxSeq)) {
+                throw new IOException("Rejected concurrent replayed AES-256-GCM packet (seq=" + rxSeq + ")");
+            }
+            return plain;
         } catch (GeneralSecurityException ex) {
             throw new IOException("AES-256-GCM integrity/decrypt verification failed: " + ex.getMessage(), ex);
         }
@@ -197,12 +286,13 @@ public final class MaHoaPhien {
         return mac.doFinal();
     }
 
-    private byte[] nextUniqueIv() {
-        long seq = txPacketCounter.getAndIncrement();
+    private byte[] nextUniqueIv(boolean udpChannel) {
+        long seq = (udpChannel ? txUdpCounter.getAndIncrement() : txTcpCounter.getAndIncrement()) & SEQ_VALUE_MASK;
+        long taggedSeq = udpChannel ? (seq | UDP_CHANNEL_SEQ_BIT) : seq;
         byte[] iv = new byte[GCM_IV_LENGTH];
         ByteBuffer bb = ByteBuffer.wrap(iv);
         bb.putInt(nonceSaltPrefix);
-        bb.putLong(seq);
+        bb.putLong(taggedSeq);
         return iv;
     }
 }

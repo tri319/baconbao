@@ -2,32 +2,49 @@ package com.dieukhientuxa.mang;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
+import java.util.Objects;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Thread-safe blocking InputStream backed by a queue of byte chunks.
+ * Thread-safe bounded blocking InputStream backed by a queue of byte chunks.
  * Bridges asynchronous WebSocket binary messages cleanly into synchronous DataInputStream readers.
  */
 public final class LuongDauVaoHangDoi extends InputStream {
 
     private static final byte[] EOF_MARKER = new byte[0];
+    private static final int MAX_QUEUED_CHUNKS = 2048;
 
-    private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>(MAX_QUEUED_CHUNKS);
     private byte[] currentChunk;
     private int currentPos;
     private volatile boolean eofReached;
+    private volatile long readTimeoutMs = 0L;
 
-    public void push(byte[] data) {
+    public void setReadTimeoutMs(long timeoutMs) {
+        this.readTimeoutMs = Math.max(0L, timeoutMs);
+    }
+
+    public boolean push(byte[] data) {
         if (data == null || data.length == 0 || eofReached) {
-            return;
+            return false;
         }
-        queue.offer(data);
+        if (!queue.offer(data)) {
+            // Bounded OOM guard: disconnect stalled consumer instead of growing heap unboundedly
+            signalEof();
+            return false;
+        }
+        return true;
     }
 
     public void signalEof() {
         if (!eofReached) {
             eofReached = true;
-            queue.offer(EOF_MARKER);
+            if (!queue.offer(EOF_MARKER)) {
+                queue.clear();
+                queue.offer(EOF_MARKER);
+            }
         }
     }
 
@@ -41,6 +58,7 @@ public final class LuongDauVaoHangDoi extends InputStream {
 
     @Override
     public int read(byte[] b, int off, int len) throws IOException {
+        Objects.checkFromIndexSize(off, len, b.length);
         if (len == 0) {
             return 0;
         }
@@ -60,7 +78,16 @@ public final class LuongDauVaoHangDoi extends InputStream {
                 return false;
             }
             try {
-                byte[] next = queue.take();
+                long timeout = this.readTimeoutMs;
+                byte[] next = (timeout > 0L)
+                        ? queue.poll(timeout, TimeUnit.MILLISECONDS)
+                        : queue.take();
+                if (next == null) {
+                    if (eofReached) {
+                        return false;
+                    }
+                    throw new SocketTimeoutException("Hết thời gian chờ dữ liệu qua kênh xuyên mạng");
+                }
                 if (next == EOF_MARKER) {
                     currentChunk = null;
                     return false;

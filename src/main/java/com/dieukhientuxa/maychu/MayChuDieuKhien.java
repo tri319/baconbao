@@ -79,6 +79,9 @@ public final class MayChuDieuKhien {
 
         default void onVoiceStateChanged(boolean active, String detail) {
         }
+
+        default void onMobileSpeechReceived(String sender, String text) {
+        }
     }
 
     private final KhoNhatKyHeThong auditLog;
@@ -96,8 +99,27 @@ public final class MayChuDieuKhien {
     private final BoGioiHanThuSai pinRateLimiter = new BoGioiHanThuSai();
     private final CongWebDiDong mobileGateway;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean approvalInProgress = new AtomicBoolean(false);
     private final Object sendLock = new Object();
+    private final Object sessionEstablishmentLock = new Object();
+    private final java.util.concurrent.ExecutorService hostControlPool =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "DieuKhienTuXa-Host-ControlTx");
+                t.setDaemon(true);
+                return t;
+            });
+    private final java.util.concurrent.ExecutorService busyRejectPool =
+            java.util.concurrent.Executors.newFixedThreadPool(4, r -> {
+                Thread t = new Thread(r, "DieuKhienTuXa-Host-BusyReject");
+                t.setDaemon(true);
+                return t;
+            });
+    private final java.util.concurrent.BlockingQueue<byte[]> hostAudioTxQueue =
+            new java.util.concurrent.LinkedBlockingQueue<>(16);
+    private final Thread hostAudioTxThread;
 
+    private volatile boolean sessionHandshaking = false;
+    private volatile long lastInboundActivityNs = 0L;
     private volatile int listenPort = DEFAULT_TCP_PORT;
     private volatile int mobileWebPort = CongWebDiDong.DEFAULT_WEB_PORT;
     private volatile String securityPin = TienIchMang.generateSixDigitPin();
@@ -151,9 +173,11 @@ public final class MayChuDieuKhien {
                     public void onMobileClientChanged(boolean connected, String mobileDesc) {
                         if (!connected) {
                             annotationOverlay.clearAll();
-                            privacyCurtain.setPrivacyActive(false, "");
-                            if (observer != null) {
-                                observer.onPrivacyModeChanged(false);
+                            if (privacyCurtain.isActive()) {
+                                privacyCurtain.setPrivacyActive(false, "");
+                                if (observer != null) {
+                                    observer.onPrivacyModeChanged(false);
+                                }
                             }
                         }
                         if (observer != null) {
@@ -167,6 +191,20 @@ public final class MayChuDieuKhien {
                             observer.onChatReceived(sender, message, timestamp);
                         }
                     }
+
+                    @Override
+                    public void onMobilePrivacyChanged(boolean active) {
+                        if (observer != null) {
+                            observer.onPrivacyModeChanged(active);
+                        }
+                    }
+
+                    @Override
+                    public void onMobileSpeechReceived(String sender, String text) {
+                        if (observer != null) {
+                            observer.onMobileSpeechReceived(sender, text);
+                        }
+                    }
                 }
         );
         this.privacyCurtain.setOnLocalEmergencyDisable(this::handleLocalPrivacyUnlock);
@@ -174,7 +212,14 @@ public final class MayChuDieuKhien {
         this.mobileGateway.setPrivacyCurtain(this.privacyCurtain);
         this.mobileGateway.setTransferObserver(this.transferObserver);
         this.mobileGateway.setDesktopTunnelHandler(this::handleTunneledDesktopClient);
-        this.mobileGateway.setExternalControllerLock(this::hasConnectedClient, () -> this.connectedPeerName);
+        this.mobileGateway.setExternalControllerLock(
+                () -> hasConnectedClient() || sessionHandshaking,
+                () -> this.connectedPeerName);
+        this.mobileGateway.setSharedSessionLock(this.sessionEstablishmentLock);
+
+        this.hostAudioTxThread = new Thread(this::hostAudioSendLoop, "DieuKhienTuXa-Host-AudioTx");
+        this.hostAudioTxThread.setDaemon(true);
+        this.hostAudioTxThread.start();
     }
 
     private BoTruyenTepTin.TransferObserver wrapTransferObserverForDb(BoTruyenTepTin.TransferObserver delegate) {
@@ -310,10 +355,12 @@ public final class MayChuDieuKhien {
         if (!mode.canControlInput() && privacyCurtain.isActive()) {
             privacyCurtain.setPrivacyActive(false, "");
             if (hasConnectedClient()) {
-                try {
-                    sendFrame(LoaiGoiTin.PRIVACY_MODE, out -> out.writeBoolean(false));
-                } catch (IOException ignored) {
-                }
+                runHostControlAsync(() -> {
+                    try {
+                        sendFrame(LoaiGoiTin.PRIVACY_MODE, out -> out.writeBoolean(false));
+                    } catch (IOException ignored) {
+                    }
+                });
             }
             mobileGateway.notifyPrivacyModeChanged(false);
             if (observer != null) {
@@ -322,14 +369,18 @@ public final class MayChuDieuKhien {
         }
         discoveryService.publishPresenceNow();
         if (hasConnectedClient()) {
-            try {
-                sendFrame(LoaiGoiTin.PERMISSION_UPDATE, out -> out.writeByte(mode.getCode()));
-                auditLog.log("PERMISSION", connectedPeerName, "Đã chuyển quyền phiên sang: " + mode.getDisplayName());
-                if (dbManager != null && activeDbSessionId > 0) {
-                    dbManager.updateSessionModeAsync(activeDbSessionId, mode);
+            final String peerSnapshot = this.connectedPeerName;
+            final long sessIdSnapshot = this.activeDbSessionId;
+            runHostControlAsync(() -> {
+                try {
+                    sendFrame(LoaiGoiTin.PERMISSION_UPDATE, out -> out.writeByte(mode.getCode()));
+                    auditLog.log("PERMISSION", peerSnapshot, "Đã chuyển quyền phiên sang: " + mode.getDisplayName());
+                    if (dbManager != null && sessIdSnapshot > 0) {
+                        dbManager.updateSessionModeAsync(sessIdSnapshot, mode);
+                    }
+                } catch (IOException ignored) {
                 }
-            } catch (IOException ignored) {
-            }
+            });
         }
         mobileGateway.notifyPermissionChanged(mode);
     }
@@ -380,13 +431,16 @@ public final class MayChuDieuKhien {
         }
         if (hostVoiceEngine.isCallActive()) {
             hostVoiceEngine.stopCall();
-            try {
-                sendFrame(LoaiGoiTin.VOICE_STATE, out -> {
-                    out.writeBoolean(false);
-                    out.writeUTF("Máy chủ đã kết thúc đàm thoại");
-                });
-            } catch (IOException ignored) {
-            }
+            hostAudioTxQueue.clear();
+            runHostControlAsync(() -> {
+                try {
+                    sendFrame(LoaiGoiTin.VOICE_STATE, out -> {
+                        out.writeBoolean(false);
+                        out.writeUTF("Máy chủ đã kết thúc đàm thoại");
+                    });
+                } catch (IOException ignored) {
+                }
+            });
             auditLog.log("Đàm thoại", connectedPeerName, "Máy chủ đã tắt đàm thoại giọng nói");
             if (observer != null) {
                 observer.onVoiceStateChanged(false, "Đã tắt đàm thoại");
@@ -394,13 +448,15 @@ public final class MayChuDieuKhien {
             return "Đã tắt đàm thoại giọng nói";
         } else {
             String status = hostVoiceEngine.startCall(true);
-            try {
-                sendFrame(LoaiGoiTin.VOICE_STATE, out -> {
-                    out.writeBoolean(true);
-                    out.writeUTF(status);
-                });
-            } catch (IOException ignored) {
-            }
+            runHostControlAsync(() -> {
+                try {
+                    sendFrame(LoaiGoiTin.VOICE_STATE, out -> {
+                        out.writeBoolean(true);
+                        out.writeUTF(status);
+                    });
+                } catch (IOException ignored) {
+                }
+            });
             auditLog.log("Đàm thoại", connectedPeerName, "Máy chủ bật đàm thoại 2 chiều (" + status + ")");
             if (observer != null) {
                 observer.onVoiceStateChanged(true, status);
@@ -412,10 +468,12 @@ public final class MayChuDieuKhien {
     private void handleLocalPrivacyUnlock() {
         auditLog.log("Riêng tư", "Máy chủ vật lý", "Chủ máy đã bấm Mở lại màn hình vật lý tại chỗ");
         if (hasConnectedClient()) {
-            try {
-                sendFrame(LoaiGoiTin.PRIVACY_MODE, out -> out.writeBoolean(false));
-            } catch (IOException ignored) {
-            }
+            runHostControlAsync(() -> {
+                try {
+                    sendFrame(LoaiGoiTin.PRIVACY_MODE, out -> out.writeBoolean(false));
+                } catch (IOException ignored) {
+                }
+            });
         }
         mobileGateway.notifyPrivacyModeChanged(false);
         if (observer != null) {
@@ -427,12 +485,37 @@ public final class MayChuDieuKhien {
         if (!hasConnectedClient() || ulawPacket == null || ulawPacket.length == 0) {
             return;
         }
-        try {
-            sendFrame(LoaiGoiTin.AUDIO_FRAME, out -> {
-                out.writeShort(ulawPacket.length);
-                out.write(ulawPacket);
-            });
-        } catch (IOException ignored) {
+        if (!hostAudioTxQueue.offer(ulawPacket)) {
+            hostAudioTxQueue.poll();
+            hostAudioTxQueue.offer(ulawPacket);
+        }
+    }
+
+    private void hostAudioSendLoop() {
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                byte[] pkt = hostAudioTxQueue.take();
+                if (!hasConnectedClient() || pkt == null || pkt.length == 0) {
+                    continue;
+                }
+                sendFrame(LoaiGoiTin.AUDIO_FRAME, out -> {
+                    out.writeShort(pkt.length);
+                    out.write(pkt);
+                });
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void runHostControlAsync(Runnable action) {
+        if (!hostControlPool.isShutdown()) {
+            try {
+                hostControlPool.execute(action);
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            }
         }
     }
 
@@ -516,58 +599,99 @@ public final class MayChuDieuKhien {
         }
     }
 
-    public void disconnectActiveClient(String reason) {
-        Closeable transport = this.activeTransport;
-        if (transport != null) {
-            try {
-                sendFrame(LoaiGoiTin.EXIT, out -> out.writeUTF(reason == null ? "Ngắt kết nối" : reason));
-            } catch (IOException ignored) {
-            }
-            closeQuietly(transport);
+    public synchronized void restartMobileGateway(int newPort) throws IOException {
+        if (newPort < 1024 || newPort > 65535) {
+            throw new IllegalArgumentException("Cổng Web phải nằm trong khoảng 1024..65535");
         }
-        mobileGateway.disconnectActiveMobile(reason == null ? "Ngắt kết nối" : reason);
-        hostVoiceEngine.stopCall();
-        privacyCurtain.setPrivacyActive(false, "");
-        tileStreamer.stop();
-        robotController.releaseAllInputs();
+        this.mobileWebPort = newPort;
+        if (!running.get()) {
+            return;
+        }
+        mobileGateway.stop();
+        mobileGateway.start(newPort);
+    }
+
+    public void disconnectActiveClient(String reason) {
+        Runnable task = () -> {
+            Closeable transport = this.activeTransport;
+            if (transport != null) {
+                try {
+                    sendFrame(LoaiGoiTin.EXIT, out -> out.writeUTF(reason == null ? "Ngắt kết nối" : reason));
+                } catch (IOException ignored) {
+                }
+                closeQuietly(transport);
+            }
+            mobileGateway.disconnectActiveMobile(reason == null ? "Ngắt kết nối" : reason);
+            hostVoiceEngine.stopCall();
+            hostAudioTxQueue.clear();
+            if (privacyCurtain.isActive()) {
+                privacyCurtain.setPrivacyActive(false, "");
+                if (observer != null) {
+                    observer.onPrivacyModeChanged(false);
+                }
+            }
+            annotationOverlay.clearAll();
+            tileStreamer.stop();
+            robotController.releaseAllInputs();
+        };
+        if (javax.swing.SwingUtilities.isEventDispatchThread()) {
+            runHostControlAsync(task);
+        } else {
+            task.run();
+        }
     }
 
     public void sendChat(String message) {
         if (message == null || message.isBlank()) {
             return;
         }
+        String trimmed = message.trim();
+        String safeText = trimmed.length() > 16_000 ? trimmed.substring(0, 16_000) : trimmed;
         String hostName = TienIchMang.getLocalHostName() + " (Máy chủ)";
         long now = System.currentTimeMillis();
         if (hasConnectedClient()) {
-            try {
-                sendFrame(LoaiGoiTin.CHAT_MESSAGE, out -> {
-                    out.writeUTF(hostName);
-                    out.writeUTF(message.trim());
-                    out.writeLong(now);
-                });
-                if (dbManager != null && activeDbSessionId > 0 && localHostDeviceId > 0) {
-                    dbManager.recordChatMessageAsync(activeDbSessionId, localHostDeviceId, message.trim());
+            final long sessId = this.activeDbSessionId;
+            final int devId = this.localHostDeviceId;
+            runHostControlAsync(() -> {
+                try {
+                    sendFrame(LoaiGoiTin.CHAT_MESSAGE, out -> {
+                        out.writeUTF(hostName);
+                        out.writeUTF(safeText);
+                        out.writeLong(now);
+                    });
+                    if (dbManager != null && sessId > 0 && devId > 0) {
+                        dbManager.recordChatMessageAsync(sessId, devId, safeText);
+                    }
+                } catch (IOException ignored) {
                 }
-            } catch (IOException ignored) {
-            }
+            });
         }
         if (mobileGateway.hasActiveMobileClient()) {
-            mobileGateway.sendChatToMobile(hostName, message.trim());
+            mobileGateway.sendChatToMobile(hostName, safeText);
         }
     }
 
-    public void pushLocalClipboard() {
+    public boolean pushLocalClipboard() {
         if (!hasConnectedClient()) {
-            return;
+            return false;
         }
         try {
             Object data = Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
             if (data instanceof String text && !text.isBlank()) {
-                sendFrame(LoaiGoiTin.CLIPBOARD_TEXT, out -> out.writeUTF(text));
-                auditLog.log("CLIPBOARD", connectedPeerName, "Đã đồng bộ Clipboard sang máy điều khiển (" + text.length() + " ký tự)");
+                final String peer = this.connectedPeerName;
+                runHostControlAsync(() -> {
+                    try {
+                        sendFrame(LoaiGoiTin.CLIPBOARD_TEXT, out ->
+                                KhungGoiTcp.writeLargeString(out, text, 2 * 1024 * 1024));
+                        auditLog.log("CLIPBOARD", peer, "Đã đồng bộ Clipboard sang máy điều khiển (" + text.length() + " ký tự)");
+                    } catch (IOException ignored) {
+                    }
+                });
+                return true;
             }
         } catch (Exception ignored) {
         }
+        return false;
     }
 
     public void sendFile(Path file) {
@@ -584,6 +708,10 @@ public final class MayChuDieuKhien {
 
     public void shutdown() {
         stop();
+        hostAudioTxThread.interrupt();
+        hostControlPool.shutdownNow();
+        busyRejectPool.shutdownNow();
+        tileStreamer.shutdown();
         privacyCurtain.dispose();
         annotationOverlay.dispose();
         robotController.shutdown();
@@ -597,8 +725,16 @@ public final class MayChuDieuKhien {
             }
             try {
                 Socket incoming = ss.accept();
-                if (hasAnyRemoteController()) {
-                    rejectBusySocket(incoming);
+                if (hasAnyRemoteController() || sessionHandshaking) {
+                    if (!busyRejectPool.isShutdown()) {
+                        try {
+                            busyRejectPool.execute(() -> rejectBusySocket(incoming));
+                        } catch (java.util.concurrent.RejectedExecutionException rej) {
+                            closeQuietly(incoming);
+                        }
+                    } else {
+                        closeQuietly(incoming);
+                    }
                     continue;
                 }
                 Thread sessionThread = new Thread(() -> handleClientSession(incoming), "DieuKhienTuXa-Host-Session");
@@ -616,7 +752,7 @@ public final class MayChuDieuKhien {
         try (Socket s = incoming;
              DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
              DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()))) {
-            s.setSoTimeout(2000);
+            s.setSoTimeout(800);
             KhungGoiTcp hello = KhungGoiTcp.read(in);
             if (hello.getType() == LoaiGoiTin.AUTH_HELLO) {
                 KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
@@ -750,7 +886,25 @@ public final class MayChuDieuKhien {
             CheDoQuyen grantedMode = clientRequestedViewOnly ? CheDoQuyen.VIEW_ONLY : defaultPermission;
 
             if (askManualApproval && approvalHandler != null) {
-                ApprovalResult decision = approvalHandler.approve(clientName, remoteIp, grantedMode);
+                if (!approvalInProgress.compareAndSet(false, true)) {
+                    KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
+                        w.writeBoolean(false);
+                        w.writeUTF("Máy chủ đang xử lý một yêu cầu kết nối khác, vui lòng thử lại sau vài giây.");
+                        w.writeUTF(TienIchMang.getLocalHostName());
+                        w.writeInt(0);
+                        w.writeInt(0);
+                        w.writeInt(0);
+                        w.writeByte(CheDoQuyen.VIEW_ONLY.getCode());
+                    });
+                    closeQuietly(transport);
+                    return;
+                }
+                ApprovalResult decision;
+                try {
+                    decision = approvalHandler.approve(clientName, remoteIp, grantedMode);
+                } finally {
+                    approvalInProgress.set(false);
+                }
                 if (!decision.accepted()) {
                     auditLog.log("AUTH_DENY", remoteEndpoint, "Người dùng từ chối kết nối từ " + clientName);
                     KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
@@ -804,94 +958,134 @@ public final class MayChuDieuKhien {
                 return;
             }
 
-            sessionEstablished = true;
-            this.activeTransport = transport;
-            synchronized (sendLock) {
-                this.activeOut = out;
-                this.activeSessionCrypto = null;
-            }
-            boolean isInternetTunnel = (directUdpPeerAddr == null);
-            this.connectedPeerName = clientName + " (" + remoteIp + (isInternetTunnel ? " • Xuyên mạng" : "") + ")";
-            // Keep defaultPermission untouched so a single View-Only client never locks future peers out of Full Control
-            this.activeSessionPermission = grantedMode;
-            this.robotController.setPermissionMode(grantedMode);
-            this.receivedAudioFrames.set(0);
-            BoDieuKhienChuotPhim.MonitorDescriptor initialMonitor = this.robotController.selectMonitor(0);
-            this.fileEngine = new BoTruyenTepTin(this::sendFrame, transferObserver);
-
-            if (dbManager != null && dbManager.isOnline()) {
-                if (localHostDeviceId <= 0) {
-                    refreshLocalHostRegistrationInDb();
-                }
-                this.activeClientDeviceId = dbManager.upsertDeviceSync(
-                        "DESKTOP-" + clientName + "-" + remoteIp,
-                        clientName,
-                        "MAY_TINH",
-                        isInternetTunnel ? "Máy tính (Xuyên mạng)" : "Máy tính Desktop",
-                        null,
-                        null,
-                        remoteIp
-                );
-                this.activeDbSessionId = dbManager.createSessionSync(
-                        localHostDeviceId,
-                        activeClientDeviceId,
-                        grantedMode,
-                        "TCP_UDP_MAY_TINH",
-                        remoteIp,
-                        listenPort
-                );
-            }
-
-            InetSocketAddress initialUdpTarget = (directUdpPeerAddr != null && clientUdpPort > 0)
-                    ? new InetSocketAddress(directUdpPeerAddr, clientUdpPort)
-                    : null;
-            int serverUdpPort = tileStreamer.start(initialUdpTarget, this::sendScreenTileFrame, negotiatedCrypto);
-            Dimension screen = robotController.getScreenSize();
-            final CheDoQuyen finalGranted = grantedMode;
-            final byte[] finalHostPub = hostEcdhPub;
-            final int monitorOptionsCount = robotController.listMonitors().size();
-            final String initialMonitorLabel = initialMonitor.label();
-
-            synchronized (sendLock) {
-                KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, null, w -> {
-                    w.writeBoolean(true);
-                    w.writeUTF("Kết nối thành công");
-                    w.writeUTF(TienIchMang.getLocalHostName());
-                    w.writeInt(screen.width);
-                    w.writeInt(screen.height);
-                    w.writeInt(serverUdpPort);
-                    w.writeByte(finalGranted.getCode());
-                    w.writeShort(finalHostPub.length);
-                    if (finalHostPub.length > 0) {
-                        w.write(finalHostPub);
+            boolean reservedHandshakeSlot = false;
+            try {
+                synchronized (sessionEstablishmentLock) {
+                    if (hasAnyRemoteController() || sessionHandshaking) {
+                        KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, w -> {
+                            w.writeBoolean(false);
+                            w.writeUTF("Từ chối truy cập: Máy chủ đang được điều khiển bởi " + getActiveControllerDescription());
+                            w.writeUTF(TienIchMang.getLocalHostName());
+                            w.writeInt(0);
+                            w.writeInt(0);
+                            w.writeInt(0);
+                            w.writeByte(CheDoQuyen.VIEW_ONLY.getCode());
+                        });
+                        closeQuietly(transport);
+                        return;
                     }
-                    w.writeShort(monitorOptionsCount);
-                    w.writeUTF(initialMonitorLabel);
-                });
-                // Activate AES-256-GCM E2EE immediately for all subsequent frames on this connection!
-                this.activeSessionCrypto = negotiatedCrypto;
-            }
+                    sessionHandshaking = true;
+                    reservedHandshakeSlot = true;
+                }
 
-            String e2eeTag = (negotiatedCrypto != null)
-                    ? (" • E2EE AES-256-GCM [" + negotiatedCrypto.getFingerprintShort() + "]")
-                    : "";
-            auditLog.log("Kết nối", connectedPeerName,
-                    "Phiên bắt đầu (" + (isInternetTunnel ? "Xuyên mạng TLS WebSocket" : "Mạng LAN")
-                            + e2eeTag + ") — " + finalGranted.getDisplayName());
-            if (observer != null) {
-                observer.onStateChanged(State.CONNECTED, "Đang kết nối: " + connectedPeerName);
-            }
+                boolean isInternetTunnel = (directUdpPeerAddr == null);
+                String peerDisplayName = clientName + " (" + remoteIp + (isInternetTunnel ? " • Xuyên mạng" : "") + ")";
+                BoDieuKhienChuotPhim.MonitorDescriptor initialMonitor = this.robotController.selectMonitor(0);
 
-            Thread pingThread = new Thread(() -> hostPingLoop(transport), "DieuKhienTuXa-Host-Ping");
-            pingThread.setDaemon(true);
-            pingThread.start();
+                int clientDevId = -1;
+                long dbSessId = -1L;
+                if (dbManager != null && dbManager.isOnline()) {
+                    if (localHostDeviceId <= 0) {
+                        refreshLocalHostRegistrationInDb();
+                    }
+                    clientDevId = dbManager.upsertDeviceSync(
+                            "DESKTOP-" + clientName + "-" + remoteIp,
+                            clientName,
+                            "MAY_TINH",
+                            isInternetTunnel ? "Máy tính (Xuyên mạng)" : "Máy tính Desktop",
+                            null,
+                            null,
+                            remoteIp
+                    );
+                    dbSessId = dbManager.createSessionSync(
+                            localHostDeviceId,
+                            clientDevId,
+                            grantedMode,
+                            "TCP_UDP_MAY_TINH",
+                            remoteIp,
+                            listenPort
+                    );
+                }
 
-            while (running.get() && this.activeTransport == transport) {
-                KhungGoiTcp frame = KhungGoiTcp.read(in, this.activeSessionCrypto);
-                if (!processClientFrame(frame)) {
-                    disconnectReason = "Đối tác chủ động thoát (EXIT)";
-                    auditLog.log("Ngắt kết nối", connectedPeerName, disconnectReason);
-                    break;
+                InetSocketAddress initialUdpTarget = (directUdpPeerAddr != null && clientUdpPort > 0)
+                        ? new InetSocketAddress(directUdpPeerAddr, clientUdpPort)
+                        : null;
+                // Chỉ mở cổng UDP trước, CHƯA gửi khung hình nào cho tới khi AUTH_RESULT + E2EE hoàn tất!
+                int serverUdpPort = tileStreamer.prepareSession(
+                        initialUdpTarget, directUdpPeerAddr, this::sendScreenTileFrame, negotiatedCrypto);
+                Dimension screen = robotController.getScreenSize();
+                final CheDoQuyen finalGranted = grantedMode;
+                final byte[] finalHostPub = hostEcdhPub;
+                final int monitorOptionsCount = robotController.listMonitors().size();
+                final String initialMonitorLabel = initialMonitor.label();
+
+                synchronized (sessionEstablishmentLock) {
+                    synchronized (sendLock) {
+                        KhungGoiTcp.write(out, LoaiGoiTin.AUTH_RESULT, null, w -> {
+                            w.writeBoolean(true);
+                            w.writeUTF("Kết nối thành công");
+                            w.writeUTF(TienIchMang.getLocalHostName());
+                            w.writeInt(screen.width);
+                            w.writeInt(screen.height);
+                            w.writeInt(serverUdpPort);
+                            w.writeByte(finalGranted.getCode());
+                            w.writeShort(finalHostPub.length);
+                            if (finalHostPub.length > 0) {
+                                w.write(finalHostPub);
+                            }
+                            w.writeShort(monitorOptionsCount);
+                            w.writeUTF(initialMonitorLabel);
+                        });
+                        // Kích hoạt E2EE AES-256-GCM và công bố activeOut/activeTransport ĐỒNG THỜI ngay sau AUTH_RESULT
+                        this.activeOut = out;
+                        this.activeSessionCrypto = negotiatedCrypto;
+                        this.activeTransport = transport;
+                    }
+                    this.connectedPeerName = peerDisplayName;
+                    this.activeSessionPermission = finalGranted;
+                    this.robotController.setPermissionMode(finalGranted);
+                    this.receivedAudioFrames.set(0);
+                    this.activeClientDeviceId = clientDevId;
+                    this.activeDbSessionId = dbSessId;
+                    this.fileEngine = new BoTruyenTepTin(this::sendFrame, transferObserver);
+                    this.lastInboundActivityNs = System.nanoTime();
+                    this.sessionHandshaking = false;
+                    reservedHandshakeSlot = false;
+                    sessionEstablished = true;
+                }
+
+                // Bây giờ mở khóa cho luồng truyền hình bắt đầu gửi khung hình đã mã hóa E2EE
+                tileStreamer.beginStreaming();
+
+                String e2eeTag = (negotiatedCrypto != null)
+                        ? (" • E2EE AES-256-GCM [" + negotiatedCrypto.getFingerprintShort() + "]")
+                        : "";
+                auditLog.log("Kết nối", connectedPeerName,
+                        "Phiên bắt đầu (" + (isInternetTunnel ? "Xuyên mạng TLS WebSocket" : "Mạng LAN")
+                                + e2eeTag + ") — " + finalGranted.getDisplayName());
+                if (observer != null) {
+                    observer.onStateChanged(State.CONNECTED, "Đang kết nối: " + connectedPeerName);
+                }
+
+                Thread pingThread = new Thread(() -> hostPingLoop(transport), "DieuKhienTuXa-Host-Ping");
+                pingThread.setDaemon(true);
+                pingThread.start();
+
+                while (running.get() && this.activeTransport == transport) {
+                    KhungGoiTcp frame = KhungGoiTcp.read(in, this.activeSessionCrypto);
+                    this.lastInboundActivityNs = System.nanoTime();
+                    if (!processClientFrame(frame)) {
+                        disconnectReason = "Đối tác chủ động thoát (EXIT)";
+                        auditLog.log("Ngắt kết nối", connectedPeerName, disconnectReason);
+                        break;
+                    }
+                }
+            } finally {
+                if (reservedHandshakeSlot) {
+                    synchronized (sessionEstablishmentLock) {
+                        sessionHandshaking = false;
+                    }
+                    tileStreamer.stop();
                 }
             }
         } catch (EOFException ex) {
@@ -906,39 +1100,50 @@ public final class MayChuDieuKhien {
             }
         } finally {
             if (sessionEstablished) {
-                long streamedBytes = tileStreamer.snapshotStats(lastMeasuredRttMs).totalBytesTransferred();
-                if (dbManager != null && activeDbSessionId > 0) {
-                    dbManager.closeSessionAsync(activeDbSessionId, streamedBytes, disconnectReason);
-                    activeDbSessionId = -1L;
-                }
-                tileStreamer.stop();
-                hostVoiceEngine.stopCall();
-                privacyCurtain.setPrivacyActive(false, "");
-                annotationOverlay.clearAll();
-                robotController.releaseAllInputs();
-                if (observer != null) {
-                    observer.onVoiceStateChanged(false, "");
-                    observer.onPrivacyModeChanged(false);
-                }
-                this.activeSessionPermission = this.defaultPermission;
-                this.robotController.setPermissionMode(this.defaultPermission);
-                if (fileEngine != null) {
-                    fileEngine.shutdown();
-                    fileEngine = null;
-                }
-                synchronized (sendLock) {
-                    if (this.activeTransport == transport) {
-                        activeOut = null;
-                        activeSessionCrypto = null;
+                boolean ownsCurrentSession;
+                boolean hadVoice = false;
+                boolean hadPrivacy = false;
+                synchronized (sessionEstablishmentLock) {
+                    ownsCurrentSession = (this.activeTransport == transport);
+                    if (ownsCurrentSession) {
+                        long streamedBytes = tileStreamer.snapshotStats(lastMeasuredRttMs).totalBytesTransferred();
+                        if (dbManager != null && activeDbSessionId > 0) {
+                            dbManager.closeSessionAsync(activeDbSessionId, streamedBytes, disconnectReason);
+                            activeDbSessionId = -1L;
+                        }
+                        tileStreamer.stop();
+                        hadVoice = hostVoiceEngine.isCallActive();
+                        hostVoiceEngine.stopCall();
+                        hostAudioTxQueue.clear();
+                        hadPrivacy = privacyCurtain.isActive();
+                        privacyCurtain.setPrivacyActive(false, "");
+                        annotationOverlay.clearAll();
+                        robotController.releaseAllInputs();
+                        this.activeSessionPermission = this.defaultPermission;
+                        this.robotController.setPermissionMode(this.defaultPermission);
+                        if (fileEngine != null) {
+                            fileEngine.shutdown();
+                            fileEngine = null;
+                        }
+                        synchronized (sendLock) {
+                            activeOut = null;
+                            activeSessionCrypto = null;
+                        }
+                        activeTransport = null;
+                        connectedPeerName = "";
+                        lastMeasuredRttMs = 0.0;
                     }
                 }
-                if (this.activeTransport == transport) {
-                    activeTransport = null;
-                    connectedPeerName = "";
-                    lastMeasuredRttMs = 0.0;
-                }
-                if (running.get() && observer != null) {
-                    observer.onStateChanged(State.LISTENING, "Đang lắng nghe cổng " + listenPort);
+                if (ownsCurrentSession && observer != null) {
+                    if (hadVoice) {
+                        observer.onVoiceStateChanged(false, "");
+                    }
+                    if (hadPrivacy) {
+                        observer.onPrivacyModeChanged(false);
+                    }
+                    if (running.get()) {
+                        observer.onStateChanged(State.LISTENING, "Đang lắng nghe cổng " + listenPort);
+                    }
                 }
             }
             closeQuietly(transport);
@@ -966,9 +1171,21 @@ public final class MayChuDieuKhien {
         while (running.get() && sessionTransport == activeTransport) {
             try {
                 long nowNs = System.nanoTime();
+                long idleNs = nowNs - this.lastInboundActivityNs;
+                if (this.lastInboundActivityNs > 0L && idleNs > 15_000_000_000L) {
+                    auditLog.log("Ngắt kết nối", connectedPeerName, "Hết thời gian chờ phản hồi mạng (15 giây)");
+                    closeQuietly(sessionTransport);
+                    break;
+                }
                 sendFrame(LoaiGoiTin.PING, out -> out.writeLong(nowNs));
                 Thread.sleep(2000);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (Exception ex) {
+                if (sessionTransport == activeTransport) {
+                    closeQuietly(sessionTransport);
+                }
                 break;
             }
         }
@@ -997,6 +1214,10 @@ public final class MayChuDieuKhien {
                 int keyCode = in.readInt();
                 boolean pressed = in.readBoolean();
                 robotController.keyEvent(keyCode, pressed);
+            }
+            case TEXT_INPUT -> {
+                String unicodeText = in.readUTF();
+                robotController.typeUnicodeText(unicodeText);
             }
             case SYSTEM_SHORTCUT -> {
                 byte shortcutId = in.readByte();
@@ -1034,11 +1255,18 @@ public final class MayChuDieuKhien {
                 }
             }
             case STREAM_CONFIG -> {
-                int quality = in.readInt();
-                int fps = in.readInt();
-                boolean dirtyOnly = in.readBoolean();
+                in.readInt(); // quality (auto-managed)
+                int requestedFps = in.readInt();
+                in.readBoolean(); // dirtyOnly
                 boolean forceKey = in.readBoolean();
-                tileStreamer.configure(quality, fps, dirtyOnly, forceKey);
+                if (requestedFps == -1) {
+                    tileStreamer.forceTcpFallback();
+                    auditLog.log("Mạng", connectedPeerName, "Máy khách kích hoạt truyền hình TCP dự phòng (UDP bị chặn)");
+                } else if (requestedFps == -2) {
+                    tileStreamer.onClientPacketLoss();
+                } else if (forceKey) {
+                    tileStreamer.requestKeyframe();
+                }
             }
             case CHAT_MESSAGE -> {
                 String sender = in.readUTF();
@@ -1053,7 +1281,10 @@ public final class MayChuDieuKhien {
                 }
             }
             case CLIPBOARD_TEXT -> {
-                String text = in.readUTF();
+                if (!activeSessionPermission.canControlInput()) {
+                    break;
+                }
+                String text = KhungGoiTcp.readLargeString(in, 2 * 1024 * 1024);
                 try {
                     Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
                 } catch (Exception ignored) {

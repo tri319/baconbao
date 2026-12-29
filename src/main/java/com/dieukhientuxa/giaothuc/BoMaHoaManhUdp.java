@@ -142,7 +142,11 @@ public final class BoMaHoaManhUdp {
         int chunkIndex = buf.get() & 0xFF;
         int chunkCount = buf.get() & 0xFF;
 
-        if (chunkCount <= 0 || chunkIndex >= chunkCount || tileW <= 0 || tileH <= 0 || screenW <= 0 || screenH <= 0) {
+        if (chunkCount <= 0 || chunkIndex >= chunkCount
+                || tileW <= 0 || tileH <= 0
+                || screenW <= 0 || screenH <= 0
+                || screenW > 16384 || screenH > 16384
+                || tileX + tileW > screenW || tileY + tileH > screenH) {
             return null;
         }
 

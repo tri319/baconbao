@@ -31,7 +31,10 @@ public final class LuuPhienDangNhap {
             return;
         }
         try {
-            Files.createDirectories(tokenFile.getParent());
+            Path parent = tokenFile.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
             Properties props = new Properties();
             props.setProperty("email", BoMaHoaMatKhau.normalizeEmail(email));
             props.setProperty("token.enc", BaoVeDuLieuCucBo.protect(rawToken.trim()));
@@ -39,7 +42,7 @@ public final class LuuPhienDangNhap {
                 props.store(out, "Phien dang nhap DieuKhienTuXa (token duoc ma hoa Windows DPAPI, khong luu mat khau)");
             }
             BaoVeDuLieuCucBo.restrictFileToOwner(tokenFile);
-        } catch (IOException ignored) {
+        } catch (Exception ignored) {
         }
     }
 
@@ -63,8 +66,10 @@ public final class LuuPhienDangNhap {
             }
             save(email, legacyPlain);
             return new SavedSession(email, legacyPlain);
+        } catch (IOException ex) {
+            // Lỗi đọc tệp tạm thời (AV/lock): không xóa mất token phiên
+            return null;
         } catch (Exception ex) {
-            clear();
             return null;
         }
     }

@@ -82,23 +82,42 @@
   .btn-sm.active { border-color: #93c5fd; background: #eff6ff; color: #1d4ed8; }
   .btn-danger { background: var(--danger-bg); border-color: #fca5a5; color: #b91c1c; }
 
-  /* Canvas Stage */
+  /* Canvas & Auto WebRTC H.264 Video Stage */
   #stage {
-    flex: 1; position: relative; background: #e8ecf2;
+    flex: 1; position: relative; background: #0f172a;
     display: flex; align-items: center; justify-content: center;
     overflow: hidden; touch-action: none; user-select: none;
   }
+  #viewTransform {
+    width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+    transform-origin: center center; will-change: transform;
+  }
   #screenCanvas, #webrtcVideo {
     max-width: 100%; max-height: 100%; object-fit: contain; display: block;
-    border: 1px solid #cbd5e1;
+    background: #0f172a;
   }
-  #webrtcVideo { display: none; background: #0f172a; }
+  #webrtcVideo { display: none; }
+  .zoom-pill {
+    position: absolute; bottom: 12px; right: 12px; display: none;
+    background: rgba(15,23,42,0.84); color: #ffffff; border: 1px solid rgba(255,255,255,0.22);
+    border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    z-index: 6;
+  }
   .mode-hint {
     position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
     background: rgba(255,255,255,0.94); border: 1px solid var(--border);
     border-radius: 8px; padding: 5px 12px; font-size: 12px; color: var(--text-1);
-    pointer-events: none; transition: opacity 0.25s;
+    pointer-events: none; transition: opacity 0.25s; max-width: 90vw; text-align: center; z-index: 5;
   }
+  #workspace.compact-bars .topbar { display: none; }
+  #workspace.compact-bars .dock { padding: 4px 6px calc(4px + env(safe-area-inset-bottom)); }
+  #workspace.compact-bars .dock-btn { height: 32px; font-size: 11px; }
+  #exitCompactBtn {
+    position: absolute; top: 8px; right: 8px; display: none; z-index: 7;
+    background: rgba(15,23,42,0.78); color: #fff; border: 1px solid rgba(255,255,255,0.25);
+    border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  #workspace.compact-bars #exitCompactBtn { display: inline-flex; }
 
   /* Bottom Dock & Drawers */
   .tray {
@@ -145,7 +164,7 @@
 
     <div class="field-group">
       <label for="pinInput">Mã PIN bảo mật 6 số trên màn hình PC</label>
-      <input id="pinInput" class="mono pin-input" type="tel" inputmode="numeric" maxlength="7" placeholder="000 000">
+      <input id="pinInput" class="mono pin-input" type="tel" inputmode="numeric" maxlength="16" placeholder="000 000">
     </div>
 
     <button id="connectBtn" class="btn-primary" onclick="connectWs()">Kết nối vào máy tính</button>
@@ -160,35 +179,43 @@
       <span id="hostTitle">Máy tính</span>
     </div>
     <div class="metrics mono" id="hudText">-- FPS | -- ms</div>
-    <button class="btn-sm btn-danger" onclick="disconnectWs()">Thoát</button>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <button class="btn-sm" onclick="toggleCompactMode()" title="Thu gọn thanh công cụ để xem rộng hơn">Gọn</button>
+      <button class="btn-sm btn-danger" onclick="disconnectWs()">Thoát</button>
+    </div>
   </div>
 
   <div id="stage">
-    <canvas id="screenCanvas" width="960" height="540"></canvas>
-    <video id="webrtcVideo" autoplay playsinline muted></video>
-    <div id="modeBanner" class="mode-hint">Chế độ Bàn di chuột (Trackpad): Vuốt để di chuyển, chạm để nhấp</div>
+    <div id="viewTransform">
+      <canvas id="screenCanvas" width="960" height="540"></canvas>
+      <video id="webrtcVideo" autoplay playsinline muted></video>
+    </div>
+    <button id="exitCompactBtn" type="button" onclick="toggleCompactMode()">Hiện thanh trên</button>
+    <button id="zoomResetBtn" class="zoom-pill mono" type="button" onclick="resetZoom()">100% ✕</button>
+    <div id="modeBanner" class="mode-hint">Trackpad: Vuốt rê chuột • Chạm nhấp • 2 ngón phóng to / cuộn trang</div>
   </div>
 
-  <!-- Text / Vietnamese typing tray -->
+  <!-- Text / Vietnamese typing & voice dictation tray -->
   <div id="kbdTray" class="tray">
-    <input id="typeInput" type="text" placeholder="Gõ tiếng Việt hoặc lệnh rồi bấm Gửi chữ...">
+    <input id="typeInput" type="text" placeholder="Gõ tiếng Việt hoặc bấm Nói để ghi giọng nói...">
+    <button id="mobileSpeechBtn" class="btn-sm" onclick="toggleMobileSpeech()" title="Ghi giọng nói tiếng Việt vào phiên AI và ô gõ chữ">Nói</button>
     <button class="btn-sm active" onclick="sendTypedText()">Gửi chữ</button>
     <button class="btn-sm" onclick="sendKey(10)">Enter</button>
     <button class="btn-sm" onclick="sendKey(8)">Xóa lùi</button>
+    <button class="btn-sm" onclick="sendKey(9)">Tab</button>
     <button class="btn-sm" onclick="sendKey(27)">Esc</button>
   </div>
 
-  <!-- System shortcuts, Multi-Monitor, Privacy Curtain & Laser Annotation tray -->
+  <!-- System shortcuts, Drag Lock, Multi-Monitor, Privacy Curtain & Laser Annotation tray -->
   <div id="shortcutTray" class="tray">
-    <button id="webrtcBtn" class="btn-sm" onclick="toggleWebRtcMode()">WebRTC H.264</button>
-    <button id="qualBtn" class="btn-sm active" onclick="toggleQualityPreset()">Siêu mượt</button>
+    <button id="dragLockBtn" class="btn-sm" onclick="toggleDragLock()">Giữ kéo</button>
     <button id="privBtn" class="btn-sm" onclick="togglePrivacyMode()">Màn hình riêng tư</button>
     <button id="laserBtn" class="btn-sm" onclick="toggleLaserMode()">Bút vẽ Laser</button>
     <button class="btn-sm" onclick="clearLaser()">Xóa nét</button>
     <button class="btn-sm" onclick="cycleMonitor()">Đổi màn hình</button>
     <button class="btn-sm" onclick="triggerMobileUpload()">Gửi tệp lên PC</button>
-    <button class="btn-sm" onclick="sendWheel(-3)">Cuộn lên</button>
-    <button class="btn-sm" onclick="sendWheel(3)">Cuộn xuống</button>
+    <button class="btn-sm" onclick="sendShortcut(4)">Ctrl + C</button>
+    <button class="btn-sm" onclick="sendShortcut(5)">Ctrl + V</button>
     <button class="btn-sm" onclick="sendShortcut(1)">Alt + Tab</button>
     <button class="btn-sm" onclick="sendShortcut(2)">Màn hình nền</button>
   </div>
@@ -214,29 +241,44 @@
 
 <script>
 let ws = null;
+let authenticated = false;
+let connecting = false;
+let connectTimer = null;
+let sessionEpoch = 0;
 let activePin = '';
+let sessionToken = '';
+let activeHostName = 'Máy tính';
 let trackpadMode = true;
 let laserMode = false;
 let privacyMode = false;
+let dragLockActive = false;
 let viewOnly = false;
-let smoothPreset = true;
-let webrtcPc = null;
-let webrtcDc = null;
-let webrtcActive = false;
-let webrtcAvailable = false;
-let webrtcWanted = true;
-let webrtcEncoder = '';
-let lastVideoFramesDecoded = 0;
-let lastVideoStatTime = performance.now();
 let framesCount = 0;
+let everReceivedFrame = false;
 let lastHudTick = performance.now();
 let lastRtt = 0;
 let moreState = 0; // 0: none, 1: shortcuts, 2: chat
 let drainingTiles = false;
+let mobileSpeechRec = null;
+let mobileSpeechActive = false;
 const tileBatchQueue = [];
+const MAX_QUEUED_BATCHES = 48;
+
+// Auto GPU H.264 WebRTC (background upgrade with silent fallback to WebSocket tiles)
+let webrtcPc = null;
+let webrtcDc = null;
+let webrtcActive = false;
+let webrtcRetryTimer = null;
+let lastWebRtcVideoFrames = 0;
+
+// Pinch-to-zoom & pan state
+let zoomScale = 1.0;
+let panX = 0;
+let panY = 0;
 
 const canvas = document.getElementById('screenCanvas');
 const webrtcVideo = document.getElementById('webrtcVideo');
+const viewTransform = document.getElementById('viewTransform');
 const ctx = canvas.getContext('2d', { alpha: false });
 
 // Release exclusive lock immediately if user closes or refreshes mobile tab
@@ -247,11 +289,26 @@ window.addEventListener('pagehide', () => {
   }
 });
 
-// Pre-fill PIN from URL query (?pin=123456) and guess mobile device name
+// Keep workspace viewport flush when iOS Safari / Android virtual keyboard opens
+if (window.visualViewport) {
+  const syncViewportHeight = () => {
+    const h = Math.round(window.visualViewport.height) + 'px';
+    document.documentElement.style.height = h;
+    document.body.style.height = h;
+    const w = document.getElementById('workspace');
+    if (w) w.style.height = h;
+  };
+  window.visualViewport.addEventListener('resize', syncViewportHeight);
+}
+
+// Pre-fill PIN from URL query (?pin=123456), scrub it from browser history, and guess device name
 (function init() {
   const params = new URLSearchParams(window.location.search);
   if (params.get('pin')) {
     document.getElementById('pinInput').value = params.get('pin');
+    try {
+      history.replaceState(null, '', window.location.pathname);
+    } catch (_) {}
   }
   const ua = navigator.userAgent || '';
   let guess = 'Điện thoại di động';
@@ -261,50 +318,112 @@ window.addEventListener('pagehide', () => {
   document.getElementById('devInput').value = guess;
 
   document.getElementById('pinInput').addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') connectWs();
   });
   document.getElementById('typeInput').addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { e.preventDefault(); sendTypedText(); }
   });
   document.getElementById('chatInput').addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { e.preventDefault(); sendChat(); }
   });
 })();
 
+function clearConnectTimer() {
+  if (connectTimer) {
+    clearTimeout(connectTimer);
+    connectTimer = null;
+  }
+}
+
 function connectWs() {
+  if (connecting) return;
   const pin = document.getElementById('pinInput').value.replace(/\s+/g, '');
   activePin = pin;
+  sessionToken = '';
   const dev = document.getElementById('devInput').value.trim() || 'Mobile Web';
   const errBox = document.getElementById('errBox');
+  const connectBtn = document.getElementById('connectBtn');
   errBox.textContent = '';
+
+  if (ws) {
+    try { ws.onclose = null; ws.onerror = null; ws.close(); } catch (_) {}
+    ws = null;
+  }
+
+  sessionEpoch++;
+  connecting = true;
+  authenticated = false;
+  connectBtn.disabled = true;
+  connectBtn.textContent = 'Đang kết nối...';
+
   tileBatchQueue.length = 0;
   framesCount = 0;
   lastRtt = 0;
   privacyMode = false;
+  laserMode = false;
+  trackpadMode = true;
   const pBtn = document.getElementById('privBtn');
   if (pBtn) pBtn.classList.remove('active');
+  const lBtn = document.getElementById('laserBtn');
+  if (lBtn) lBtn.classList.remove('active');
+  const mBtn = document.getElementById('modeBtn');
+  if (mBtn) {
+    mBtn.textContent = 'Trackpad';
+    mBtn.classList.add('active');
+  }
 
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-  ws = new WebSocket(proto + location.host + '/ws');
-  ws.binaryType = 'arraybuffer';
+  const sock = new WebSocket(proto + location.host + '/ws');
+  sock.binaryType = 'arraybuffer';
+  ws = sock;
 
-  ws.onopen = () => {
+  clearConnectTimer();
+  connectTimer = setTimeout(() => {
+    if (ws === sock && connecting && !authenticated) {
+      connecting = false;
+      connectBtn.disabled = false;
+      connectBtn.textContent = 'Kết nối vào máy tính';
+      errBox.textContent = 'Hết thời gian chờ kết nối tới máy tính (12 giây). Vui lòng thử lại.';
+      try { sock.onclose = null; sock.onerror = null; sock.close(); } catch (_) {}
+      if (ws === sock) ws = null;
+    }
+  }, 12000);
+
+  sock.onopen = () => {
+    if (ws !== sock) return;
     sendJson({ type: 'auth', pin: pin, device: dev });
   };
 
-  ws.onmessage = (ev) => {
+  sock.onmessage = (ev) => {
+    if (ws !== sock) return;
     if (typeof ev.data === 'string') {
-      handleJsonMsg(JSON.parse(ev.data));
+      try {
+        handleJsonMsg(JSON.parse(ev.data));
+      } catch (_) {}
     } else if (ev.data instanceof ArrayBuffer) {
       handleBinaryTilePacket(ev.data);
     }
   };
 
-  ws.onerror = () => {
+  sock.onerror = () => {
+    if (ws !== sock) return;
+    clearConnectTimer();
+    connecting = false;
+    connectBtn.disabled = false;
+    connectBtn.textContent = 'Kết nối vào máy tính';
     errBox.textContent = 'Không thể kết nối WebSocket tới máy tính';
   };
 
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    clearConnectTimer();
+    connecting = false;
+    authenticated = false;
+    connectBtn.disabled = false;
+    connectBtn.textContent = 'Kết nối vào máy tính';
     tileBatchQueue.length = 0;
     if (document.getElementById('workspace').style.display === 'flex') {
       returnToLogin('Phiên điều khiển đã kết thúc');
@@ -325,11 +444,12 @@ function handleBinaryTilePacket(buf) {
     const isFrameEnd = (rawFlagsCount & 0x8000) !== 0;
     const tileCount = rawFlagsCount & 0x7FFF;
 
-    // Send dual-window sequence ACK immediately before decoding so server paces smoothly over 5G
-    sendJson({ type: 'ack', s: seq, r: Math.round(lastRtt) });
-
     if (tileCount === 0) {
-      if (isFrameEnd) framesCount++;
+      sendJson({ type: 'ack', s: seq, r: Math.round(lastRtt) });
+      if (isFrameEnd) {
+        everReceivedFrame = true;
+        framesCount++;
+      }
       return;
     }
 
@@ -349,20 +469,28 @@ function handleBinaryTilePacket(buf) {
     }
 
     if (tiles.length > 0) {
-      tileBatchQueue.push({ sw, sh, tiles, isFrameEnd });
+      if (tileBatchQueue.length >= MAX_QUEUED_BATCHES) {
+        tileBatchQueue.splice(0, tileBatchQueue.length - MAX_QUEUED_BATCHES + 1);
+        // Yêu cầu keyframe mới khi hàng đợi tràn để không bị lệch/rách ô ảnh
+        sendJson({ type: 'quality' });
+      }
+      tileBatchQueue.push({ seq, sw, sh, tiles, isFrameEnd, epoch: sessionEpoch });
       if (!drainingTiles) {
         drainTileBatches();
       }
+    } else {
+      sendJson({ type: 'ack', s: seq, r: Math.round(lastRtt) });
     }
     return;
   }
 
   // Legacy full-frame JPEG fallback
-  sendJson({ type: 'ack', s: 0, r: Math.round(lastRtt) });
   tileBatchQueue.push({
+    seq: 0,
     sw: 0,
     sh: 0,
     isFrameEnd: true,
+    epoch: sessionEpoch,
     tiles: [{ tx: 0, ty: 0, tw: 0, th: 0, full: true, blob: new Blob([buf], { type: 'image/jpeg' }) }]
   });
   if (!drainingTiles) {
@@ -375,34 +503,53 @@ async function drainTileBatches() {
   try {
     while (tileBatchQueue.length > 0) {
       const batch = tileBatchQueue.shift();
+      if (batch.epoch !== sessionEpoch) {
+        continue;
+      }
       if (batch.sw > 0 && batch.sh > 0 && (canvas.width !== batch.sw || canvas.height !== batch.sh)) {
         canvas.width = batch.sw;
         canvas.height = batch.sh;
       }
 
       if (window.createImageBitmap) {
-        const bitmaps = await Promise.all(batch.tiles.map(t => createImageBitmap(t.blob)));
-        for (let i = 0; i < bitmaps.length; i++) {
-          const t = batch.tiles[i];
-          const bmp = bitmaps[i];
-          if (t.full) {
-            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-              canvas.width = bmp.width;
-              canvas.height = bmp.height;
+        const settled = await Promise.allSettled(batch.tiles.map(t => createImageBitmap(t.blob)));
+        try {
+          if (batch.epoch === sessionEpoch) {
+            for (let i = 0; i < settled.length; i++) {
+              const res = settled[i];
+              if (res.status !== 'fulfilled' || !res.value) continue;
+              const t = batch.tiles[i];
+              const bmp = res.value;
+              if (t.full) {
+                if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                  canvas.width = bmp.width;
+                  canvas.height = bmp.height;
+                }
+                ctx.drawImage(bmp, 0, 0);
+              } else {
+                ctx.drawImage(bmp, t.tx, t.ty, t.tw, t.th);
+              }
             }
-            ctx.drawImage(bmp, 0, 0);
-          } else {
-            ctx.drawImage(bmp, t.tx, t.ty, t.tw, t.th);
           }
-          bmp.close();
+        } finally {
+          for (let i = 0; i < settled.length; i++) {
+            if (settled[i].status === 'fulfilled' && settled[i].value) {
+              try { settled[i].value.close(); } catch (_) {}
+            }
+          }
         }
       } else {
         for (let i = 0; i < batch.tiles.length; i++) {
+          if (batch.epoch !== sessionEpoch) break;
           await drawTileFallback(batch.tiles[i]);
         }
       }
-      if (batch.isFrameEnd !== false) {
-        framesCount++;
+      if (batch.epoch === sessionEpoch) {
+        sendJson({ type: 'ack', s: batch.seq || 0, r: Math.round(lastRtt) });
+        if (batch.isFrameEnd !== false) {
+          everReceivedFrame = true;
+          framesCount++;
+        }
       }
     }
   } catch (_) {
@@ -436,53 +583,45 @@ function drawTileFallback(tile) {
   });
 }
 
-function toggleQualityPreset() {
-  smoothPreset = !smoothPreset;
-  const btn = document.getElementById('qualBtn');
-  btn.textContent = smoothPreset ? 'Siêu mượt' : 'Rõ nét HD';
-  btn.classList.toggle('active', smoothPreset);
-  sendJson({ type: 'quality', preset: smoothPreset ? 'smooth' : 'hd' });
-  flashBanner(smoothPreset ? 'Đã bật chế độ Siêu mượt (Ô lưới 8x6 tốc độ cao)' : 'Đã bật chế độ Rõ nét HD');
-}
-
 function handleJsonMsg(msg) {
   if (msg.type === 'auth_result') {
+    clearConnectTimer();
+    connecting = false;
+    const connectBtn = document.getElementById('connectBtn');
+    connectBtn.disabled = false;
+    connectBtn.textContent = 'Kết nối vào máy tính';
     if (!msg.ok) {
+      authenticated = false;
       document.getElementById('errBox').textContent = msg.msg || 'Từ chối xác thực';
       if (ws) ws.close();
       return;
     }
+    authenticated = true;
+    sessionToken = msg.sessionToken || '';
+    activeHostName = msg.host || 'Máy tính';
     viewOnly = !!msg.viewOnly;
-    webrtcAvailable = !!msg.webrtcAvailable;
-    document.getElementById('hostTitle').textContent = msg.host + (viewOnly ? ' (Chỉ xem)' : '');
+    document.getElementById('chatHistory').innerHTML = '';
+    closeAllTrays();
+    document.getElementById('hostTitle').textContent = activeHostName + (viewOnly ? ' (Chỉ xem)' : '');
     document.getElementById('loginScreen').style.display = 'none';
     document.getElementById('workspace').style.display = 'flex';
+    resetZoom();
     lastHudTick = performance.now();
-    // Measure RTT immediately upon authentication
     sendJson({ type: 'ping', t: Date.now() });
-    flashBanner(viewOnly ? 'Đang ở chế độ Chỉ xem màn hình' : 'Chế độ Trackpad: Vuốt để di chuột, chạm để nhấp');
-    if (webrtcAvailable && webrtcWanted && window.RTCPeerConnection) {
-      startWebRtcSession();
+    flashBanner(viewOnly ? 'Đang ở chế độ Chỉ xem màn hình' : 'Trackpad: Vuốt rê chuột • Chạm nhấp • 2 ngón phóng to / cuộn');
+    if (msg.webrtcAvailable && window.RTCPeerConnection) {
+      startAutoWebRtc(sessionEpoch);
     }
   } else if (msg.type === 'webrtc_state') {
-    webrtcEncoder = msg.encoder || '';
-    const wBtn = document.getElementById('webrtcBtn');
     if (msg.active) {
       setWebRtcVisualActive(true);
-      if (wBtn) {
-        wBtn.textContent = 'WebRTC ' + (msg.hw ? 'HW' : 'SW');
-        wBtn.classList.add('active');
-      }
-      flashBanner('Đã bật WebRTC H.264 60 FPS (' + webrtcEncoder + (msg.hw ? ' — Phần cứng GPU' : ' — CPU') + ')');
-    } else {
+      flashBanner('Đã bật luồng hình ảnh tăng tốc ' + (msg.hw ? 'GPU H.264' : 'H.264'));
+    } else if (webrtcActive) {
       setWebRtcVisualActive(false);
-      if (wBtn) {
-        wBtn.textContent = 'WebRTC H.264';
-        wBtn.classList.remove('active');
-      }
     }
   } else if (msg.type === 'perm') {
     viewOnly = !!msg.viewOnly;
+    document.getElementById('hostTitle').textContent = activeHostName + (viewOnly ? ' (Chỉ xem)' : '');
     if (viewOnly && privacyMode) {
       privacyMode = false;
       const pBtn = document.getElementById('privBtn');
@@ -518,20 +657,42 @@ function handleJsonMsg(msg) {
 }
 
 function returnToLogin(reason) {
-  stopWebRtcSession(false);
+  clearConnectTimer();
+  sessionEpoch++;
+  authenticated = false;
+  connecting = false;
+  sessionToken = '';
   privacyMode = false;
+  laserMode = false;
+  dragLockActive = false;
+  trackpadMode = true;
+  tileBatchQueue.length = 0;
+  everReceivedFrame = false;
+  stopMobileSpeech();
+  stopAutoWebRtc();
+  resetZoom();
+  document.getElementById('workspace').classList.remove('compact-bars');
+  releaseAllHeldMouseButtons();
+  closeAllTrays();
+  const dBtn = document.getElementById('dragLockBtn');
+  if (dBtn) dBtn.classList.remove('active');
   const pBtn = document.getElementById('privBtn');
   if (pBtn) pBtn.classList.remove('active');
+  const lBtn = document.getElementById('laserBtn');
+  if (lBtn) lBtn.classList.remove('active');
+  const mBtn = document.getElementById('modeBtn');
+  if (mBtn) {
+    mBtn.textContent = 'Trackpad';
+    mBtn.classList.add('active');
+  }
+  const connectBtn = document.getElementById('connectBtn');
+  if (connectBtn) {
+    connectBtn.disabled = false;
+    connectBtn.textContent = 'Kết nối vào máy tính';
+  }
   document.getElementById('workspace').style.display = 'none';
   document.getElementById('loginScreen').style.display = 'flex';
   document.getElementById('errBox').textContent = reason || '';
-}
-
-function disconnectWs() {
-  stopWebRtcSession(true);
-  sendJson({ type: 'exit' });
-  if (ws) ws.close();
-  returnToLogin('Đã ngắt kết nối');
 }
 
 function setWebRtcVisualActive(active) {
@@ -540,84 +701,17 @@ function setWebRtcVisualActive(active) {
     webrtcVideo.style.display = webrtcActive ? 'block' : 'none';
     canvas.style.display = webrtcActive ? 'none' : 'block';
   }
-}
-
-async function startWebRtcSession() {
-  stopWebRtcSession(false);
-  if (!window.RTCPeerConnection) {
-    flashBanner('Trình duyệt không hỗ trợ WebRTC — đang dùng luồng JPEG');
-    return;
-  }
-  try {
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    });
-    webrtcPc = pc;
-    pc.addTransceiver('video', { direction: 'recvonly' });
-    const dc = pc.createDataChannel('ctrl', { ordered: true });
-    webrtcDc = dc;
-
-    pc.ontrack = (ev) => {
-      if (ev.streams && ev.streams[0]) {
-        webrtcVideo.srcObject = ev.streams[0];
-      } else {
-        webrtcVideo.srcObject = new MediaStream([ev.track]);
-      }
-      webrtcVideo.play().catch(() => {});
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (webrtcPc !== pc) return;
-      if (pc.connectionState === 'connected') {
-        lastVideoFramesDecoded = 0;
-        lastVideoStatTime = performance.now();
-        setWebRtcVisualActive(true);
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        setWebRtcVisualActive(false);
-        sendJson({ type: 'video_mode', mode: 'jpeg' });
-      }
-    };
-
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await new Promise((resolve) => {
-      if (pc.iceGatheringState === 'complete') return resolve();
-      const timer = setTimeout(resolve, 2500);
-      pc.addEventListener('icegatheringstatechange', () => {
-        if (pc.iceGatheringState === 'complete') {
-          clearTimeout(timer);
-          resolve();
-        }
-      });
-    });
-
-    const resp = await fetch('/api/webrtc/signal?pin=' + encodeURIComponent(activePin), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-DA-Pin': activePin,
-        'X-Pinggy-No-Screen': '1'
-      },
-      body: JSON.stringify({
-        type: pc.localDescription.type,
-        sdp: pc.localDescription.sdp,
-        maxBitrate: 2500,
-        fps: 60
-      })
-    });
-    const ans = await resp.json();
-    if (!ans || !ans.ok || !ans.sdp) {
-      stopWebRtcSession(false);
-      return;
-    }
-    webrtcEncoder = ans.encoder || '';
-    await pc.setRemoteDescription({ type: ans.type || 'answer', sdp: ans.sdp });
-  } catch (_) {
-    stopWebRtcSession(false);
+  if (!webrtcActive && authenticated) {
+    sendJson({ type: 'quality' });
   }
 }
 
-function stopWebRtcSession(notifyServer) {
+function stopAutoWebRtc() {
+  if (webrtcRetryTimer) {
+    clearTimeout(webrtcRetryTimer);
+    webrtcRetryTimer = null;
+  }
+  setWebRtcVisualActive(false);
   if (webrtcDc) {
     try { webrtcDc.close(); } catch (_) {}
     webrtcDc = null;
@@ -627,39 +721,117 @@ function stopWebRtcSession(notifyServer) {
     webrtcPc = null;
   }
   if (webrtcVideo) {
-    webrtcVideo.srcObject = null;
+    try { webrtcVideo.srcObject = null; } catch (_) {}
   }
-  setWebRtcVisualActive(false);
-  const wBtn = document.getElementById('webrtcBtn');
-  if (wBtn) {
-    wBtn.textContent = 'WebRTC H.264';
-    wBtn.classList.remove('active');
-  }
-  if (notifyServer) {
-    sendJson({ type: 'video_mode', mode: 'jpeg' });
+  lastWebRtcVideoFrames = 0;
+}
+
+async function startAutoWebRtc(expectedEpoch) {
+  stopAutoWebRtc();
+  if (!window.RTCPeerConnection || !authenticated || sessionEpoch !== expectedEpoch) return;
+  try {
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }]
+    });
+    webrtcPc = pc;
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    const dc = pc.createDataChannel('ctrl', { ordered: false, maxRetransmits: 0 });
+    webrtcDc = dc;
+
+    pc.ontrack = (ev) => {
+      if (webrtcPc !== pc || sessionEpoch !== expectedEpoch) return;
+      webrtcVideo.srcObject = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+      webrtcVideo.play().catch(() => {});
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (webrtcPc !== pc) return;
+      const st = pc.connectionState;
+      if (st === 'connected') {
+        lastWebRtcVideoFrames = 0;
+        setWebRtcVisualActive(true);
+      } else if (st === 'failed' || st === 'closed' || st === 'disconnected') {
+        setWebRtcVisualActive(false);
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await new Promise((resolve) => {
+      if (pc.iceGatheringState === 'complete') return resolve();
+      const t = setTimeout(resolve, 2000);
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === 'complete') {
+          clearTimeout(t);
+          resolve();
+        }
+      };
+    });
+    if (webrtcPc !== pc || sessionEpoch !== expectedEpoch || !authenticated) {
+      try { pc.close(); } catch (_) {}
+      return;
+    }
+
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-DA-Pin': activePin,
+      'X-Pinggy-No-Screen': '1'
+    };
+    if (sessionToken) headers['X-DA-Session'] = sessionToken;
+    const resp = await fetch('/api/webrtc/signal', {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({
+        type: pc.localDescription.type,
+        sdp: pc.localDescription.sdp,
+        maxBitrate: 5500,
+        fps: 60
+      })
+    });
+    if (!resp.ok) {
+      stopAutoWebRtc();
+      return;
+    }
+    const ans = await resp.json();
+    if (!ans || !ans.ok || !ans.sdp || webrtcPc !== pc || sessionEpoch !== expectedEpoch) {
+      stopAutoWebRtc();
+      return;
+    }
+    await pc.setRemoteDescription({ type: ans.type || 'answer', sdp: ans.sdp });
+    // Nếu sau 6 giây WebRTC không kết nối (NAT 4G chặn UDP), đóng gọn để giữ nguyên WebSocket JPEG nhanh
+    webrtcRetryTimer = setTimeout(() => {
+      if (webrtcPc === pc && pc.connectionState !== 'connected') {
+        stopAutoWebRtc();
+      }
+    }, 6000);
+  } catch (_) {
+    stopAutoWebRtc();
   }
 }
 
-function toggleWebRtcMode() {
-  if (webrtcActive || webrtcPc) {
-    webrtcWanted = false;
-    stopWebRtcSession(true);
-    flashBanner('Đã chuyển về chế độ JPEG ô lưới (rõ nét chữ)');
-  } else {
-    webrtcWanted = true;
-    flashBanner('Đang thương lượng luồng WebRTC H.264 60 FPS...');
-    startWebRtcSession();
+function sendControlJson(obj) {
+  if (webrtcActive && webrtcDc && webrtcDc.readyState === 'open') {
+    const t = obj.type;
+    if (t === 'move' || t === 'relmove' || t === 'wheel' || t === 'annotate') {
+      try {
+        webrtcDc.send(JSON.stringify(obj));
+        return;
+      } catch (_) {}
+    }
   }
+  sendJson(obj);
+}
+
+function disconnectWs() {
+  stopAutoWebRtc();
+  sendJson({ type: 'exit' });
+  if (ws) {
+    try { ws.close(); } catch (_) {}
+  }
+  returnToLogin('Đã ngắt kết nối');
 }
 
 function sendJson(obj) {
-  const isCtrl = obj && (obj.type === 'move' || obj.type === 'relmove' || obj.type === 'click'
-    || obj.type === 'dblclick' || obj.type === 'mouse' || obj.type === 'wheel'
-    || obj.type === 'key' || obj.type === 'annotate' || obj.type === 'clear_annot');
-  if (isCtrl && webrtcActive && webrtcDc && webrtcDc.readyState === 'open') {
-    webrtcDc.send(JSON.stringify(obj));
-    return;
-  }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
   }
@@ -670,153 +842,444 @@ function updateHudDisplay(resetWindow) {
   if (resetWindow) {
     const now = performance.now();
     const elapsedSec = Math.max(0.25, (now - lastHudTick) / 1000);
-    displayedFps = Math.round(framesCount / elapsedSec);
+    if (webrtcActive && webrtcVideo && webrtcVideo.getVideoPlaybackQuality) {
+      const q = webrtcVideo.getVideoPlaybackQuality();
+      const total = q ? (q.totalVideoFrames || 0) : 0;
+      const delta = Math.max(0, total - lastWebRtcVideoFrames);
+      lastWebRtcVideoFrames = total;
+      displayedFps = Math.round(delta / elapsedSec);
+    } else {
+      displayedFps = Math.round(framesCount / elapsedSec);
+    }
     framesCount = 0;
     lastHudTick = now;
   }
   const rttText = lastRtt > 0 ? (lastRtt + ' ms') : '... ms';
-  document.getElementById('hudText').textContent = displayedFps + ' FPS | ' + rttText;
+  if (displayedFps === 0 && everReceivedFrame && !webrtcActive) {
+    document.getElementById('hudText').textContent = 'Tĩnh | ' + rttText;
+  } else {
+    document.getElementById('hudText').textContent = displayedFps + ' FPS | ' + rttText;
+  }
 }
 
-// HUD FPS & Ping updater (pulls real H.264 decoded FPS via getStats when WebRTC is active)
-setInterval(async () => {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+// HUD FPS & Ping updater
+setInterval(() => {
+  if (authenticated && ws && ws.readyState === WebSocket.OPEN) {
     sendJson({ type: 'ping', t: Date.now() });
-    if (webrtcActive && webrtcPc && webrtcPc.getStats) {
-      try {
-        const stats = await webrtcPc.getStats();
-        stats.forEach(s => {
-          if (s.type === 'inbound-rtp' && s.kind === 'video') {
-            const now = performance.now();
-            const dt = Math.max(0.25, (now - lastVideoStatTime) / 1000);
-            const df = Math.max(0, (s.framesDecoded || 0) - lastVideoFramesDecoded);
-            displayedFps = Math.round(df / dt);
-            lastVideoFramesDecoded = s.framesDecoded || 0;
-            lastVideoStatTime = now;
-          }
-          if (s.type === 'candidate-pair' && s.state === 'succeeded' && s.currentRoundTripTime) {
-            lastRtt = Math.round(s.currentRoundTripTime * 1000);
-          }
-        });
-        updateHudDisplay(false);
-        return;
-      } catch (_) {}
-    }
     updateHudDisplay(true);
   }
 }, 1000);
 
-// Touch & Mouse interaction on stage
+// Touch & Mouse interaction on stage (Pinch-to-Zoom, 2-Finger Scroll/Pan, Double-Tap, Drag Lock)
 const stage = document.getElementById('stage');
+let activeTouchId = null;
+let multiTouchActive = false;
+let pinchStartDist = 0;
+let pinchStartScale = 1.0;
+let lastTwoMidX = 0, lastTwoMidY = 0;
+let twoFingerScrollAccum = 0;
 let lastTouchX = 0, lastTouchY = 0;
 let touchStartTime = 0, movedDist = 0;
-let lastTapTime = 0;
+let lastSingleTapTime = 0;
+let lastTouchEndTime = 0;
 let accumDx = 0, accumDy = 0;
 let lastMoveSent = 0;
+const heldMouseButtons = new Set();
 
-function canvasNormCoords(clientX, clientY) {
-  const el = webrtcActive ? webrtcVideo : canvas;
+function applyZoomTransform() {
+  const maxPanX = Math.max(0, (stage.clientWidth * (zoomScale - 1)) / 2);
+  const maxPanY = Math.max(0, (stage.clientHeight * (zoomScale - 1)) / 2);
+  panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
+  panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+  viewTransform.style.transform = zoomScale <= 1.01
+    ? 'none'
+    : `translate(${panX.toFixed(1)}px, ${panY.toFixed(1)}px) scale(${zoomScale.toFixed(3)})`;
+  const zBtn = document.getElementById('zoomResetBtn');
+  if (zBtn) {
+    if (zoomScale > 1.05) {
+      zBtn.style.display = 'inline-block';
+      zBtn.textContent = Math.round(zoomScale * 100) + '% ✕';
+    } else {
+      zBtn.style.display = 'none';
+    }
+  }
+}
+
+function resetZoom() {
+  zoomScale = 1.0;
+  panX = 0;
+  panY = 0;
+  applyZoomTransform();
+}
+
+function toggleCompactMode() {
+  document.getElementById('workspace').classList.toggle('compact-bars');
+}
+
+function activeMediaElement() {
+  return (webrtcActive && webrtcVideo && webrtcVideo.videoWidth > 0) ? webrtcVideo : canvas;
+}
+
+function canvasNormCoords(clientX, clientY, requireInside) {
+  const el = activeMediaElement();
   const r = el.getBoundingClientRect();
-  if (r.width <= 1 || r.height <= 1) return null;
-  const rx = Math.max(0, Math.min(r.width - 1, clientX - r.left));
-  const ry = Math.max(0, Math.min(r.height - 1, clientY - r.top));
+  const natW = (el === webrtcVideo) ? webrtcVideo.videoWidth : canvas.width;
+  const natH = (el === webrtcVideo) ? webrtcVideo.videoHeight : canvas.height;
+  const boxW = r.width;
+  const boxH = r.height;
+  if (boxW <= 1 || boxH <= 1 || natW <= 0 || natH <= 0) return null;
+
+  // Tính chính xác vùng ảnh thật bên trong canvas/video (object-fit: contain + zoom transform)
+  const scale = Math.min(boxW / natW, boxH / natH);
+  const drawW = natW * scale;
+  const drawH = natH * scale;
+  const imgLeft = r.left + (boxW - drawW) / 2;
+  const imgTop = r.top + (boxH - drawH) / 2;
+
+  const localX = clientX - imgLeft;
+  const localY = clientY - imgTop;
+  if (requireInside && (localX < 0 || localY < 0 || localX > drawW || localY > drawH)) {
+    return null;
+  }
+  const rx = Math.max(0, Math.min(drawW - 1, localX));
+  const ry = Math.max(0, Math.min(drawH - 1, localY));
   return {
-    nx: Math.round((rx / (r.width - 1)) * 65535),
-    ny: Math.round((ry / (r.height - 1)) * 65535)
+    nx: Math.round((rx / Math.max(1, drawW - 1)) * 65535),
+    ny: Math.round((ry / Math.max(1, drawH - 1)) * 65535)
   };
 }
 
+function flushTrackpadAccum() {
+  const ix = Math.trunc(accumDx);
+  const iy = Math.trunc(accumDy);
+  if (ix !== 0 || iy !== 0) {
+    sendControlJson({ type: 'relmove', dx: ix, dy: iy });
+  }
+  accumDx = 0;
+  accumDy = 0;
+}
+
+function releaseAllHeldMouseButtons() {
+  if (dragLockActive) {
+    dragLockActive = false;
+    const dBtn = document.getElementById('dragLockBtn');
+    if (dBtn) dBtn.classList.remove('active');
+    sendJson({ type: 'mouse', btn: 1, down: false, nx: -1, ny: -1 });
+  }
+  if (heldMouseButtons.size === 0) return;
+  for (const btn of Array.from(heldMouseButtons)) {
+    sendJson({ type: 'mouse', btn: btn, down: false, nx: -1, ny: -1 });
+  }
+  heldMouseButtons.clear();
+  prevNormCoord = null;
+}
+
+window.addEventListener('blur', releaseAllHeldMouseButtons);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseAllHeldMouseButtons();
+});
+
+// Gõ phím trực tiếp khi dùng trình duyệt PC hoặc máy tính bảng gắn bàn phím ngoài
+window.addEventListener('keydown', (e) => {
+  if (!authenticated || viewOnly) return;
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.ctrlKey && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'c') { e.preventDefault(); sendShortcut(4); return; }
+    if (k === 'v') { e.preventDefault(); sendShortcut(5); return; }
+  }
+  const specialMap = {
+    Enter: 10, Backspace: 8, Tab: 9, Escape: 27, Delete: 127,
+    ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+    Home: 36, End: 35, PageUp: 33, PageDown: 34, ' ': 32
+  };
+  if (specialMap[e.key] !== undefined) {
+    e.preventDefault();
+    sendKey(specialMap[e.key]);
+    return;
+  }
+  if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key && e.key.length === 1) {
+    e.preventDefault();
+    sendJson({ type: 'text', value: e.key });
+  }
+});
+
 let prevNormCoord = null;
 
+function findTrackedTouch(touchList) {
+  if (activeTouchId === null) return null;
+  for (let i = 0; i < touchList.length; i++) {
+    if (touchList[i].identifier === activeTouchId) return touchList[i];
+  }
+  return null;
+}
+
 stage.addEventListener('touchstart', (e) => {
+  if (e.target && (e.target.id === 'zoomResetBtn' || e.target.id === 'exitCompactBtn')) {
+    return;
+  }
+  if (e.touches.length >= 2) {
+    multiTouchActive = true;
+    activeTouchId = null;
+    prevNormCoord = null;
+    accumDx = 0;
+    accumDy = 0;
+    twoFingerScrollAccum = 0;
+    const t0 = e.touches[0], t1 = e.touches[1];
+    pinchStartDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+    pinchStartScale = zoomScale;
+    lastTwoMidX = (t0.clientX + t1.clientX) / 2;
+    lastTwoMidY = (t0.clientY + t1.clientY) / 2;
+    e.preventDefault();
+    return;
+  }
   if (e.touches.length === 1) {
     const t = e.touches[0];
+    activeTouchId = t.identifier;
+    multiTouchActive = false;
     lastTouchX = t.clientX;
     lastTouchY = t.clientY;
     touchStartTime = Date.now();
     movedDist = 0;
-    prevNormCoord = canvasNormCoords(t.clientX, t.clientY);
+    accumDx = 0;
+    accumDy = 0;
+    prevNormCoord = canvasNormCoords(t.clientX, t.clientY, true);
   }
   e.preventDefault();
 }, { passive: false });
 
 stage.addEventListener('touchmove', (e) => {
-  if (e.touches.length === 1) {
-    const t = e.touches[0];
-    if (laserMode) {
-      const cur = canvasNormCoords(t.clientX, t.clientY);
-      if (cur && prevNormCoord) {
-        sendJson({ type: 'annotate', x1: prevNormCoord.nx, y1: prevNormCoord.ny, x2: cur.nx, y2: cur.ny, c: 0 });
-      }
-      prevNormCoord = cur;
-      e.preventDefault();
-      return;
-    }
-    if (viewOnly) {
-      e.preventDefault();
-      return;
-    }
-    const dx = t.clientX - lastTouchX;
-    const dy = t.clientY - lastTouchY;
-    lastTouchX = t.clientX;
-    lastTouchY = t.clientY;
-    movedDist += Math.hypot(dx, dy);
+  if (multiTouchActive && e.touches.length >= 2) {
+    const t0 = e.touches[0], t1 = e.touches[1];
+    const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+    const midX = (t0.clientX + t1.clientX) / 2;
+    const midY = (t0.clientY + t1.clientY) / 2;
+    const dMidX = midX - lastTwoMidX;
+    const dMidY = midY - lastTwoMidY;
+    lastTwoMidX = midX;
+    lastTwoMidY = midY;
 
-    const now = performance.now();
-    if (trackpadMode) {
-      const gain = 1.75;
-      accumDx += dx * gain;
-      accumDy += dy * gain;
-      if (now - lastMoveSent >= 12) {
-        const ix = Math.trunc(accumDx);
-        const iy = Math.trunc(accumDy);
-        if (ix !== 0 || iy !== 0) {
-          sendJson({ type: 'relmove', dx: ix, dy: iy });
-          accumDx -= ix;
-          accumDy -= iy;
-          lastMoveSent = now;
-        }
+    const distRatio = pinchStartDist > 20 ? (dist / pinchStartDist) : 1.0;
+    const isPinching = Math.abs(distRatio - 1.0) > 0.08;
+
+    if (isPinching || zoomScale > 1.05) {
+      if (pinchStartDist > 20) {
+        zoomScale = Math.max(1.0, Math.min(4.0, pinchStartScale * distRatio));
       }
-    } else if (now - lastMoveSent >= 14) {
-      const c = canvasNormCoords(t.clientX, t.clientY);
-      if (c) {
-        sendJson({ type: 'move', nx: c.nx, ny: c.ny });
+      if (zoomScale > 1.02) {
+        panX += dMidX;
+        panY += dMidY;
+      } else {
+        panX = 0;
+        panY = 0;
+      }
+      applyZoomTransform();
+    } else if (!viewOnly && !laserMode) {
+      // Kéo song song 2 ngón khi đang ở 100% -> Cuộn trang mượt trên PC
+      twoFingerScrollAccum += dMidY;
+      if (Math.abs(twoFingerScrollAccum) >= 18) {
+        const steps = Math.trunc(twoFingerScrollAccum / 18);
+        twoFingerScrollAccum -= steps * 18;
+        sendControlJson({ type: 'wheel', delta: -steps * 2 });
+      }
+    }
+    e.preventDefault();
+    return;
+  }
+  if (multiTouchActive || e.touches.length !== 1) {
+    e.preventDefault();
+    return;
+  }
+  const t = findTrackedTouch(e.touches);
+  if (!t) {
+    e.preventDefault();
+    return;
+  }
+  if (laserMode) {
+    const cur = canvasNormCoords(t.clientX, t.clientY, true);
+    if (cur && prevNormCoord) {
+      sendControlJson({ type: 'annotate', x1: prevNormCoord.nx, y1: prevNormCoord.ny, x2: cur.nx, y2: cur.ny, c: 0 });
+    }
+    prevNormCoord = cur;
+    e.preventDefault();
+    return;
+  }
+  if (viewOnly) {
+    e.preventDefault();
+    return;
+  }
+  const dx = t.clientX - lastTouchX;
+  const dy = t.clientY - lastTouchY;
+  lastTouchX = t.clientX;
+  lastTouchY = t.clientY;
+  movedDist += Math.hypot(dx, dy);
+
+  const now = performance.now();
+  if (trackpadMode) {
+    const gain = 1.85 / Math.sqrt(Math.max(1.0, zoomScale));
+    accumDx += dx * gain;
+    accumDy += dy * gain;
+    if (now - lastMoveSent >= 10) {
+      const ix = Math.trunc(accumDx);
+      const iy = Math.trunc(accumDy);
+      if (ix !== 0 || iy !== 0) {
+        sendControlJson({ type: 'relmove', dx: ix, dy: iy });
+        accumDx -= ix;
+        accumDy -= iy;
         lastMoveSent = now;
+      }
+    }
+  } else if (now - lastMoveSent >= 12) {
+    const c = canvasNormCoords(t.clientX, t.clientY, true);
+    if (c) {
+      sendControlJson({ type: 'move', nx: c.nx, ny: c.ny });
+      lastMoveSent = now;
+    }
+  }
+  e.preventDefault();
+}, { passive: false });
+
+stage.addEventListener('touchcancel', (e) => {
+  activeTouchId = null;
+  multiTouchActive = false;
+  prevNormCoord = null;
+  accumDx = 0;
+  accumDy = 0;
+  twoFingerScrollAccum = 0;
+  e.preventDefault();
+}, { passive: false });
+
+stage.addEventListener('touchend', (e) => {
+  if (e.target && (e.target.id === 'zoomResetBtn' || e.target.id === 'exitCompactBtn')) {
+    return;
+  }
+  lastTouchEndTime = Date.now();
+  if (e.touches.length > 0) {
+    e.preventDefault();
+    return;
+  }
+  const wasMulti = multiTouchActive;
+  const endedTracked = (activeTouchId !== null);
+  activeTouchId = null;
+  multiTouchActive = false;
+  prevNormCoord = null;
+  twoFingerScrollAccum = 0;
+  if (trackpadMode && !wasMulti && endedTracked && !laserMode && !viewOnly) {
+    flushTrackpadAccum();
+  } else {
+    accumDx = 0;
+    accumDy = 0;
+  }
+  if (wasMulti || !endedTracked || laserMode || viewOnly) {
+    e.preventDefault();
+    return;
+  }
+  const now = Date.now();
+  const elapsed = now - touchStartTime;
+  if (movedDist < 10) {
+    if (elapsed >= 480) {
+      if (trackpadMode) {
+        sendJson({ type: 'click', btn: 3, nx: -1, ny: -1 });
+      } else {
+        const c = canvasNormCoords(lastTouchX, lastTouchY, true);
+        if (c) sendJson({ type: 'click', btn: 3, nx: c.nx, ny: c.ny });
+      }
+      lastSingleTapTime = 0;
+    } else if (now - lastSingleTapTime < 280) {
+      // Nhấn đúp nhanh -> gửi Double-Click
+      if (trackpadMode) {
+        sendJson({ type: 'dblclick', nx: -1, ny: -1 });
+      } else {
+        const c = canvasNormCoords(lastTouchX, lastTouchY, true);
+        if (c) sendJson({ type: 'dblclick', nx: c.nx, ny: c.ny });
+      }
+      lastSingleTapTime = 0;
+    } else {
+      lastSingleTapTime = now;
+      if (trackpadMode) {
+        sendJson({ type: 'click', btn: 1, nx: -1, ny: -1 });
+      } else {
+        const c = canvasNormCoords(lastTouchX, lastTouchY, true);
+        if (c) sendJson({ type: 'click', btn: 1, nx: c.nx, ny: c.ny });
       }
     }
   }
   e.preventDefault();
 }, { passive: false });
 
-stage.addEventListener('touchend', (e) => {
-  prevNormCoord = null;
-  if (laserMode || viewOnly) {
-    e.preventDefault();
+function toggleDragLock() {
+  if (viewOnly) {
+    flashBanner('Chế độ Chỉ xem không thể giữ kéo chuột');
     return;
   }
-  const elapsed = Date.now() - touchStartTime;
-  if (movedDist < 10) {
-    if (elapsed >= 480) {
-      // Long press -> Right click
-      if (trackpadMode) {
-        sendJson({ type: 'click', btn: 3, nx: -1, ny: -1 });
-      } else {
-        const c = canvasNormCoords(lastTouchX, lastTouchY);
-        if (c) sendJson({ type: 'click', btn: 3, nx: c.nx, ny: c.ny });
-      }
-    } else {
-      const now = Date.now();
-      const isDouble = (now - lastTapTime) < 280;
-      lastTapTime = now;
-      if (trackpadMode) {
-        sendJson({ type: isDouble ? 'dblclick' : 'click', btn: 1, nx: -1, ny: -1 });
-      } else {
-        const c = canvasNormCoords(lastTouchX, lastTouchY);
-        if (c) sendJson({ type: isDouble ? 'dblclick' : 'click', btn: 1, nx: c.nx, ny: c.ny });
-      }
+  dragLockActive = !dragLockActive;
+  const btn = document.getElementById('dragLockBtn');
+  if (btn) btn.classList.toggle('active', dragLockActive);
+  sendJson({ type: 'mouse', btn: 1, down: dragLockActive, nx: -1, ny: -1 });
+  flashBanner(dragLockActive
+    ? 'Đang giữ chuột trái — Vuốt Trackpad để bôi đen chữ hoặc kéo cửa sổ, bấm lại để thả'
+    : 'Đã thả giữ chuột trái');
+}
+
+// Hỗ trợ chuột & con lăn khi mở thử trên trình duyệt PC hoặc máy tính bảng gắn chuột
+stage.addEventListener('contextmenu', (e) => e.preventDefault());
+
+stage.addEventListener('mousedown', (e) => {
+  if (e.target && (e.target.id === 'zoomResetBtn' || e.target.id === 'exitCompactBtn')) return;
+  if (Date.now() - lastTouchEndTime < 500) return;
+  const c = canvasNormCoords(e.clientX, e.clientY, true);
+  if (!c) return;
+  if (laserMode) {
+    if (e.button === 0) {
+      heldMouseButtons.add(1);
+      prevNormCoord = c;
     }
+    return;
   }
+  if (viewOnly) return;
+  const btn = e.button === 2 ? 3 : (e.button === 1 ? 2 : 1);
+  heldMouseButtons.add(btn);
+  sendJson({ type: 'mouse', btn: btn, down: true, nx: c.nx, ny: c.ny });
+});
+
+stage.addEventListener('mousemove', (e) => {
+  if (Date.now() - lastTouchEndTime < 500) return;
+  const now = performance.now();
+  if (now - lastMoveSent < 10) return;
+  const c = canvasNormCoords(e.clientX, e.clientY, !heldMouseButtons.size);
+  if (!c) return;
+  if (laserMode) {
+    if (heldMouseButtons.has(1) && prevNormCoord) {
+      sendControlJson({ type: 'annotate', x1: prevNormCoord.nx, y1: prevNormCoord.ny, x2: c.nx, y2: c.ny, c: 0 });
+      prevNormCoord = c;
+      lastMoveSent = now;
+    }
+    return;
+  }
+  if (viewOnly) return;
+  sendControlJson({ type: 'move', nx: c.nx, ny: c.ny });
+  lastMoveSent = now;
+});
+
+window.addEventListener('mouseup', (e) => {
+  if (heldMouseButtons.size === 0) return;
+  const btn = e.button === 2 ? 3 : (e.button === 1 ? 2 : 1);
+  const hadBtn = heldMouseButtons.delete(btn);
+  if (heldMouseButtons.size === 0) {
+    prevNormCoord = null;
+  }
+  if (!hadBtn || Date.now() - lastTouchEndTime < 500 || laserMode || viewOnly) return;
+  const c = canvasNormCoords(e.clientX, e.clientY, false);
+  sendJson({ type: 'mouse', btn: btn, down: false, nx: c ? c.nx : -1, ny: c ? c.ny : -1 });
+});
+
+stage.addEventListener('wheel', (e) => {
+  if (viewOnly || laserMode) return;
   e.preventDefault();
+  const delta = e.deltaY > 0 ? 3 : -3;
+  sendJson({ type: 'wheel', delta: delta });
 }, { passive: false });
 
 function toggleTouchMode() {
@@ -858,11 +1321,19 @@ function togglePrivacyMode() {
 }
 
 function triggerMobileUpload() {
+  if (viewOnly) {
+    flashBanner('Chế độ Chỉ xem không thể gửi tệp lên máy chủ');
+    return;
+  }
   document.getElementById('mobileFileInput').click();
 }
 
 async function uploadSelectedFiles(fileList) {
   if (!fileList || fileList.length === 0) return;
+  if (viewOnly) {
+    flashBanner('Chế độ Chỉ xem không thể gửi tệp lên máy chủ');
+    return;
+  }
   if (!document.getElementById('chatTray').classList.contains('open')) {
     openSpecificTray('chatTray');
   }
@@ -870,14 +1341,16 @@ async function uploadSelectedFiles(fileList) {
     const f = fileList[i];
     appendChat('Hệ thống', 'Đang gửi tệp lên PC: ' + f.name + ' (' + formatBytes(f.size) + ')...');
     try {
-      const url = '/api/upload?name=' + encodeURIComponent(f.name) + '&pin=' + encodeURIComponent(activePin);
+      const url = '/api/upload?name=' + encodeURIComponent(f.name);
+      const headers = {
+        'X-DA-Pin': activePin,
+        'X-Pinggy-No-Screen': '1',
+        'Content-Type': 'application/octet-stream'
+      };
+      if (sessionToken) headers['X-DA-Session'] = sessionToken;
       const res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'X-DA-Pin': activePin,
-          'X-Pinggy-No-Screen': '1',
-          'Content-Type': 'application/octet-stream'
-        },
+        headers: headers,
         body: f
       });
       const data = await res.json();
@@ -894,6 +1367,44 @@ async function uploadSelectedFiles(fileList) {
   document.getElementById('mobileFileInput').value = '';
 }
 
+async function downloadStagedFile(token, fileName, btnEl) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = 'Đang tải về...';
+  }
+  try {
+    const headers = { 'X-DA-Pin': activePin, 'X-Pinggy-No-Screen': '1' };
+    if (sessionToken) headers['X-DA-Session'] = sessionToken;
+    const res = await fetch('/api/download?id=' + encodeURIComponent(token), { headers: headers });
+    if (!res.ok) {
+      let errText = 'Không thể tải tệp';
+      try {
+        const j = await res.json();
+        if (j && j.msg) errText = j.msg;
+      } catch (_) {}
+      flashBanner(errText);
+      return;
+    }
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = fileName || 'file.bin';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 15000);
+    flashBanner('Đã tải tệp: ' + fileName);
+  } catch (_) {
+    flashBanner('Lỗi mạng khi tải tệp từ PC');
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = 'Bấm tải tệp về Điện thoại';
+    }
+  }
+}
+
 function appendFileDownloadCard(token, name, size, shortSha) {
   const box = document.getElementById('chatHistory');
   const wrap = document.createElement('div');
@@ -908,14 +1419,12 @@ function appendFileDownloadCard(token, name, size, shortSha) {
   title.textContent = 'Tệp từ PC: ' + name + ' (' + formatBytes(size) + ' • SHA-256 ' + shortSha + ')';
   wrap.appendChild(title);
 
-  const link = document.createElement('a');
-  link.href = '/api/download?id=' + encodeURIComponent(token) + '&pin=' + encodeURIComponent(activePin);
-  link.target = '_blank';
-  link.textContent = 'Bấm tải tệp về Điện thoại';
-  link.style.color = '#1d4ed8';
-  link.style.fontWeight = '600';
-  link.style.textDecoration = 'none';
-  wrap.appendChild(link);
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn-sm active';
+  btn.textContent = 'Bấm tải tệp về Điện thoại';
+  btn.onclick = () => downloadStagedFile(token, name, btn);
+  wrap.appendChild(btn);
 
   box.appendChild(wrap);
   box.scrollTop = box.scrollHeight;
@@ -960,6 +1469,83 @@ function sendTypedText() {
   inp.focus();
 }
 
+function stopMobileSpeech() {
+  mobileSpeechActive = false;
+  const btn = document.getElementById('mobileSpeechBtn');
+  if (btn) {
+    btn.classList.remove('active');
+    btn.textContent = 'Nói';
+  }
+  if (mobileSpeechRec) {
+    try { mobileSpeechRec.onend = null; mobileSpeechRec.stop(); } catch (_) {}
+    mobileSpeechRec = null;
+  }
+}
+
+function toggleMobileSpeech() {
+  if (mobileSpeechActive) {
+    stopMobileSpeech();
+    flashBanner('Đã dừng ghi giọng nói');
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    flashBanner('Trình duyệt điện thoại này chưa hỗ trợ Web Speech (hãy dùng Chrome/Safari mới)');
+    return;
+  }
+  try {
+    const rec = new SR();
+    rec.lang = 'vi-VN';
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.onstart = () => {
+      mobileSpeechActive = true;
+      const btn = document.getElementById('mobileSpeechBtn');
+      if (btn) {
+        btn.classList.add('active');
+        btn.textContent = 'Đang nghe';
+      }
+      flashBanner('Đang nghe giọng nói tiếng Việt — Lời nói sẽ tự chép vào biên bản AI trên PC');
+    };
+    rec.onresult = (ev) => {
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const t = (res[0] && res[0].transcript) ? res[0].transcript.trim() : '';
+        if (!t) continue;
+        if (res.isFinal) {
+          sendJson({ type: 'speech', text: t, typeToPc: false });
+          appendChat('Giọng nói ĐT', t);
+          const inp = document.getElementById('typeInput');
+          if (inp) inp.value = inp.value ? (inp.value + ' ' + t) : t;
+          flashBanner('Đã ghi giọng nói: ' + (t.length > 48 ? t.substring(0, 48) + '…' : t));
+        } else {
+          interim += t + ' ';
+        }
+      }
+      if (interim.trim()) {
+        flashBanner('Đang nghe: ' + interim.trim());
+      }
+    };
+    rec.onerror = (e) => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        stopMobileSpeech();
+        flashBanner('Chưa cấp quyền Micro cho trình duyệt (cần HTTPS / đường truyền xuyên mạng)');
+      }
+    };
+    rec.onend = () => {
+      if (mobileSpeechActive && authenticated) {
+        try { rec.start(); } catch (_) { stopMobileSpeech(); }
+      }
+    };
+    mobileSpeechRec = rec;
+    rec.start();
+  } catch (_) {
+    stopMobileSpeech();
+    flashBanner('Không khởi động được Micro trên trình duyệt này');
+  }
+}
+
 function sendChat() {
   const inp = document.getElementById('chatInput');
   const txt = inp.value.trim();
@@ -990,8 +1576,9 @@ function toggleTray(trayId, btnId) {
 }
 
 function cycleMoreTrays() {
-  moreState = (moreState + 1) % 3;
+  const next = (moreState + 1) % 3;
   closeAllTrays();
+  moreState = next;
   if (moreState === 1) {
     document.getElementById('shortcutTray').classList.add('open');
     document.getElementById('moreBtn').classList.add('active');
@@ -1004,9 +1591,19 @@ function cycleMoreTrays() {
 function openSpecificTray(id) {
   closeAllTrays();
   document.getElementById(id).classList.add('open');
+  if (id === 'shortcutTray') {
+    moreState = 1;
+    document.getElementById('moreBtn').classList.add('active');
+  } else if (id === 'chatTray') {
+    moreState = 2;
+    document.getElementById('moreBtn').classList.add('active');
+  } else if (id === 'kbdTray') {
+    document.getElementById('kbdBtn').classList.add('active');
+  }
 }
 
 function closeAllTrays() {
+  moreState = 0;
   document.querySelectorAll('.tray').forEach(t => t.classList.remove('open'));
   document.getElementById('kbdBtn').classList.remove('active');
   document.getElementById('moreBtn').classList.remove('active');

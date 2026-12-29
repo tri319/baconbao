@@ -2,6 +2,14 @@ package com.dieukhientuxa;
 
 import com.dieukhientuxa.giaodien.CuaSoChinh;
 import com.dieukhientuxa.giaodien.ChuDeGiaoDien;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import javax.swing.SwingUtilities;
 
 /**
@@ -10,10 +18,13 @@ import javax.swing.SwingUtilities;
  */
 public final class UngDungChinh {
 
+    private static final DateTimeFormatter CRASH_TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
     private UngDungChinh() {
     }
 
     public static void main(String[] args) {
+        installCrashLogger();
         System.setProperty("java.net.preferIPv4Stack", "true");
         System.setProperty("awt.useSystemAAFontSettings", "on");
         System.setProperty("swing.aatext", "true");
@@ -37,10 +48,27 @@ public final class UngDungChinh {
         final Integer startPort = autoHostPort;
         SwingUtilities.invokeLater(() -> {
             ChuDeGiaoDien.installGlobalDefaults();
-            CuaSoChinh frame = new CuaSoChinh();
+            CuaSoChinh frame = new CuaSoChinh(startPort == null);
             frame.setVisible(true);
             if (startPort != null) {
                 frame.autoStartHost(startPort);
+            }
+        });
+    }
+
+    private static void installCrashLogger() {
+        Thread.setDefaultUncaughtExceptionHandler((thread, ex) -> {
+            try {
+                Path dir = Path.of(System.getProperty("user.home", "."), ".dieukhientuxa");
+                Files.createDirectories(dir);
+                Path logFile = dir.resolve("crash.log");
+                StringWriter sw = new StringWriter();
+                ex.printStackTrace(new PrintWriter(sw));
+                String entry = "[" + LocalDateTime.now().format(CRASH_TIME_FMT) + "] Thread="
+                        + (thread != null ? thread.getName() : "unknown") + "\n" + sw + "\n";
+                Files.writeString(logFile, entry, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (Throwable ignored) {
             }
         });
     }

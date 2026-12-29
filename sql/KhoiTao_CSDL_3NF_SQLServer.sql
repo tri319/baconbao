@@ -57,7 +57,7 @@ IF OBJECT_ID(N'dbo.ThietBi', N'U') IS NULL
 BEGIN
     CREATE TABLE dbo.ThietBi (
         MaThietBi          INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ThietBi PRIMARY KEY,
-        MaDinhDanhThietBi  VARCHAR(96)       NOT NULL CONSTRAINT UQ_ThietBi_MaDinhDanh UNIQUE,
+        MaDinhDanhThietBi  NVARCHAR(96)      NOT NULL CONSTRAINT UQ_ThietBi_MaDinhDanh UNIQUE,
         TenMay             NVARCHAR(128)     NOT NULL,
         LoaiThietBi        VARCHAR(20)       NOT NULL CONSTRAINT CK_ThietBi_Loai CHECK (LoaiThietBi IN ('MAY_TINH', 'DI_DONG_WEB')),
         HeDieuHanh         NVARCHAR(64)      NOT NULL,
@@ -145,7 +145,7 @@ BEGIN
         MaNhatKy          BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_NhatKyHeThong PRIMARY KEY,
         MaPhien           BIGINT               NULL,
         LoaiSuKien        NVARCHAR(32)         NOT NULL,
-        DiemDauCuoiDoiTac VARCHAR(128)         NOT NULL,
+        DiemDauCuoiDoiTac NVARCHAR(128)        NOT NULL,
         ChiTietSuKien     NVARCHAR(512)        NOT NULL,
         TaoLuc            DATETIME2(0)         NOT NULL CONSTRAINT DF_NhatKyHeThong_TaoLuc DEFAULT SYSDATETIME(),
 
@@ -313,7 +313,7 @@ BEGIN
                        CONSTRAINT CK_CanhBaoAi_MucDo CHECK (MucDoRuiRo IN ('THAP', 'TRUNG_BINH', 'CAO', 'NGHIEM_TRONG')),
         DiemRuiRo      INT                  NOT NULL
                        CONSTRAINT CK_CanhBaoAi_Diem CHECK (DiemRuiRo BETWEEN 0 AND 100),
-        NguonPhatHien  VARCHAR(128)         NOT NULL,
+        NguonPhatHien  NVARCHAR(128)        NOT NULL,
         MoTa           NVARCHAR(512)        NOT NULL,
         HanhDongTuDong NVARCHAR(255)        NULL,
         DaXuLy         BIT                  NOT NULL CONSTRAINT DF_CanhBaoAi_DaXuLy DEFAULT 0,

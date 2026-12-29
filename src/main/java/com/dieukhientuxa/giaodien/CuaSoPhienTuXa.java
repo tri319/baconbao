@@ -12,8 +12,9 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
-import java.awt.GraphicsDevice;
-import java.awt.GraphicsEnvironment;
+import java.awt.Rectangle;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.image.BufferedImage;
@@ -21,16 +22,27 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.function.Consumer;
 import javax.imageio.ImageIO;
+import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
+import javax.swing.JComponent;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
+import javax.swing.KeyStroke;
+import javax.swing.SwingUtilities;
 import javax.swing.WindowConstants;
+import javax.swing.event.PopupMenuEvent;
+import javax.swing.event.PopupMenuListener;
 
 /**
  * Dedicated full-screen-capable Remote Desktop workspace window (v2.0).
@@ -68,7 +80,13 @@ public final class CuaSoPhienTuXa extends JFrame {
     private byte activeLaserColor = LopVeButLaser.COLOR_RED;
     private boolean drawerVisible = false;
     private boolean fullscreen = false;
+    private boolean remotePrivacyActiveUi = false;
+    private Rectangle windowedBounds;
+    private int windowedExtendedState = JFrame.NORMAL;
     private int unreadCount = 0;
+    private JMenuItem muteMicMenuItem;
+    private final List<JMenuItem> controlOnlyMenuItems = new ArrayList<>();
+    private Consumer<String> onLocalChatSent;
 
     public CuaSoPhienTuXa(PhienMayKhach session, Runnable onSessionClosed) {
         super("Điều Khiển Từ Xa — Đang điều khiển " + session.getRemoteHostName() + " (" + session.getRemoteEndpoint() + ")");
@@ -82,9 +100,10 @@ public final class CuaSoPhienTuXa extends JFrame {
         getContentPane().setBackground(ChuDeGiaoDien.BG_APP);
         setLayout(new BorderLayout());
 
-        String badgeHost = session.getRemoteHostName().isBlank() ? "Máy đối tác" : session.getRemoteHostName();
+        String fullHost = session.getRemoteHostName().isBlank() ? "Máy đối tác" : session.getRemoteHostName();
+        String badgeHost = fullHost.length() > 14 ? fullHost.substring(0, 13) + "…" : fullHost;
         this.connectionBadge = new StatusBadge(badgeHost, ChuDeGiaoDien.STATUS_LIVE);
-        this.connectionBadge.setToolTipText(badgeHost + " (" + session.getRemoteScreenW() + "x" + session.getRemoteScreenH() + ")");
+        this.connectionBadge.setToolTipText(fullHost + " (" + session.getRemoteScreenW() + "x" + session.getRemoteScreenH() + ")");
         this.e2eeBadge = new StatusBadge(
                 session.isEndToEndEncrypted() ? "AES-256" : "LAN",
                 session.isEndToEndEncrypted() ? ChuDeGiaoDien.STATUS_LIVE : ChuDeGiaoDien.TEXT_MUTED
@@ -111,7 +130,9 @@ public final class CuaSoPhienTuXa extends JFrame {
         this.drawerPanel.configureVoiceControl(() -> {
             String msg = session.toggleVoiceCall();
             updateVoiceButtonUi(session.isVoiceCallActive());
-            drawerPanel.appendSystemNotice(msg);
+            if (!session.isConnected()) {
+                drawerPanel.appendSystemNotice(msg);
+            }
         });
         this.drawerPanel.setDarkStudioTheme(false);
         this.drawerPanel.setSessionActive(true);
@@ -123,6 +144,7 @@ public final class CuaSoPhienTuXa extends JFrame {
 
         add(buildInstrumentToolbar(), BorderLayout.NORTH);
         add(canvasView, BorderLayout.CENTER);
+        installGlobalFunctionKeyBindings();
 
         addWindowListener(new WindowAdapter() {
             @Override
@@ -135,50 +157,80 @@ public final class CuaSoPhienTuXa extends JFrame {
                 BaoVeChupCuaSo.excludeFromScreenCapture(CuaSoPhienTuXa.this);
                 canvasView.requestFocusInWindow();
             }
+
+            @Override
+            public void windowDeactivated(WindowEvent e) {
+                canvasView.releaseAllLocalHeldInputs();
+            }
         });
     }
 
-    @Override
-    public void setVisible(boolean b) {
-        super.setVisible(b);
-        if (b) {
-            BaoVeChupCuaSo.excludeFromScreenCapture(this);
-        }
+    public void setOnLocalChatSent(Consumer<String> onLocalChatSent) {
+        this.onLocalChatSent = onLocalChatSent;
+    }
+
+    private void installGlobalFunctionKeyBindings() {
+        var inputMap = getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW);
+        var actionMap = getRootPane().getActionMap();
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_F9, 0), "togglePauseInput");
+        actionMap.put("togglePauseInput", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                canvasView.setInputPaused(!canvasView.isInputPaused());
+            }
+        });
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_F11, 0), "toggleFullscreen");
+        actionMap.put("toggleFullscreen", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                toggleFullscreen();
+            }
+        });
     }
 
     private void handleOutgoingChat(String msg) {
         session.sendChatMessage(msg);
         drawerPanel.appendChatMessage("Bạn (Điều khiển)", msg, System.currentTimeMillis(), true);
+        if (onLocalChatSent != null) {
+            onLocalChatSent.accept(msg);
+        }
     }
 
     private void handleOutgoingClipboard() {
-        session.pushLocalClipboard();
-        drawerPanel.appendSystemNotice("Đã gửi văn bản Clipboard tới máy chủ");
+        boolean sent = session.pushLocalClipboard();
+        drawerPanel.appendSystemNotice(sent
+                ? "Đã gửi văn bản Clipboard tới máy chủ"
+                : "Clipboard đang trống hoặc không phải văn bản thuần (chưa gửi).");
     }
 
     private JPanel buildInstrumentToolbar() {
-        JPanel bar = new JPanel(new BorderLayout(12, 0));
+        JPanel bar = new JPanel(new BorderLayout(8, 0));
         bar.setBackground(ChuDeGiaoDien.BG_CARD);
         bar.setBorder(BorderFactory.createCompoundBorder(
                 BorderFactory.createMatteBorder(0, 0, 1, 0, ChuDeGiaoDien.BORDER_SUBTLE),
-                BorderFactory.createEmptyBorder(8, 14, 8, 14)
+                BorderFactory.createEmptyBorder(7, 10, 7, 10)
         ));
 
-        // Left telemetry & security cluster placed in CENTER so it can never overlap EAST buttons
-        JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 1));
+        // Left telemetry & security cluster in single-line BoxLayout so it never wraps/clips vertically
+        JPanel left = new JPanel();
         left.setOpaque(false);
+        left.setLayout(new BoxLayout(left, BoxLayout.X_AXIS));
         left.add(connectionBadge);
+        left.add(Box.createHorizontalStrut(5));
         left.add(e2eeBadge);
+        left.add(Box.createHorizontalStrut(5));
         left.add(permissionBadge);
+        left.add(Box.createHorizontalStrut(8));
 
         hudMetricsLabel.setFont(new java.awt.Font("Consolas", java.awt.Font.PLAIN, 12));
         hudMetricsLabel.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
-        hudMetricsLabel.setBorder(BorderFactory.createEmptyBorder(0, 8, 0, 0));
+        hudMetricsLabel.setMinimumSize(new Dimension(0, 18));
         left.add(hudMetricsLabel);
+        left.add(Box.createHorizontalGlue());
         bar.add(left, BorderLayout.CENTER);
 
         // Right v2.0 control cluster
-        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
         right.setOpaque(false);
 
         styleCompactToolbarButton(privacyBtn);
@@ -200,7 +252,9 @@ public final class CuaSoPhienTuXa extends JFrame {
         voiceBtn.addActionListener(e -> {
             String status = session.toggleVoiceCall();
             updateVoiceButtonUi(session.isVoiceCallActive());
-            drawerPanel.appendSystemNotice(status);
+            if (!session.isConnected()) {
+                drawerPanel.appendSystemNotice(status);
+            }
             canvasView.requestFocusInWindow();
         });
         right.add(voiceBtn);
@@ -255,8 +309,8 @@ public final class CuaSoPhienTuXa extends JFrame {
     private static void styleCompactToolbarButton(ModernButton btn) {
         btn.setDarkTheme(false);
         btn.setFocusable(false);
-        btn.setIconTextGap(6);
-        btn.setBorder(BorderFactory.createEmptyBorder(6, 10, 6, 10));
+        btn.setIconTextGap(5);
+        btn.setBorder(BorderFactory.createEmptyBorder(5, 8, 5, 8));
     }
 
     private static String compactPermissionLabel(CheDoQuyen mode) {
@@ -268,19 +322,20 @@ public final class CuaSoPhienTuXa extends JFrame {
         menu.setBackground(Color.WHITE);
         menu.setBorder(BorderFactory.createLineBorder(ChuDeGiaoDien.BORDER_HAIRLINE));
 
-        addMenuAction(menu, "Tắt / Bật tiếng Micro của tôi (Mute khi đàm thoại)", () -> {
+        muteMicMenuItem = addMenuAction(menu, "Tắt tiếng Micro của tôi (Mute khi đàm thoại)", () -> {
+            if (!session.isVoiceCallActive()) {
+                return;
+            }
             boolean nextMute = !session.isMicMuted();
             session.setMicMuted(nextMute);
+            updateMuteMicMenuText();
             drawerPanel.appendSystemNotice(nextMute
                     ? "Đã tạm tắt tiếng Micro của bạn (vẫn nghe đối tác bình thường)"
                     : "Đã mở lại tiếng Micro của bạn");
         });
         addMenuAction(menu, "Chuyển đổi màn hình đối tác (Đa màn hình)", () -> session.cycleRemoteMonitor());
-        addMenuAction(menu, "Đổi tỷ lệ hiển thị: Vừa khung cửa sổ / Gốc 1:1", () -> {
-            boolean fit = !canvasView.isFitToWindow();
-            canvasView.setFitToWindow(fit);
-        });
         addMenuAction(menu, "Chụp và lưu ảnh màn hình từ xa (.png)", this::saveRemoteScreenshot);
+        addMenuAction(menu, "Bật / Tắt chế độ toàn màn hình (F11)", this::toggleFullscreen);
         menu.addSeparator();
 
         addMenuAction(menu, "Xóa toàn bộ nét vẽ Laser trên màn hình", () -> canvasView.clearAnnotations());
@@ -289,18 +344,44 @@ public final class CuaSoPhienTuXa extends JFrame {
         addMenuAction(menu, "Màu bút Laser: Xanh lá", () -> selectLaserColor(LopVeButLaser.COLOR_GREEN));
         menu.addSeparator();
 
-        addMenuAction(menu, "Chất lượng: Cân bằng mượt (40 FPS)", () -> session.sendStreamConfig(60, 40, true, true));
-        addMenuAction(menu, "Chất lượng: Sắc nét rõ chữ (82%)", () -> session.sendStreamConfig(82, 30, true, true));
-        addMenuAction(menu, "Chất lượng: Siêu mượt LAN (60 FPS)", () -> session.sendStreamConfig(50, 60, true, true));
-        addMenuAction(menu, "Làm mới toàn bộ hình ảnh (Keyframe)", () -> session.sendStreamConfig(60, 40, true, true));
-        menu.addSeparator();
+        controlOnlyMenuItems.clear();
+        controlOnlyMenuItems.add(addShortcutItem(menu, "Chuyển cửa sổ (Alt + Tab)", KhungGoiTcp.SHORTCUT_ALT_TAB));
+        controlOnlyMenuItems.add(addShortcutItem(menu, "Hiện màn hình nền (Win + D)", KhungGoiTcp.SHORTCUT_SHOW_DESKTOP));
+        controlOnlyMenuItems.add(addShortcutItem(menu, "Mở Task Manager (Ctrl + Shift + Esc)", KhungGoiTcp.SHORTCUT_TASK_MANAGER));
+        controlOnlyMenuItems.add(addShortcutItem(menu, "Khóa máy chủ (Win + L)", KhungGoiTcp.SHORTCUT_LOCK_WORKSTATION));
+        controlOnlyMenuItems.add(addShortcutItem(menu, "Gửi tổ hợp Sao chép (Ctrl + C)", KhungGoiTcp.SHORTCUT_COPY));
+        controlOnlyMenuItems.add(addShortcutItem(menu, "Gửi tổ hợp Dán (Ctrl + V)", KhungGoiTcp.SHORTCUT_PASTE));
 
-        addShortcutItem(menu, "Chuyển cửa sổ (Alt + Tab)", KhungGoiTcp.SHORTCUT_ALT_TAB);
-        addShortcutItem(menu, "Hiện màn hình nền (Win + D)", KhungGoiTcp.SHORTCUT_SHOW_DESKTOP);
-        addShortcutItem(menu, "Mở Task Manager (Ctrl + Shift + Esc)", KhungGoiTcp.SHORTCUT_TASK_MANAGER);
-        addShortcutItem(menu, "Gửi tổ hợp Sao chép (Ctrl + C)", KhungGoiTcp.SHORTCUT_COPY);
-        addShortcutItem(menu, "Gửi tổ hợp Dán (Ctrl + V)", KhungGoiTcp.SHORTCUT_PASTE);
+        menu.addPopupMenuListener(new PopupMenuListener() {
+            @Override
+            public void popupMenuWillBecomeVisible(PopupMenuEvent e) {
+                if (muteMicMenuItem != null) {
+                    muteMicMenuItem.setEnabled(session.isVoiceCallActive());
+                    updateMuteMicMenuText();
+                }
+                boolean canControl = session.getPermissionMode().canControlInput() && !canvasView.isInputPaused();
+                for (JMenuItem item : controlOnlyMenuItems) {
+                    item.setEnabled(canControl);
+                }
+            }
+
+            @Override
+            public void popupMenuWillBecomeInvisible(PopupMenuEvent e) {
+            }
+
+            @Override
+            public void popupMenuCanceled(PopupMenuEvent e) {
+            }
+        });
         return menu;
+    }
+
+    private void updateMuteMicMenuText() {
+        if (muteMicMenuItem != null) {
+            muteMicMenuItem.setText(session.isMicMuted()
+                    ? "Bật lại tiếng Micro của tôi (Đang tắt tiếng)"
+                    : "Tắt tiếng Micro của tôi (Mute khi đàm thoại)");
+        }
     }
 
     private void selectLaserColor(byte colorId) {
@@ -310,7 +391,7 @@ public final class CuaSoPhienTuXa extends JFrame {
         laserBtn.setText("Đang vẽ");
     }
 
-    private void addMenuAction(JPopupMenu menu, String label, Runnable action) {
+    private JMenuItem addMenuAction(JPopupMenu menu, String label, Runnable action) {
         JMenuItem item = new JMenuItem(label);
         item.setFont(ChuDeGiaoDien.FONT_BODY);
         item.setOpaque(true);
@@ -322,10 +403,11 @@ public final class CuaSoPhienTuXa extends JFrame {
             canvasView.requestFocusInWindow();
         });
         menu.add(item);
+        return item;
     }
 
-    private void addShortcutItem(JPopupMenu menu, String label, byte code) {
-        addMenuAction(menu, label, () -> session.sendSystemShortcut(code));
+    private JMenuItem addShortcutItem(JPopupMenu menu, String label, byte code) {
+        return addMenuAction(menu, label, () -> session.sendSystemShortcut(code));
     }
 
     public void setInputPaused(boolean paused) {
@@ -348,6 +430,10 @@ public final class CuaSoPhienTuXa extends JFrame {
         voiceBtn.setVariant(active ? ButtonVariant.ACCENT : ButtonVariant.SECONDARY);
         voiceBtn.setText(active ? "Đang thoại" : "Đàm thoại");
         drawerPanel.updateVoiceButtonState(active);
+        if (!active) {
+            session.setMicMuted(false);
+        }
+        updateMuteMicMenuText();
     }
 
     private void toggleDrawer() {
@@ -366,19 +452,29 @@ public final class CuaSoPhienTuXa extends JFrame {
     }
 
     private void toggleFullscreen() {
-        GraphicsDevice gd = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
-        fullscreen = !fullscreen;
-        dispose();
-        setUndecorated(fullscreen);
-        if (fullscreen && gd.isFullScreenSupported()) {
-            gd.setFullScreenWindow(this);
-            BaoVeChupCuaSo.excludeFromScreenCapture(this);
-        } else {
-            gd.setFullScreenWindow(null);
+        canvasView.releaseAllLocalHeldInputs();
+        if (!fullscreen) {
+            windowedExtendedState = getExtendedState();
+            if ((windowedExtendedState & JFrame.MAXIMIZED_BOTH) == 0) {
+                windowedBounds = getBounds();
+            }
+            fullscreen = true;
+            dispose();
+            setUndecorated(true);
+            setExtendedState(JFrame.MAXIMIZED_BOTH);
             setVisible(true);
-            BaoVeChupCuaSo.excludeFromScreenCapture(this);
+        } else {
+            fullscreen = false;
+            dispose();
+            setUndecorated(false);
+            setExtendedState(windowedExtendedState);
+            if ((windowedExtendedState & JFrame.MAXIMIZED_BOTH) == 0 && windowedBounds != null) {
+                setBounds(windowedBounds);
+            }
+            setVisible(true);
         }
-        canvasView.requestFocusInWindow();
+        BaoVeChupCuaSo.excludeFromScreenCapture(this);
+        SwingUtilities.invokeLater(canvasView::requestFocusInWindow);
     }
 
     private void saveRemoteScreenshot() {
@@ -387,19 +483,37 @@ public final class CuaSoPhienTuXa extends JFrame {
             JOptionPane.showMessageDialog(this, "Chưa có khung hình để lưu.", "Chụp màn hình", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
-        try {
-            Path dir = Path.of(System.getProperty("user.home", "."), "Downloads", "DieuKhienTuXa", "Screenshots");
-            Files.createDirectories(dir);
-            String fileName = "Remote_" + session.getRemoteHostName() + "_" + LocalDateTime.now().format(SHOT_STAMP) + ".png";
-            Path out = dir.resolve(fileName);
-            ImageIO.write(shot, "png", out.toFile());
-            drawerPanel.appendSystemNotice("Đã lưu ảnh chụp màn hình: " + out);
-            JOptionPane.showMessageDialog(this, "Đã lưu ảnh chụp màn hình từ xa tại:\n" + out,
-                    "Lưu ảnh thành công", JOptionPane.INFORMATION_MESSAGE);
-        } catch (Exception ex) {
-            JOptionPane.showMessageDialog(this, "Lỗi lưu ảnh: " + ex.getMessage(), "Lỗi", JOptionPane.ERROR_MESSAGE);
-        }
-        canvasView.requestFocusInWindow();
+        String rawHost = session.getRemoteHostName();
+        Thread ioThread = new Thread(() -> {
+            try {
+                Path dir = Path.of(System.getProperty("user.home", "."), "Downloads", "DieuKhienTuXa", "Screenshots");
+                Files.createDirectories(dir);
+                String safeHost = rawHost.replaceAll("[^a-zA-Z0-9._-]", "_");
+                if (safeHost.isBlank()) {
+                    safeHost = "MayDoiTac";
+                }
+                String fileName = "Remote_" + safeHost + "_" + LocalDateTime.now().format(SHOT_STAMP) + ".png";
+                Path out = dir.resolve(fileName);
+                ImageIO.write(shot, "png", out.toFile());
+                SwingUtilities.invokeLater(() -> {
+                    drawerPanel.appendSystemNotice("Đã lưu ảnh chụp màn hình: " + out);
+                    if (isDisplayable()) {
+                        JOptionPane.showMessageDialog(this, "Đã lưu ảnh chụp màn hình từ xa tại:\n" + out,
+                                "Lưu ảnh thành công", JOptionPane.INFORMATION_MESSAGE);
+                        canvasView.requestFocusInWindow();
+                    }
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    if (isDisplayable()) {
+                        JOptionPane.showMessageDialog(this, "Lỗi lưu ảnh: " + ex.getMessage(), "Lỗi", JOptionPane.ERROR_MESSAGE);
+                        canvasView.requestFocusInWindow();
+                    }
+                });
+            }
+        }, "DieuKhienTuXa-SaveScreenshot");
+        ioThread.setDaemon(true);
+        ioThread.start();
     }
 
     public void onFrameArrived(BufferedImage canvas) {
@@ -408,14 +522,19 @@ public final class CuaSoPhienTuXa extends JFrame {
 
     public void updateTelemetryHud(ThongKeLuong s) {
         String rtt = s.rttMs() > 0 ? String.format(Locale.ROOT, "%.0f ms", s.rttMs()) : "<1 ms";
-        hudMetricsLabel.setText(String.format(Locale.ROOT,
-                "%.0f FPS • %s • %.0f KB/s", s.fps(), rtt, s.throughputKbps()));
+        if (s.fps() < 0.5 && session.isConnected() && s.totalFrames() > 0) {
+            hudMetricsLabel.setText(String.format(Locale.ROOT, "Màn hình tĩnh • %s • 0 KB/s", rtt));
+        } else {
+            hudMetricsLabel.setText(String.format(Locale.ROOT,
+                    "%.0f FPS • %s • %.0f KB/s", s.fps(), rtt, s.throughputKbps()));
+        }
     }
 
     public void onMonitorChanged(int monitorIndex, int screenW, int screenH, int totalOptions, String label) {
-        String badgeHost = session.getRemoteHostName().isBlank() ? "Máy đối tác" : session.getRemoteHostName();
+        String fullHost = session.getRemoteHostName().isBlank() ? "Máy đối tác" : session.getRemoteHostName();
+        String badgeHost = fullHost.length() > 14 ? fullHost.substring(0, 13) + "…" : fullHost;
         connectionBadge.updateStatus(badgeHost, ChuDeGiaoDien.STATUS_LIVE);
-        connectionBadge.setToolTipText(badgeHost + " (" + screenW + "x" + screenH + ") — " + label);
+        connectionBadge.setToolTipText(fullHost + " (" + screenW + "x" + screenH + ") — " + label);
         monitorBtn.setVisible(totalOptions > 1);
         monitorBtn.setToolTipText("Đang xem: " + label + " (Bấm để chuyển màn hình)");
         drawerPanel.appendSystemNotice("Đã chuyển sang: " + label);
@@ -423,12 +542,13 @@ public final class CuaSoPhienTuXa extends JFrame {
     }
 
     public void onPermissionUpdated(CheDoQuyen newMode) {
+        canvasView.releaseAllLocalHeldInputs();
         permissionBadge.updateStatus(
                 compactPermissionLabel(newMode),
                 newMode.canControlInput() ? ChuDeGiaoDien.ACCENT : ChuDeGiaoDien.STATUS_STANDBY
         );
         permissionBadge.setToolTipText(newMode.getDisplayName());
-        if (!newMode.canControlInput()) {
+        if (!newMode.canControlInput() && remotePrivacyActiveUi) {
             onPrivacyModeUpdated(false);
         }
         drawerPanel.appendSystemNotice("Máy chủ đổi quyền phiên sang: " + newMode.getDisplayName());
@@ -436,6 +556,7 @@ public final class CuaSoPhienTuXa extends JFrame {
     }
 
     public void onPrivacyModeUpdated(boolean active) {
+        this.remotePrivacyActiveUi = active;
         privacyBtn.setVariant(active ? ButtonVariant.ACCENT : ButtonVariant.SECONDARY);
         privacyBtn.setText(active ? "Đang ẩn" : "Riêng tư");
         drawerPanel.appendSystemNotice(active
@@ -482,10 +603,7 @@ public final class CuaSoPhienTuXa extends JFrame {
     }
 
     public void onRemoteDisconnected(String reason) {
-        GraphicsDevice gd = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
-        if (gd.getFullScreenWindow() == this) {
-            gd.setFullScreenWindow(null);
-        }
+        canvasView.cleanup();
         dispose();
         if (onSessionClosed != null) {
             onSessionClosed.run();
@@ -493,10 +611,7 @@ public final class CuaSoPhienTuXa extends JFrame {
     }
 
     private void requestCleanDisconnect() {
-        GraphicsDevice gd = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
-        if (gd.getFullScreenWindow() == this) {
-            gd.setFullScreenWindow(null);
-        }
+        canvasView.cleanup();
         session.disconnect();
         dispose();
         if (onSessionClosed != null) {

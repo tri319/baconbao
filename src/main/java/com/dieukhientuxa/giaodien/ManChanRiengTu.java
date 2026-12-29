@@ -39,8 +39,10 @@ public final class ManChanRiengTu {
     private JFrame curtainFrame;
     private JFrame localUnlockBarFrame;
     private volatile boolean active = false;
+    private volatile boolean disposed = false;
     private volatile String controllerLabel = "Thiết bị từ xa";
     private volatile Runnable onLocalEmergencyDisable;
+    private volatile Rectangle currentVirtualBounds = new Rectangle(0, 0, 1920, 1080);
 
     public void setOnLocalEmergencyDisable(Runnable callback) {
         this.onLocalEmergencyDisable = callback;
@@ -51,11 +53,19 @@ public final class ManChanRiengTu {
     }
 
     public void setPrivacyActive(boolean enable, String remoteControllerName) {
+        if (disposed) {
+            this.active = false;
+            return;
+        }
         this.active = enable;
         if (remoteControllerName != null && !remoteControllerName.isBlank()) {
             this.controllerLabel = remoteControllerName;
         }
         SwingUtilities.invokeLater(() -> {
+            if (disposed) {
+                hideCurtainOnEdt();
+                return;
+            }
             if (this.active) {
                 showCurtainOnEdt();
             } else {
@@ -65,6 +75,7 @@ public final class ManChanRiengTu {
     }
 
     public void dispose() {
+        this.disposed = true;
         this.active = false;
         SwingUtilities.invokeLater(() -> {
             if (curtainFrame != null) {
@@ -79,7 +90,12 @@ public final class ManChanRiengTu {
     }
 
     private void showCurtainOnEdt() {
+        if (disposed || !active) {
+            hideCurtainOnEdt();
+            return;
+        }
         Rectangle virtualBounds = computeFullVirtualScreenBounds();
+        this.currentVirtualBounds = virtualBounds;
 
         if (curtainFrame == null) {
             curtainFrame = new JFrame("DieuKhienTuXa-PrivacyBlackCurtain");
@@ -92,7 +108,7 @@ public final class ManChanRiengTu {
             JPanel shieldPanel = new JPanel() {
                 @Override
                 protected void paintComponent(Graphics g) {
-                    paintPrivacyShield((Graphics2D) g, getWidth(), getHeight(), controllerLabel);
+                    paintPrivacyShield((Graphics2D) g, getWidth(), getHeight(), currentVirtualBounds, controllerLabel);
                 }
             };
             shieldPanel.setOpaque(false);
@@ -104,8 +120,19 @@ public final class ManChanRiengTu {
             curtainFrame.setVisible(true);
         }
         // Apply both Anti-Capture (invisible to remote Robot capture!) and Click-Through (remote clicks pass through!)
-        BaoVeChupCuaSo.excludeFromScreenCapture(curtainFrame);
-        BaoVeChupCuaSo.makeWindowClickThrough(curtainFrame);
+        boolean excludedOk = BaoVeChupCuaSo.excludeFromScreenCapture(curtainFrame);
+        boolean clickThroughOk = BaoVeChupCuaSo.makeWindowClickThrough(curtainFrame);
+        if (!excludedOk || !clickThroughOk) {
+            // Abort immediately if native capture-exclusion or click-through failed so remote screen doesn't black out
+            // and local/remote mouse clicks aren't frozen!
+            this.active = false;
+            hideCurtainOnEdt();
+            Runnable cb = this.onLocalEmergencyDisable;
+            if (cb != null) {
+                cb.run();
+            }
+            return;
+        }
         curtainFrame.repaint();
 
         // Compact local emergency unlock bar at bottom-center of primary screen (also invisible to remote capture)
@@ -145,14 +172,21 @@ public final class ManChanRiengTu {
             localUnlockBarFrame.pack();
         }
 
-        Dimension primary = Toolkit.getDefaultToolkit().getScreenSize();
+        Rectangle primaryBounds = computePrimaryMonitorBounds();
         int bw = Math.max(240, localUnlockBarFrame.getWidth());
         int bh = Math.max(44, localUnlockBarFrame.getHeight());
-        localUnlockBarFrame.setBounds((primary.width - bw) / 2, primary.height - bh - 56, bw, bh);
+        localUnlockBarFrame.setBounds(
+                primaryBounds.x + (primaryBounds.width - bw) / 2,
+                primaryBounds.y + primaryBounds.height - bh - 56,
+                bw,
+                bh
+        );
         if (!localUnlockBarFrame.isVisible()) {
             localUnlockBarFrame.setVisible(true);
         }
-        BaoVeChupCuaSo.excludeFromScreenCapture(localUnlockBarFrame);
+        if (!BaoVeChupCuaSo.excludeFromScreenCapture(localUnlockBarFrame)) {
+            localUnlockBarFrame.setVisible(false);
+        }
     }
 
     private void hideCurtainOnEdt() {
@@ -162,6 +196,21 @@ public final class ManChanRiengTu {
         if (curtainFrame != null && curtainFrame.isVisible()) {
             curtainFrame.setVisible(false);
         }
+    }
+
+    private static Rectangle computePrimaryMonitorBounds() {
+        try {
+            GraphicsDevice def = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
+            if (def != null) {
+                Rectangle b = def.getDefaultConfiguration().getBounds();
+                if (b.width > 0 && b.height > 0) {
+                    return b;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        Dimension d = Toolkit.getDefaultToolkit().getScreenSize();
+        return new Rectangle(0, 0, Math.max(640, d.width), Math.max(480, d.height));
     }
 
     private static Rectangle computeFullVirtualScreenBounds() {
@@ -181,7 +230,7 @@ public final class ManChanRiengTu {
         return new Rectangle(0, 0, Math.max(640, d.width), Math.max(480, d.height));
     }
 
-    private static void paintPrivacyShield(Graphics2D g, int w, int h, String peerLabel) {
+    private static void paintPrivacyShield(Graphics2D g, int w, int h, Rectangle virtualBounds, String peerLabel) {
         Graphics2D g2 = (Graphics2D) g.create();
         try {
             ChuDeGiaoDien.enableAntialiasing(g2);
@@ -189,45 +238,68 @@ public final class ManChanRiengTu {
             g2.setColor(new Color(11, 14, 20, 254));
             g2.fillRect(0, 0, w, h);
 
-            int cardW = Math.min(560, w - 48);
-            int cardH = 176;
-            int cx = (w - cardW) / 2;
-            int cy = (h - cardH) / 2;
-
-            g2.setColor(new Color(19, 24, 33, 254));
-            g2.fillRoundRect(cx, cy, cardW, cardH, 16, 16);
-            g2.setColor(new Color(45, 55, 72, 254));
-            g2.setStroke(new BasicStroke(1.2f));
-            g2.drawRoundRect(cx, cy, cardW, cardH, 16, 16);
-
-            // Quiet studio status pill with live dot (sentence case, zero glow)
-            int pillW = 216;
-            int pillX = cx + (cardW - pillW) / 2;
-            g2.setColor(new Color(36, 36, 41, 254));
-            g2.fillRoundRect(pillX, cy + 24, pillW, 26, 8, 8);
-            g2.setColor(new Color(63, 63, 70, 254));
-            g2.drawRoundRect(pillX, cy + 24, pillW, 26, 8, 8);
-            g2.setColor(ChuDeGiaoDien.ACCENT);
-            g2.fillOval(pillX + 12, cy + 34, 6, 6);
-            g2.setColor(new Color(241, 245, 249));
-            g2.setFont( ChuDeGiaoDien.FONT_SMALL);
-            drawCenteredString(g2, "   Chế độ màn hình riêng tư", cx, cardW, cy + 41);
-
-            g2.setColor(new Color(241, 245, 249));
-            g2.setFont(new Font(ChuDeGiaoDien.FONT_TITLE.getName(), Font.BOLD, 19));
-            drawCenteredString(g2, "Máy tính đang được làm việc từ xa", cx, cardW, cy + 84);
-
-            g2.setColor(new Color(148, 163, 184));
-            g2.setFont(ChuDeGiaoDien.FONT_BODY);
-            String sub1 = "Người điều khiển: " + (peerLabel == null ? "Đối tác từ xa" : peerLabel);
-            drawCenteredString(g2, sub1, cx, cardW, cy + 114);
-
-            g2.setColor(new Color(100, 116, 139));
-            g2.setFont(ChuDeGiaoDien.FONT_SMALL);
-            drawCenteredString(g2, "Màn hình vật lý đã được ẩn để bảo vệ quyền riêng tư dữ liệu", cx, cardW, cy + 144);
+            // Draw privacy card centered cleanly on each individual monitor (never split across dual-monitor bezel)
+            boolean paintedPerMonitor = false;
+            try {
+                GraphicsDevice[] devices = GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices();
+                if (devices != null && devices.length > 0 && virtualBounds != null) {
+                    for (GraphicsDevice gd : devices) {
+                        Rectangle mb = gd.getDefaultConfiguration().getBounds();
+                        int relX = mb.x - virtualBounds.x;
+                        int relY = mb.y - virtualBounds.y;
+                        paintPrivacyCardInRect(g2, relX, relY, mb.width, mb.height, peerLabel);
+                        paintedPerMonitor = true;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            if (!paintedPerMonitor) {
+                paintPrivacyCardInRect(g2, 0, 0, w, h, peerLabel);
+            }
         } finally {
             g2.dispose();
         }
+    }
+
+    private static void paintPrivacyCardInRect(Graphics2D g2, int rx, int ry, int rw, int rh, String peerLabel) {
+        if (rw < 260 || rh < 200) {
+            return;
+        }
+        int cardW = Math.min(560, rw - 48);
+        int cardH = 176;
+        int cx = rx + (rw - cardW) / 2;
+        int cy = ry + (rh - cardH) / 2;
+
+        g2.setColor(new Color(19, 24, 33, 254));
+        g2.fillRoundRect(cx, cy, cardW, cardH, 16, 16);
+        g2.setColor(new Color(45, 55, 72, 254));
+        g2.setStroke(new BasicStroke(1.2f));
+        g2.drawRoundRect(cx, cy, cardW, cardH, 16, 16);
+
+        int pillW = Math.min(216, cardW - 24);
+        int pillX = cx + (cardW - pillW) / 2;
+        g2.setColor(new Color(36, 36, 41, 254));
+        g2.fillRoundRect(pillX, cy + 24, pillW, 26, 8, 8);
+        g2.setColor(new Color(63, 63, 70, 254));
+        g2.drawRoundRect(pillX, cy + 24, pillW, 26, 8, 8);
+        g2.setColor(ChuDeGiaoDien.ACCENT);
+        g2.fillOval(pillX + 12, cy + 34, 6, 6);
+        g2.setColor(new Color(241, 245, 249));
+        g2.setFont(ChuDeGiaoDien.FONT_SMALL);
+        drawCenteredString(g2, "   Chế độ màn hình riêng tư", cx, cardW, cy + 41);
+
+        g2.setColor(new Color(241, 245, 249));
+        g2.setFont(new Font(ChuDeGiaoDien.FONT_TITLE.getName(), Font.BOLD, 19));
+        drawCenteredString(g2, "Máy tính đang được làm việc từ xa", cx, cardW, cy + 84);
+
+        g2.setColor(new Color(148, 163, 184));
+        g2.setFont(ChuDeGiaoDien.FONT_BODY);
+        String sub1 = "Người điều khiển: " + (peerLabel == null ? "Đối tác từ xa" : peerLabel);
+        drawCenteredString(g2, sub1, cx, cardW, cy + 114);
+
+        g2.setColor(new Color(100, 116, 139));
+        g2.setFont(ChuDeGiaoDien.FONT_SMALL);
+        drawCenteredString(g2, "Màn hình vật lý đã được ẩn để bảo vệ quyền riêng tư dữ liệu", cx, cardW, cy + 144);
     }
 
     private static void drawCenteredString(Graphics2D g2, String text, int boxX, int boxW, int baselineY) {

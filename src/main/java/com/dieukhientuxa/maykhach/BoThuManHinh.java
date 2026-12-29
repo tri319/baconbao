@@ -17,7 +17,13 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -31,22 +37,32 @@ import javax.imageio.stream.MemoryCacheImageInputStream;
  */
 public final class BoThuManHinh {
 
+    private static final int DECODE_WORKERS = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+
     private final Consumer<BufferedImage> onFrameUpdated;
-    private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile Runnable onPacketLossDetected;
+    private volatile AtomicBoolean activeRunFlag = new AtomicBoolean(false);
     private final AtomicLong totalBytesReceived = new AtomicLong(0);
     private final AtomicLong totalFramesObserved = new AtomicLong(0);
     private final Object canvasLock = new Object();
+    private final int[] lastAppliedTileFrame = new int[256];
+    private final List<ImageReader> workerReaders = new CopyOnWriteArrayList<>();
+    private final ThreadLocal<ImageReader> threadLocalReader = ThreadLocal.withInitial(() -> {
+        Iterator<ImageReader> it = ImageIO.getImageReadersByFormatName("jpg");
+        ImageReader r = it.hasNext() ? it.next() : null;
+        if (r != null) {
+            workerReaders.add(r);
+        }
+        return r;
+    });
+    private volatile ExecutorService decodePool;
+    private volatile long lastUiNotifyNs = 0L;
 
     private volatile DatagramSocket socket;
     private volatile MaHoaPhien sessionCrypto;
     private volatile BufferedImage canvas;
     private Graphics2D canvasGraphics;
-    private volatile long lastRepaintNotifyNs = 0L;
-    private volatile boolean pendingCanvasRepaint = false;
-    private final ThreadLocal<ImageReader> jpegReaderLocal = ThreadLocal.withInitial(() -> {
-        Iterator<ImageReader> it = ImageIO.getImageReadersByFormatName("jpg");
-        return it.hasNext() ? it.next() : null;
-    });
+    private volatile long lastPacketTimeNs = 0L;
     private volatile double currentFps;
     private volatile double currentKbps;
     private volatile int activeTilesLastFrame;
@@ -64,8 +80,20 @@ public final class BoThuManHinh {
         this.onFrameUpdated = onFrameUpdated;
     }
 
+    public Object getCanvasLock() {
+        return canvasLock;
+    }
+
     public void setSessionCrypto(MaHoaPhien sessionCrypto) {
         this.sessionCrypto = sessionCrypto;
+    }
+
+    public void setOnPacketLossDetected(Runnable onPacketLossDetected) {
+        this.onPacketLossDetected = onPacketLossDetected;
+    }
+
+    public long getTotalFramesObserved() {
+        return totalFramesObserved.get();
     }
 
     public synchronized int openSocket() throws IOException {
@@ -73,13 +101,29 @@ public final class BoThuManHinh {
         stop();
         this.sessionCrypto = preservedCrypto;
         DatagramSocket ds = new DatagramSocket(0);
-        ds.setReceiveBufferSize(2 * 1024 * 1024);
+        ds.setReceiveBufferSize(4 * 1024 * 1024);
         this.socket = ds;
-        this.running.set(true);
+        AtomicBoolean runFlag = new AtomicBoolean(true);
+        this.activeRunFlag = runFlag;
         this.totalBytesReceived.set(0);
         this.totalFramesObserved.set(0);
+        synchronized (canvasLock) {
+            java.util.Arrays.fill(lastAppliedTileFrame, -1);
+        }
+        this.decodePool = new ThreadPoolExecutor(
+                DECODE_WORKERS, DECODE_WORKERS,
+                0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(256),
+                r -> {
+                    Thread t = new Thread(r, "DieuKhienTuXa-TileDec");
+                    t.setDaemon(true);
+                    t.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1));
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy()
+        );
 
-        receiveThread = new Thread(this::receiveLoop, "DieuKhienTuXa-UDP-Receiver");
+        receiveThread = new Thread(() -> receiveLoop(runFlag, ds), "DieuKhienTuXa-UDP-Receiver");
         receiveThread.setDaemon(true);
         receiveThread.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 2));
         receiveThread.start();
@@ -106,19 +150,58 @@ public final class BoThuManHinh {
     }
 
     public synchronized void stop() {
-        running.set(false);
+        activeRunFlag.set(false);
         sessionCrypto = null;
         DatagramSocket ds = this.socket;
         this.socket = null;
         if (ds != null && !ds.isClosed()) {
             ds.close();
         }
+        Thread rx = this.receiveThread;
+        this.receiveThread = null;
+        if (rx != null && rx != Thread.currentThread()) {
+            rx.interrupt();
+            try {
+                rx.join(350);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        ExecutorService pool = this.decodePool;
+        this.decodePool = null;
+        if (pool != null) {
+            pool.shutdownNow();
+            try {
+                pool.awaitTermination(300, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        }
         synchronized (canvasLock) {
             if (canvasGraphics != null) {
                 canvasGraphics.dispose();
                 canvasGraphics = null;
             }
+            canvas = null;
+            java.util.Arrays.fill(lastAppliedTileFrame, -1);
         }
+        for (ImageReader r : workerReaders) {
+            try {
+                r.setInput(null);
+                r.dispose();
+            } catch (Exception ignored) {
+            }
+        }
+        workerReaders.clear();
+        lastDirectFrameId = -1;
+        directTilesInFrame = 0;
+        directWindowBytes = 0;
+        directWindowFrames = 0;
+        directWindowStartNs = System.nanoTime();
+        lastPacketTimeNs = 0L;
+        activeTilesLastFrame = 0;
+        remoteW = 0;
+        remoteH = 0;
         currentFps = 0.0;
         currentKbps = 0.0;
     }
@@ -144,11 +227,13 @@ public final class BoThuManHinh {
     }
 
     public ThongKeLuong snapshotStats(double rttMs) {
+        long lastNs = this.lastPacketTimeNs;
+        boolean stale = (lastNs == 0L) || ((System.nanoTime() - lastNs) > 1_800_000_000L);
         return new ThongKeLuong(
-                currentFps,
+                stale ? 0.0 : currentFps,
                 rttMs,
-                currentKbps,
-                activeTilesLastFrame,
+                stale ? 0.0 : currentKbps,
+                stale ? 0 : activeTilesLastFrame,
                 totalFramesObserved.get(),
                 totalBytesReceived.get(),
                 remoteW,
@@ -156,25 +241,27 @@ public final class BoThuManHinh {
         );
     }
 
-    private void receiveLoop() {
+    private void receiveLoop(AtomicBoolean runFlag, DatagramSocket ds) {
         byte[] recvBuf = new byte[BoMaHoaManhUdp.MAX_PACKET_SIZE + 64];
         Map<Long, PartialTile> partials = new LinkedHashMap<>();
+        int[] lastTileFrame = new int[256];
+        java.util.Arrays.fill(lastTileFrame, -1);
 
-        int currentObservedFrame = -1;
+        int highestObservedFrame = -1;
         int tilesInCurrentFrame = 0;
         long windowStartNs = System.nanoTime();
         long windowBytes = 0;
         int windowFrames = 0;
 
-        while (running.get()) {
-            DatagramSocket ds = this.socket;
-            if (ds == null || ds.isClosed()) {
-                break;
-            }
+        while (runFlag.get() && !ds.isClosed()) {
             try {
                 DatagramPacket packet = new DatagramPacket(recvBuf, recvBuf.length);
                 ds.receive(packet);
+                if (!runFlag.get()) {
+                    break;
+                }
                 int len = packet.getLength();
+                lastPacketTimeNs = System.nanoTime();
                 totalBytesReceived.addAndGet(len);
                 windowBytes += len;
 
@@ -183,54 +270,67 @@ public final class BoThuManHinh {
                     continue;
                 }
 
-                if (chunk.frameId() != currentObservedFrame) {
-                    if (currentObservedFrame != -1) {
-                        if (pendingCanvasRepaint && onFrameUpdated != null && canvas != null) {
-                            pendingCanvasRepaint = false;
-                            lastRepaintNotifyNs = System.nanoTime();
-                            onFrameUpdated.accept(canvas);
-                        }
+                // Phát hiện gói đến trễ/đảo thứ tự: chỉ tăng FPS khi frameId tiến lên và bỏ ô ảnh cũ hơn
+                if (chunk.frameId() > highestObservedFrame) {
+                    if (highestObservedFrame != -1) {
                         activeTilesLastFrame = tilesInCurrentFrame;
                         totalFramesObserved.incrementAndGet();
                         windowFrames++;
                     }
-                    currentObservedFrame = chunk.frameId();
+                    highestObservedFrame = chunk.frameId();
                     tilesInCurrentFrame = 0;
-                    pruneStalePartials(partials, currentObservedFrame - 6);
+                    if (pruneStalePartials(partials, highestObservedFrame - 4)) {
+                        Runnable lossCb = this.onPacketLossDetected;
+                        if (lossCb != null) {
+                            lossCb.run();
+                        }
+                    }
+                } else if (highestObservedFrame - chunk.frameId() > 6) {
+                    continue;
                 }
 
-                byte[] completeJpeg;
+                int tIdx = chunk.tileIndex() & 0xFF;
+                if (chunk.frameId() < lastTileFrame[tIdx]) {
+                    continue;
+                }
+
+                byte[] completePayload;
                 if (chunk.chunkCount() == 1) {
-                    completeJpeg = chunk.data();
+                    completePayload = chunk.data();
                 } else {
-                    long key = (((long) chunk.frameId()) << 16) | (chunk.tileIndex() & 0xFFFFL);
+                    long key = (((long) chunk.frameId()) << 16) | (tIdx & 0xFFFFL);
                     PartialTile partial = partials.computeIfAbsent(key,
                             k -> new PartialTile(chunk.frameId(), chunk.chunkCount()));
-                    completeJpeg = partial.accept(chunk.chunkIndex(), chunk.data());
-                    if (completeJpeg != null) {
+                    completePayload = partial.accept(chunk.chunkIndex(), chunk.data());
+                    if (completePayload != null) {
                         partials.remove(key);
                     }
                 }
 
-                if (completeJpeg != null) {
+                if (completePayload != null) {
                     MaHoaPhien crypto = this.sessionCrypto;
                     if (crypto != null && !chunk.encrypted()) {
-                        // Từ chối gói hình ảnh UDP không mã hóa khi đang trong phiên E2EE AES-256-GCM
                         continue;
                     }
-                    if (chunk.encrypted()) {
-                        if (crypto == null) {
-                            continue;
-                        }
-                        byte[] aad = MaHoaPhien.buildUdpTileAad(chunk.frameId(), chunk.tileIndex(), chunk.keyframe());
-                        try {
-                            completeJpeg = crypto.decrypt(completeJpeg, aad);
-                        } catch (IOException decryptErr) {
-                            continue;
-                        }
+                    if (chunk.encrypted() && crypto == null) {
+                        continue;
                     }
-                    tilesInCurrentFrame++;
-                    applyTileToCanvas(chunk, completeJpeg);
+                    lastTileFrame[tIdx] = chunk.frameId();
+                    if (chunk.frameId() == highestObservedFrame) {
+                        tilesInCurrentFrame++;
+                    }
+                    final TileChunk finalChunk = chunk;
+                    final byte[] rawTileData = completePayload;
+                    final MaHoaPhien finalCrypto = crypto;
+                    ExecutorService pool = this.decodePool;
+                    if (pool != null && !pool.isShutdown()) {
+                        try {
+                            pool.execute(() -> decryptAndApplyUdpTile(runFlag, finalChunk, rawTileData, finalCrypto));
+                        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                        }
+                    } else {
+                        decryptAndApplyUdpTile(runFlag, finalChunk, rawTileData, finalCrypto);
+                    }
                 }
 
                 long nowNs = System.nanoTime();
@@ -243,7 +343,7 @@ public final class BoThuManHinh {
                     windowStartNs = nowNs;
                 }
             } catch (IOException ex) {
-                if (!running.get()) {
+                if (!runFlag.get()) {
                     break;
                 }
             }
@@ -267,17 +367,18 @@ public final class BoThuManHinh {
         if (jpegBytes == null || jpegBytes.length == 0) {
             return;
         }
+        if (screenW <= 0 || screenH <= 0 || screenW > 16384 || screenH > 16384
+                || tileW <= 0 || tileH <= 0 || tileX < 0 || tileY < 0
+                || tileX + tileW > screenW || tileY + tileH > screenH) {
+            return;
+        }
         int wireBytes = jpegBytes.length + 24;
+        lastPacketTimeNs = System.nanoTime();
         totalBytesReceived.addAndGet(wireBytes);
         directWindowBytes += wireBytes;
 
         if (frameId != lastDirectFrameId) {
             if (lastDirectFrameId != -1) {
-                if (pendingCanvasRepaint && onFrameUpdated != null && canvas != null) {
-                    pendingCanvasRepaint = false;
-                    lastRepaintNotifyNs = System.nanoTime();
-                    onFrameUpdated.accept(canvas);
-                }
                 activeTilesLastFrame = directTilesInFrame;
                 totalFramesObserved.incrementAndGet();
                 directWindowFrames++;
@@ -302,6 +403,27 @@ public final class BoThuManHinh {
         }
     }
 
+    private void decryptAndApplyUdpTile(AtomicBoolean runFlag, TileChunk chunk, byte[] payload, MaHoaPhien crypto) {
+        if (!runFlag.get()) {
+            return;
+        }
+        byte[] jpegBytes = payload;
+        if (chunk.encrypted()) {
+            if (crypto == null) {
+                return;
+            }
+            byte[] aad = MaHoaPhien.buildUdpTileAad(chunk.frameId(), chunk.tileIndex(), chunk.keyframe());
+            try {
+                jpegBytes = crypto.decrypt(payload, aad);
+            } catch (IOException decryptErr) {
+                return;
+            }
+        }
+        if (runFlag.get()) {
+            applyTileToCanvas(chunk, jpegBytes);
+        }
+    }
+
     private void applyTileToCanvas(TileChunk chunk, byte[] jpegBytes) {
         try {
             BufferedImage tileImg = decodeJpegFast(jpegBytes);
@@ -309,7 +431,13 @@ public final class BoThuManHinh {
                 return;
             }
             BufferedImage updatedCanvas;
+            int tIdx = chunk.tileIndex() & 0xFF;
+            boolean isFullFrame = (chunk.tileX() == 0 && chunk.tileY() == 0
+                    && chunk.tileW() == chunk.screenW() && chunk.tileH() == chunk.screenH());
             synchronized (canvasLock) {
+                if (!isFullFrame && chunk.frameId() < lastAppliedTileFrame[tIdx]) {
+                    return;
+                }
                 if (canvas == null
                         || canvas.getWidth() != chunk.screenW()
                         || canvas.getHeight() != chunk.screenH()) {
@@ -321,36 +449,43 @@ public final class BoThuManHinh {
                     canvasGraphics = canvas.createGraphics();
                     remoteW = chunk.screenW();
                     remoteH = chunk.screenH();
+                    java.util.Arrays.fill(lastAppliedTileFrame, -1);
                 }
                 if (canvasGraphics == null) {
                     canvasGraphics = canvas.createGraphics();
                 }
                 canvasGraphics.drawImage(tileImg, chunk.tileX(), chunk.tileY(), chunk.tileW(), chunk.tileH(), null);
+                if (isFullFrame) {
+                    java.util.Arrays.fill(lastAppliedTileFrame, chunk.frameId());
+                } else {
+                    lastAppliedTileFrame[tIdx] = chunk.frameId();
+                }
                 updatedCanvas = canvas;
             }
-            // Gom thông báo vẽ tối đa ~60–80 Hz (tránh bão 64 lần repaint/khung hình khi nhận keyframe)
             long nowNs = System.nanoTime();
-            if (onFrameUpdated != null && (nowNs - lastRepaintNotifyNs) >= 12_000_000L) {
-                pendingCanvasRepaint = false;
-                lastRepaintNotifyNs = nowNs;
+            if (onFrameUpdated != null && (isFullFrame || (nowNs - lastUiNotifyNs) >= 14_000_000L)) {
+                lastUiNotifyNs = nowNs;
                 onFrameUpdated.accept(updatedCanvas);
-            } else {
-                pendingCanvasRepaint = true;
             }
         } catch (IOException ignored) {
         }
     }
 
     private BufferedImage decodeJpegFast(byte[] jpegBytes) throws IOException {
-        ImageReader reader = jpegReaderLocal.get();
+        ImageReader reader = threadLocalReader.get();
         if (reader == null) {
             return ImageIO.read(new ByteArrayInputStream(jpegBytes));
         }
         try (MemoryCacheImageInputStream iis = new MemoryCacheImageInputStream(new ByteArrayInputStream(jpegBytes))) {
             reader.setInput(iis, true, true);
-            BufferedImage img = reader.read(0);
-            reader.setInput(null);
-            return img;
+            try {
+                return reader.read(0);
+            } catch (IOException ex) {
+                reader.reset();
+                throw ex;
+            } finally {
+                reader.setInput(null);
+            }
         }
     }
 
@@ -367,16 +502,19 @@ public final class BoThuManHinh {
         return new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
     }
 
-    private static void pruneStalePartials(Map<Long, PartialTile> map, int minFrameId) {
-        if (map.size() <= 64) {
-            return;
+    private static boolean pruneStalePartials(Map<Long, PartialTile> map, int minFrameId) {
+        if (map.isEmpty()) {
+            return false;
         }
+        boolean droppedAny = false;
         Iterator<Map.Entry<Long, PartialTile>> it = map.entrySet().iterator();
         while (it.hasNext()) {
             if (it.next().getValue().frameId < minFrameId) {
                 it.remove();
+                droppedAny = true;
             }
         }
+        return droppedAny;
     }
 
     private static final class PartialTile {

@@ -122,7 +122,12 @@ public final class KhungGoiTcp {
             throw new IOException(String.format("Invalid TCP frame magic bytes: 0x%02X 0x%02X", m0, m1));
         }
         byte code = in.readByte();
-        LoaiGoiTin type = LoaiGoiTin.fromCode(code);
+        LoaiGoiTin type;
+        try {
+            type = LoaiGoiTin.fromCode(code);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException(ex.getMessage(), ex);
+        }
         int length = in.readInt();
         if (length < 0 || length > MAX_PAYLOAD_SIZE) {
             throw new IOException("Corrupted TCP payload length: " + length);
@@ -141,6 +146,28 @@ public final class KhungGoiTcp {
             throw new IOException("Rejected unencrypted frame during active AES-256-GCM session");
         }
         return new KhungGoiTcp(type, data);
+    }
+
+    public static void writeLargeString(DataOutputStream out, String text, int maxBytes) throws IOException {
+        byte[] utf8 = (text == null ? "" : text).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int len = Math.min(utf8.length, Math.max(0, maxBytes));
+        out.writeInt(len);
+        if (len > 0) {
+            out.write(utf8, 0, len);
+        }
+    }
+
+    public static String readLargeString(DataInputStream in, int maxBytes) throws IOException {
+        int len = in.readInt();
+        if (len < 0 || len > maxBytes) {
+            throw new IOException("Invalid UTF-8 string length: " + len);
+        }
+        if (len == 0) {
+            return "";
+        }
+        byte[] utf8 = new byte[len];
+        in.readFully(utf8);
+        return new String(utf8, java.nio.charset.StandardCharsets.UTF_8);
     }
 
     @FunctionalInterface

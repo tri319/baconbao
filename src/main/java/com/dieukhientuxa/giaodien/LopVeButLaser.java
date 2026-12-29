@@ -44,28 +44,40 @@ public final class LopVeButLaser {
     }
 
     private final List<StrokeSegment> segments = new CopyOnWriteArrayList<>();
+    private final Object segmentsLock = new Object();
+    private volatile boolean disposed = false;
     private JFrame overlayFrame;
     private JPanel canvasPanel;
     private Timer fadeTimer;
-    private boolean clickThroughApplied = false;
     private Rectangle currentBounds = new Rectangle(0, 0, 1920, 1080);
 
     public void addNormalizedStroke(Rectangle monitorBounds, int nx1, int ny1, int nx2, int ny2, byte colorId) {
+        if (disposed) {
+            return;
+        }
         long now = System.currentTimeMillis();
-        segments.add(new StrokeSegment(nx1, ny1, nx2, ny2, colorId, now));
-        if (segments.size() > 2500) {
-            segments.remove(0);
+        synchronized (segmentsLock) {
+            segments.add(new StrokeSegment(nx1, ny1, nx2, ny2, colorId, now));
+            if (segments.size() > 2500) {
+                int excess = segments.size() - 2500;
+                int[] remaining = {excess};
+                segments.removeIf(s -> remaining[0]-- > 0);
+            }
         }
         SwingUtilities.invokeLater(() -> {
-            ensureWindowVisible(monitorBounds);
-            if (canvasPanel != null) {
+            if (disposed || segments.isEmpty()) {
+                return;
+            }
+            if (ensureWindowVisible(monitorBounds) && canvasPanel != null) {
                 canvasPanel.repaint();
             }
         });
     }
 
     public void clearAll() {
-        segments.clear();
+        synchronized (segmentsLock) {
+            segments.clear();
+        }
         SwingUtilities.invokeLater(() -> {
             if (canvasPanel != null) {
                 canvasPanel.repaint();
@@ -75,7 +87,10 @@ public final class LopVeButLaser {
     }
 
     public void dispose() {
-        segments.clear();
+        disposed = true;
+        synchronized (segmentsLock) {
+            segments.clear();
+        }
         SwingUtilities.invokeLater(() -> {
             if (fadeTimer != null) {
                 fadeTimer.stop();
@@ -85,10 +100,14 @@ public final class LopVeButLaser {
                 overlayFrame.dispose();
                 overlayFrame = null;
             }
+            canvasPanel = null;
         });
     }
 
-    private void ensureWindowVisible(Rectangle targetBounds) {
+    private boolean ensureWindowVisible(Rectangle targetBounds) {
+        if (disposed) {
+            return false;
+        }
         Rectangle safeBounds = (targetBounds != null && targetBounds.width > 0 && targetBounds.height > 0)
                 ? targetBounds
                 : currentBounds;
@@ -117,10 +136,14 @@ public final class LopVeButLaser {
         }
         if (!overlayFrame.isVisible()) {
             overlayFrame.setVisible(true);
-            if (!clickThroughApplied) {
-                clickThroughApplied = BaoVeChupCuaSo.makeWindowClickThrough(overlayFrame);
-            } else {
-                BaoVeChupCuaSo.makeWindowClickThrough(overlayFrame);
+            boolean clickThroughOk = BaoVeChupCuaSo.makeWindowClickThrough(overlayFrame);
+            if (!clickThroughOk) {
+                // Never leave a non-click-through fullscreen overlay blocking Host mouse clicks!
+                overlayFrame.setVisible(false);
+                synchronized (segmentsLock) {
+                    segments.clear();
+                }
+                return false;
             }
         }
 
@@ -130,18 +153,18 @@ public final class LopVeButLaser {
         if (!fadeTimer.isRunning()) {
             fadeTimer.start();
         }
+        return true;
     }
 
     private void onFadeTick() {
+        if (disposed) {
+            hideWindowQuietly();
+            return;
+        }
         long now = System.currentTimeMillis();
-        boolean removedAny = false;
-        Iterator<StrokeSegment> it = segments.iterator();
-        while (it.hasNext()) {
-            StrokeSegment s = it.next();
-            if (now - s.createdAtMs >= TOTAL_LIFE_MS) {
-                segments.remove(s);
-                removedAny = true;
-            }
+        boolean removedAny;
+        synchronized (segmentsLock) {
+            removedAny = segments.removeIf(s -> now - s.createdAtMs >= TOTAL_LIFE_MS);
         }
         if (segments.isEmpty()) {
             hideWindowQuietly();

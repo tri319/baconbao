@@ -145,6 +145,7 @@ func encoderCandidates() []encoderProfile {
 			Args: func(w, h, fps, br int) []string {
 				return []string{
 					"-c:v", "h264_mf", "-rate_control", "cbr",
+					"-quality", "95",
 					"-b:v", fmt.Sprintf("%dk", br),
 					"-g", strconv.Itoa(fps * 2),
 					"-pix_fmt", "nv12",
@@ -752,7 +753,7 @@ func (s *sidecar) handleSignal(w http.ResponseWriter, r *http.Request) {
 
 	bitrate := req.MaxBitrate
 	if bitrate <= 0 {
-		bitrate = 2500
+		bitrate = 6000
 	}
 	s.mu.Lock()
 	s.closePeerLocked()

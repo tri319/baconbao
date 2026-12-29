@@ -51,11 +51,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JDialog;
 import javax.swing.JFileChooser;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -108,6 +112,8 @@ public final class CuaSoChinh extends JFrame {
             "Bật xuyên mạng", BieuTuongVector.of(BieuTuongVector.Kind.GLOBE), ButtonVariant.SECONDARY);
     private final ModernTextField hostPortField = new ModernTextField(
             String.valueOf(MayChuDieuKhien.DEFAULT_TCP_PORT), "9500", 5, ChuDeGiaoDien.FONT_MONO);
+    private final ModernButton applyHostPortBtn = new ModernButton(
+            "Áp dụng cổng", BieuTuongVector.of(BieuTuongVector.Kind.REFRESH), ButtonVariant.SECONDARY);
     private final ModernButton toggleHostBtnOverview = new ModernButton(
             "Bật dịch vụ", BieuTuongVector.of(BieuTuongVector.Kind.SERVER), ButtonVariant.ACCENT);
     private final ModernButton copyHostBtn = new ModernButton(
@@ -118,19 +124,8 @@ public final class CuaSoChinh extends JFrame {
             "Đàm thoại Mic", BieuTuongVector.of(BieuTuongVector.Kind.MIC), ButtonVariant.SECONDARY);
 
     private final JComboBox<CheDoQuyen> hostPermissionCombo = new JComboBox<>(CheDoQuyen.values());
-    private final JCheckBox requirePinCheck = new JCheckBox("Yêu cầu nhập mật khẩu PIN 6 số khi kết nối", true);
-    private final JCheckBox manualApprovalCheck = new JCheckBox("Hiện bảng hỏi đồng ý trên màn hình trước khi cho điều khiển", false);
-    private final JCheckBox dirtyTilesCheck = new JCheckBox("Tự động tiết kiệm mạng (chỉ truyền vùng hình ảnh thay đổi)", true);
-    private final JComboBox<String> hostQualityCombo = new JComboBox<>(new String[]{
-            "Cân bằng — Mượt & rõ nét (Khuyên dùng)",
-            "Chất lượng cao — Rõ từng chữ nhỏ",
-            "Tốc độ cao — Cho mạng Wi-Fi yếu"
-    });
-    private final JComboBox<String> hostFpsCombo = new JComboBox<>(new String[]{
-            "60 hình/giây (Siêu mượt — Khuyên dùng)",
-            "45 hình/giây (Cân bằng)",
-            "24 hình/giây (Tiết kiệm mạng)"
-    });
+    private final JCheckBox requirePinCheck = new JCheckBox("Yêu cầu nhập mã PIN 6 số khi kết nối", true);
+    private final JCheckBox manualApprovalCheck = new JCheckBox("Hỏi đồng ý trên màn hình trước khi cho điều khiển", false);
     private NganTroChuyenTruyenTep hostCollabPanel;
     private BangMaQrDiDong mobileQrPanel;
     private BangDangNhapDanhBa contactsPanel;
@@ -154,9 +149,12 @@ public final class CuaSoChinh extends JFrame {
     private final ModernButton connectBtn = new ModernButton(
             "Kết nối & Điều khiển ngay", BieuTuongVector.of(BieuTuongVector.Kind.CONNECT), ButtonVariant.PRIMARY);
     private boolean parsingPasteInProgress = false;
+    private boolean updatingPermCombo = false;
+    private final AtomicBoolean clientConnecting = new AtomicBoolean(false);
+    private final AtomicLong tunnelGeneration = new AtomicLong(0);
 
-    private PhienMayKhach activeClientSession;
-    private CuaSoPhienTuXa activeSessionFrame;
+    private volatile PhienMayKhach activeClientSession;
+    private volatile CuaSoPhienTuXa activeSessionFrame;
 
     // Friendly summary metrics + chart
     private final JLabel statSessionLabel = new JLabel("Sẵn sàng kết nối");
@@ -173,8 +171,14 @@ public final class CuaSoChinh extends JFrame {
         }
     };
     private final JLabel lanScanStatusLabel = new JLabel("Tự động tìm các máy tính đang mở Điều Khiển Từ Xa trong cùng mạng Wi-Fi / LAN");
+    private final AtomicBoolean lanScanInProgress = new AtomicBoolean(false);
+    private volatile long lastLanScanCompletedMs = 0L;
+    private volatile String lastHostConnectedDetail = "";
+    private final ModernButton lanScanBtn = new ModernButton(
+            "Quét lại ngay", BieuTuongVector.of(BieuTuongVector.Kind.REFRESH), ButtonVariant.SECONDARY);
 
     // Activity History table
+    private static final int MAX_LOG_TABLE_ROWS = 500;
     private final DefaultTableModel logTableModel = new DefaultTableModel(
             new Object[]{"Thời gian", "Sự kiện", "Thiết bị đối tác", "Nội dung chi tiết"}, 0) {
         @Override
@@ -184,6 +188,8 @@ public final class CuaSoChinh extends JFrame {
     };
 
     private Timer telemetryTimer;
+    private int ipRefreshTickCounter = 0;
+    private final AtomicBoolean ipRefreshRunning = new AtomicBoolean(false);
 
     public CuaSoChinh() {
         this(true);
@@ -221,7 +227,6 @@ public final class CuaSoChinh extends JFrame {
             return;
         }
         try {
-            applyHostStreamSettings();
             hostServer.start(MayChuDieuKhien.DEFAULT_TCP_PORT);
         } catch (IOException ignored) {
             // Port 9500 already in use (e.g., second demo window on the same PC) — stay in client-ready mode quietly
@@ -255,7 +260,6 @@ public final class CuaSoChinh extends JFrame {
     private void initBackend() {
         List<String> localIps = TienIchMang.discoverLocalIpv4Addresses();
         displayIpLabel.setText(localIps.get(0));
-        targetIpField.setText(localIps.get(0));
 
         Path defaultDownloads = Path.of(System.getProperty("user.home", "."), "Downloads", "DieuKhienTuXa");
         hostCollabPanel = new NganTroChuyenTruyenTep(
@@ -274,8 +278,10 @@ public final class CuaSoChinh extends JFrame {
                 },
                 () -> {
                     if (hostServer != null && hostServer.hasConnectedClient()) {
-                        hostServer.pushLocalClipboard();
-                        hostCollabPanel.appendSystemNotice("Đã gửi nội dung vừa Copy sang máy đối tác");
+                        boolean sent = hostServer.pushLocalClipboard();
+                        hostCollabPanel.appendSystemNotice(sent
+                                ? "Đã gửi nội dung vừa Copy sang máy đối tác"
+                                : "Clipboard đang trống hoặc không phải văn bản thuần (chưa gửi).");
                     }
                 },
                 defaultDownloads
@@ -289,6 +295,13 @@ public final class CuaSoChinh extends JFrame {
                     new MayChuDieuKhien.HostObserver() {
                         @Override
                         public void onStateChanged(MayChuDieuKhien.State state, String detail) {
+                            if (state == MayChuDieuKhien.State.CONNECTED) {
+                                lastHostConnectedDetail = detail == null ? "" : detail;
+                                captionEngine.appendLine("Hệ thống", "Sự kiện", "Bắt đầu phiên chia sẻ: " + lastHostConnectedDetail);
+                            } else if (state == MayChuDieuKhien.State.LISTENING && !lastHostConnectedDetail.isBlank()) {
+                                captionEngine.appendLine("Hệ thống", "Sự kiện", "Kết thúc phiên chia sẻ (" + lastHostConnectedDetail + ")");
+                                lastHostConnectedDetail = "";
+                            }
                             SwingUtilities.invokeLater(() -> {
                                 updateHostStateUi(state, detail);
                                 if (mobileQrPanel != null) {
@@ -306,12 +319,17 @@ public final class CuaSoChinh extends JFrame {
 
                         @Override
                         public void onClipboardReceived(String text) {
+                            captionEngine.appendLine("Hệ thống", "Sự kiện",
+                                    "Đồng bộ nội dung Clipboard từ đối tác (" + text.length() + " ký tự)");
                             SwingUtilities.invokeLater(() ->
                                     hostCollabPanel.appendSystemNotice("Đã nhận nội dung Copy mới (" + text.length() + " ký tự)"));
                         }
 
                         @Override
                         public void onPrivacyModeChanged(boolean active) {
+                            captionEngine.appendLine("Hệ thống", "Sự kiện", active
+                                    ? "Bật Màn hình riêng tư chống nhìn trộm trên máy chủ"
+                                    : "Tắt Màn hình riêng tư (hiển thị lại màn hình vật lý)");
                             SwingUtilities.invokeLater(() ->
                                     hostCollabPanel.appendSystemNotice(active
                                             ? "Đối tác đã BẬT Màn hình riêng tư chống nhìn trộm trên máy này"
@@ -320,6 +338,12 @@ public final class CuaSoChinh extends JFrame {
 
                         @Override
                         public void onVoiceStateChanged(boolean active, String detail) {
+                            captionEngine.appendLine("Hệ thống", "Sự kiện", active
+                                    ? "Bật đàm thoại giọng nói 2 chiều"
+                                    : "Kết thúc đàm thoại giọng nói");
+                            if (!active) {
+                                captionEngine.flushAllSpeakers();
+                            }
                             SwingUtilities.invokeLater(() -> {
                                 hostVoiceCallBtn.setVariant(active ? ButtonVariant.ACCENT : ButtonVariant.SECONDARY);
                                 hostVoiceCallBtn.setText(active ? "Đang đàm thoại" : "Đàm thoại Mic");
@@ -331,20 +355,32 @@ public final class CuaSoChinh extends JFrame {
                         }
 
                         @Override
+                        public void onMobileSpeechReceived(String sender, String text) {
+                            captionEngine.appendLine(sender == null || sender.isBlank() ? "Điện thoại" : sender,
+                                    "Giọng nói ĐT", text);
+                        }
+
+                        @Override
                         public void onMobileStateChanged(boolean connected, String mobileDescription) {
+                            captionEngine.appendLine("Hệ thống", "Sự kiện", connected
+                                    ? ("Điện thoại kết nối điều khiển: " + mobileDescription)
+                                    : "Điện thoại đã ngắt kết nối");
                             SwingUtilities.invokeLater(() -> {
                                 if (mobileQrPanel != null) {
                                     mobileQrPanel.refreshQrAndState();
                                 }
-                                hostCollabPanel.setSessionActive(hostServer.hasAnyRemoteController());
-                                disconnectPeerBtn.setEnabled(hostServer.hasAnyRemoteController());
+                                syncHostCollabCapabilities();
                                 if (connected) {
                                     globalHostBadge.updateStatus("Điện thoại đang kết nối", ChuDeGiaoDien.STATUS_LIVE);
                                     cardHostBadge.updateStatus("Điện thoại đang điều khiển", ChuDeGiaoDien.STATUS_LIVE);
+                                    toggleHostBtnOverview.setText("Ngắt kết nối");
+                                    toggleHostBtnOverview.setVariant(ButtonVariant.DANGER);
                                     hostCollabPanel.appendSystemNotice("Điện thoại đã kết nối: " + mobileDescription);
                                 } else if (hostServer.isRunning() && !hostServer.hasConnectedClient()) {
                                     globalHostBadge.updateStatus("Sẵn sàng kết nối", ChuDeGiaoDien.STATUS_LIVE);
-                                    cardHostBadge.updateStatus("Sẵn sàng nhận kết nối", ChuDeGiaoDien.STATUS_LIVE);
+                                    cardHostBadge.updateStatus("Đang mở :" + hostServer.getListenPort(), ChuDeGiaoDien.STATUS_LIVE);
+                                    toggleHostBtnOverview.setText("Tạm dừng");
+                                    toggleHostBtnOverview.setVariant(ButtonVariant.SECONDARY);
                                 }
                             });
                         }
@@ -405,19 +441,40 @@ public final class CuaSoChinh extends JFrame {
                 auditLog,
                 contact -> {
                     targetIpField.setText(contact.address());
-                    if (contact.port() != 443) {
-                        targetPortField.setText(String.valueOf(contact.port()));
+                    if (PhienMayKhach.isInternetTunnelAddress(contact.address())) {
+                        targetPortField.setText("443");
+                    } else {
+                        targetPortField.setText(String.valueOf(contact.port() > 0 ? contact.port() : MayChuDieuKhien.DEFAULT_TCP_PORT));
                     }
+                    targetPinField.setText("");
                     clientViewOnlyCheck.setSelected(false);
                     selectNav(VIEW_OVERVIEW);
                     targetPinField.requestFocusInWindow();
                 },
                 this::updateSidebarAccountUi
         );
+        contactsPanel.setOnSqlReconnected(() -> CompletableFuture.runAsync(() -> {
+            if (hostServer != null) {
+                hostServer.refreshLocalHostRegistrationInDb();
+            }
+            if (dbManager.isOnline()) {
+                for (QuanLyCsdlSql.DeviceRow d : dbManager.queryDevices()) {
+                    anomalyEngine.registerKnownIp(d.lastIp());
+                }
+            }
+            if (aiPanel != null) {
+                aiPanel.refreshFromSqlAsync();
+            }
+        }));
         anomalyEngine.setOnCriticalProtectionTrigger(alert -> SwingUtilities.invokeLater(() -> {
-            if (hostServer != null && hostServer.hasConnectedClient()) {
+            if (hostServer != null && hostServer.hasAnyRemoteController()) {
                 hostServer.setPermissionMode(CheDoQuyen.VIEW_ONLY);
-                hostPermissionCombo.setSelectedItem(CheDoQuyen.VIEW_ONLY);
+                updatingPermCombo = true;
+                try {
+                    hostPermissionCombo.setSelectedItem(CheDoQuyen.VIEW_ONLY);
+                } finally {
+                    updatingPermCombo = false;
+                }
                 auditLog.log("Bảo vệ AI", alert.source(), "Tự động hạ quyền xuống 'Chỉ xem' do cảnh báo rủi ro nghiêm trọng: " + alert.alertType());
             }
         }));
@@ -458,31 +515,103 @@ public final class CuaSoChinh extends JFrame {
     private MayChuDieuKhien.ApprovalResult promptHostApprovalOnEdt(String clientName, String clientIp, CheDoQuyen requested) {
         CompletableFuture<MayChuDieuKhien.ApprovalResult> future = new CompletableFuture<>();
         SwingUtilities.invokeLater(() -> {
-            Object[] options = {"Đồng ý (Toàn quyền)", "Chỉ cho phép Xem", "Từ chối"};
-            int choice = JOptionPane.showOptionDialog(
-                    this,
-                    "Thiết bị \"" + clientName + "\" (" + clientIp + ") muốn kết nối vào máy tính của bạn.\n"
-                            + "Chế độ yêu cầu: " + requested.getDisplayName(),
-                    "Yêu cầu điều khiển từ xa",
-                    JOptionPane.DEFAULT_OPTION,
-                    JOptionPane.QUESTION_MESSAGE,
-                    null,
-                    options,
-                    options[0]
-            );
-            if (choice == 0) {
-                future.complete(new MayChuDieuKhien.ApprovalResult(true, CheDoQuyen.FULL_CONTROL, "OK"));
-            } else if (choice == 1) {
-                future.complete(new MayChuDieuKhien.ApprovalResult(true, CheDoQuyen.VIEW_ONLY, "OK"));
-            } else {
+            boolean viewOnlyRequested = (requested == CheDoQuyen.VIEW_ONLY);
+            JDialog dialog = new JDialog(this, "Yêu cầu điều khiển từ xa", true);
+            dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+            dialog.setResizable(false);
+
+            JPanel content = new JPanel(new BorderLayout(0, 14));
+            content.setBackground(Color.WHITE);
+            content.setBorder(BorderFactory.createEmptyBorder(18, 20, 16, 20));
+
+            JLabel msgLbl = new JLabel("<html><body style='width:380px'>"
+                    + "Thiết bị <b>" + escapeHtmlSimple(clientName) + "</b> (" + escapeHtmlSimple(clientIp) + ") muốn kết nối vào máy tính của bạn.<br>"
+                    + "Chế độ yêu cầu: <b>" + escapeHtmlSimple(requested.getDisplayName()) + "</b></body></html>");
+            msgLbl.setFont(ChuDeGiaoDien.FONT_BODY);
+            msgLbl.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
+            content.add(msgLbl, BorderLayout.CENTER);
+
+            final int[] remainingSec = {14};
+            JLabel countdownLbl = new JLabel("Tự động từ chối sau 14 giây nếu không phản hồi");
+            countdownLbl.setFont(ChuDeGiaoDien.FONT_SMALL);
+            countdownLbl.setForeground(ChuDeGiaoDien.TEXT_MUTED);
+
+            JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+            btnRow.setOpaque(false);
+
+            Runnable closeDeny = () -> {
                 future.complete(new MayChuDieuKhien.ApprovalResult(false, CheDoQuyen.VIEW_ONLY, "Người dùng đã từ chối kết nối"));
+                dialog.dispose();
+            };
+
+            if (!viewOnlyRequested) {
+                ModernButton allowFull = new ModernButton("Đồng ý (Toàn quyền)", null, ButtonVariant.PRIMARY);
+                allowFull.addActionListener(e -> {
+                    future.complete(new MayChuDieuKhien.ApprovalResult(true, CheDoQuyen.FULL_CONTROL, "OK"));
+                    dialog.dispose();
+                });
+                btnRow.add(allowFull);
             }
+
+            ModernButton allowView = new ModernButton(
+                    viewOnlyRequested ? "Đồng ý (Chỉ xem)" : "Chỉ cho phép Xem",
+                    null,
+                    viewOnlyRequested ? ButtonVariant.PRIMARY : ButtonVariant.SECONDARY
+            );
+            allowView.addActionListener(e -> {
+                future.complete(new MayChuDieuKhien.ApprovalResult(true, CheDoQuyen.VIEW_ONLY, "OK"));
+                dialog.dispose();
+            });
+            btnRow.add(allowView);
+
+            ModernButton rejectBtn = new ModernButton("Từ chối", null, ButtonVariant.DANGER);
+            rejectBtn.addActionListener(e -> closeDeny.run());
+            btnRow.add(rejectBtn);
+
+            JPanel south = new JPanel(new BorderLayout(0, 10));
+            south.setOpaque(false);
+            south.add(countdownLbl, BorderLayout.NORTH);
+            south.add(btnRow, BorderLayout.SOUTH);
+            content.add(south, BorderLayout.SOUTH);
+
+            Timer autoCloseTimer = new Timer(1000, ev -> {
+                remainingSec[0]--;
+                if (remainingSec[0] <= 0) {
+                    ((Timer) ev.getSource()).stop();
+                    future.complete(new MayChuDieuKhien.ApprovalResult(false, CheDoQuyen.VIEW_ONLY, "Hết thời gian chờ xác nhận"));
+                    dialog.dispose();
+                } else {
+                    countdownLbl.setText("Tự động từ chối sau " + remainingSec[0] + " giây nếu không phản hồi");
+                }
+            });
+            dialog.addWindowListener(new WindowAdapter() {
+                @Override
+                public void windowClosed(WindowEvent e) {
+                    autoCloseTimer.stop();
+                    if (!future.isDone()) {
+                        future.complete(new MayChuDieuKhien.ApprovalResult(false, CheDoQuyen.VIEW_ONLY, "Người dùng đã từ chối kết nối"));
+                    }
+                }
+            });
+
+            dialog.setContentPane(content);
+            dialog.pack();
+            dialog.setLocationRelativeTo(this);
+            autoCloseTimer.start();
+            dialog.setVisible(true);
         });
         try {
-            return future.get();
+            return future.get(15, TimeUnit.SECONDS);
         } catch (Exception ex) {
             return new MayChuDieuKhien.ApprovalResult(false, CheDoQuyen.VIEW_ONLY, "Hết thời gian chờ xác nhận");
         }
+    }
+
+    private static String escapeHtmlSimple(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
     private void buildLayout() {
@@ -615,7 +744,12 @@ public final class CuaSoChinh extends JFrame {
         deviceCard.setAlignmentX(LEFT_ALIGNMENT);
         deviceCard.add(globalHostBadge, BorderLayout.NORTH);
 
-        Dimension screen = Toolkit.getDefaultToolkit().getScreenSize();
+        java.awt.GraphicsConfiguration defGc = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
+                .getDefaultScreenDevice().getDefaultConfiguration();
+        java.awt.Rectangle defBounds = defGc.getBounds();
+        java.awt.geom.AffineTransform defTx = defGc.getDefaultTransform();
+        int physW = (int) Math.round(defBounds.width * defTx.getScaleX());
+        int physH = (int) Math.round(defBounds.height * defTx.getScaleY());
         JPanel metaStack = new JPanel(new GridLayout(2, 1, 0, 3));
         metaStack.setOpaque(false);
 
@@ -635,7 +769,7 @@ public final class CuaSoChinh extends JFrame {
         JLabel resKey = new JLabel("Màn hình");
         resKey.setFont(ChuDeGiaoDien.FONT_SMALL);
         resKey.setForeground(ChuDeGiaoDien.TEXT_MUTED);
-        JLabel resVal = new JLabel(screen.width + " × " + screen.height);
+        JLabel resVal = new JLabel(physW + " × " + physH);
         resVal.setFont(new java.awt.Font("Consolas", java.awt.Font.PLAIN, 12));
         resVal.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
         metaResRow.add(resKey, BorderLayout.CENTER);
@@ -686,7 +820,9 @@ public final class CuaSoChinh extends JFrame {
         if (VIEW_MOBILE.equals(viewKey) && mobileQrPanel != null) {
             mobileQrPanel.refreshQrAndState();
         } else if (VIEW_LAN.equals(viewKey)) {
-            triggerLanScan();
+            if (discoveredHosts.isEmpty() || (System.currentTimeMillis() - lastLanScanCompletedMs) > 12_000L) {
+                triggerLanScan();
+            }
         }
         contentCards.show(contentContainer, viewKey);
     }
@@ -706,7 +842,7 @@ public final class CuaSoChinh extends JFrame {
         h1.setFont(ChuDeGiaoDien.FONT_TITLE);
         h1.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
         h1.setAlignmentX(LEFT_ALIGNMENT);
-        JLabel sub = new JLabel("Kết nối nhanh giữa máy tính và điện thoại qua mạng LAN hoặc Internet (AES-256)");
+        JLabel sub = new JLabel("Kết nối nhanh máy tính & điện thoại qua LAN hoặc Internet (AES-256)");
         sub.setFont(ChuDeGiaoDien.FONT_BODY);
         sub.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
         sub.setAlignmentX(LEFT_ALIGNMENT);
@@ -809,7 +945,7 @@ public final class CuaSoChinh extends JFrame {
         ipCaption.setFont(ChuDeGiaoDien.FONT_SMALL);
         ipCaption.setForeground(ChuDeGiaoDien.TEXT_MUTED);
         ipCaption.setAlignmentX(LEFT_ALIGNMENT);
-        displayIpLabel.setFont(new java.awt.Font("Consolas", java.awt.Font.BOLD, 24));
+        displayIpLabel.setFont(new java.awt.Font("Consolas", java.awt.Font.BOLD, 20));
         displayIpLabel.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
         displayIpLabel.setAlignmentX(LEFT_ALIGNMENT);
         ipCol.add(ipCaption);
@@ -823,7 +959,7 @@ public final class CuaSoChinh extends JFrame {
         pinCaption.setFont(ChuDeGiaoDien.FONT_SMALL);
         pinCaption.setForeground(ChuDeGiaoDien.TEXT_MUTED);
         pinCaption.setAlignmentX(LEFT_ALIGNMENT);
-        displayPinLabel.setFont(new java.awt.Font("Consolas", java.awt.Font.BOLD, 24));
+        displayPinLabel.setFont(new java.awt.Font("Consolas", java.awt.Font.BOLD, 20));
         displayPinLabel.setForeground(ChuDeGiaoDien.ACCENT);
         displayPinLabel.setAlignmentX(LEFT_ALIGNMENT);
         pinCol.add(pinCaption);
@@ -899,7 +1035,7 @@ public final class CuaSoChinh extends JFrame {
         ChuDeGiaoDien.styleComboBox(hostPermissionCombo, ChuDeGiaoDien.FONT_BODY);
         hostPermissionCombo.setPreferredSize(new Dimension(180, 40));
         hostPermissionCombo.addActionListener(e -> {
-            if (hostServer != null) {
+            if (!updatingPermCombo && hostServer != null) {
                 CheDoQuyen selected = (CheDoQuyen) hostPermissionCombo.getSelectedItem();
                 hostServer.setPermissionMode(selected);
             }
@@ -1088,7 +1224,7 @@ public final class CuaSoChinh extends JFrame {
                 securityVal
         ));
 
-        statSpeedLabel.setFont(ChuDeGiaoDien.FONT_MONO_MEDIUM);
+        statSpeedLabel.setFont(new java.awt.Font("Consolas", java.awt.Font.BOLD, 13));
         statSpeedLabel.setForeground(ChuDeGiaoDien.ACCENT);
         row.add(createSummaryMiniCard(
                 BieuTuongVector.Kind.RADAR,
@@ -1145,12 +1281,11 @@ public final class CuaSoChinh extends JFrame {
 
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 4));
         actions.setOpaque(false);
-        ModernButton scanBtn = new ModernButton("Quét lại ngay", BieuTuongVector.of(BieuTuongVector.Kind.REFRESH), ButtonVariant.SECONDARY);
-        scanBtn.addActionListener(e -> triggerLanScan());
-        actions.add(scanBtn);
+        lanScanBtn.addActionListener(e -> triggerLanScan());
+        actions.add(lanScanBtn);
 
         JTable table = new JTable(lanTableModel);
-        ChuDeGiaoDien.styleTable(table);
+        ChuDeGiaoDien.styleTable(table, 1, 4);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
 
         ModernButton useSelectedBtn = new ModernButton(
@@ -1228,6 +1363,7 @@ public final class CuaSoChinh extends JFrame {
 
         ChuDeGiaoDien.styleCheckBox(requirePinCheck);
         requirePinCheck.setAlignmentX(LEFT_ALIGNMENT);
+        requirePinCheck.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
         requirePinCheck.addActionListener(e -> {
             if (hostServer != null) {
                 hostServer.setRequirePin(requirePinCheck.isSelected());
@@ -1238,48 +1374,38 @@ public final class CuaSoChinh extends JFrame {
 
         ChuDeGiaoDien.styleCheckBox(manualApprovalCheck);
         manualApprovalCheck.setAlignmentX(LEFT_ALIGNMENT);
+        manualApprovalCheck.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
         manualApprovalCheck.addActionListener(e -> {
             if (hostServer != null) {
                 hostServer.setAskManualApproval(manualApprovalCheck.isSelected());
             }
         });
         settingsBox.add(manualApprovalCheck);
-        settingsBox.add(Box.createVerticalStrut(8));
-
-        ChuDeGiaoDien.styleCheckBox(dirtyTilesCheck);
-        dirtyTilesCheck.setAlignmentX(LEFT_ALIGNMENT);
-        dirtyTilesCheck.addActionListener(e -> applyHostStreamSettings());
-        settingsBox.add(dirtyTilesCheck);
         settingsBox.add(Box.createVerticalStrut(12));
 
-        JPanel qualityLine = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        qualityLine.setOpaque(false);
-        qualityLine.setAlignmentX(LEFT_ALIGNMENT);
-        JLabel qLbl = new JLabel("Chất lượng hình ảnh:");
-        qLbl.setFont(ChuDeGiaoDien.FONT_BODY);
-        qLbl.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
-        qualityLine.add(qLbl);
-        ChuDeGiaoDien.styleComboBox(hostQualityCombo, ChuDeGiaoDien.FONT_BODY);
-        hostQualityCombo.setPreferredSize(new Dimension(290, 38));
-        hostQualityCombo.addActionListener(e -> applyHostStreamSettings());
-        qualityLine.add(hostQualityCombo);
-        settingsBox.add(qualityLine);
-        settingsBox.add(Box.createVerticalStrut(10));
-
-        JPanel combosRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        combosRow.setOpaque(false);
-        combosRow.setAlignmentX(LEFT_ALIGNMENT);
+        JPanel portRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        portRow.setOpaque(false);
+        portRow.setAlignmentX(LEFT_ALIGNMENT);
 
         JLabel portLbl = new JLabel("Cổng máy chủ:");
         portLbl.setFont(ChuDeGiaoDien.FONT_BODY);
         portLbl.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
-        combosRow.add(portLbl);
-        hostPortField.setPreferredSize(new Dimension(78, 38));
-        combosRow.add(hostPortField);
+        portRow.add(portLbl);
+        hostPortField.setPreferredSize(new Dimension(82, 36));
+        portRow.add(hostPortField);
+        applyHostPortBtn.setToolTipText("Đổi cổng lắng nghe TCP của máy chủ (1024 - 65535)");
+        applyHostPortBtn.addActionListener(e -> applyHostPortChange());
+        portRow.add(applyHostPortBtn);
+        settingsBox.add(portRow);
+        settingsBox.add(Box.createVerticalStrut(10));
+
+        JPanel peerActionsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        peerActionsRow.setOpaque(false);
+        peerActionsRow.setAlignmentX(LEFT_ALIGNMENT);
 
         hostVoiceCallBtn.setEnabled(false);
         hostVoiceCallBtn.addActionListener(e -> toggleHostVoiceFromUi());
-        combosRow.add(hostVoiceCallBtn);
+        peerActionsRow.add(hostVoiceCallBtn);
 
         disconnectPeerBtn.setEnabled(false);
         disconnectPeerBtn.addActionListener(e -> {
@@ -1287,9 +1413,9 @@ public final class CuaSoChinh extends JFrame {
                 hostServer.disconnectActiveClient("Máy chủ đã ngắt kết nối");
             }
         });
-        combosRow.add(disconnectPeerBtn);
+        peerActionsRow.add(disconnectPeerBtn);
 
-        settingsBox.add(combosRow);
+        settingsBox.add(peerActionsRow);
         settingsCard.add(settingsBox, BorderLayout.CENTER);
 
         // Live throughput chart card above the activity log in Monitoring & Settings tab
@@ -1310,7 +1436,7 @@ public final class CuaSoChinh extends JFrame {
 
         // Activity log table
         JTable logTable = new JTable(logTableModel);
-        ChuDeGiaoDien.styleTable(logTable);
+        ChuDeGiaoDien.styleTable(logTable, 0);
         logTable.getColumnModel().getColumn(0).setPreferredWidth(105);
         logTable.getColumnModel().getColumn(0).setMaxWidth(115);
         logTable.getColumnModel().getColumn(1).setPreferredWidth(115);
@@ -1327,7 +1453,7 @@ public final class CuaSoChinh extends JFrame {
 
         root.add(leftCol, BorderLayout.CENTER);
 
-        hostCollabPanel.setPreferredSize(new Dimension(340, 0));
+        hostCollabPanel.setPreferredSize(new Dimension(316, 0));
         root.add(hostCollabPanel, BorderLayout.EAST);
 
         return root;
@@ -1340,8 +1466,12 @@ public final class CuaSoChinh extends JFrame {
         auditLog.addListener(entry -> {
             dbManager.recordAuditLogAsync(null, entry.category(), entry.peer(), entry.message());
             anomalyEngine.analyzeAuditEntry(entry);
-            SwingUtilities.invokeLater(() ->
-                    logTableModel.insertRow(0, new Object[]{entry.time(), entry.category(), entry.peer(), entry.message()}));
+            SwingUtilities.invokeLater(() -> {
+                logTableModel.insertRow(0, new Object[]{entry.time(), entry.category(), entry.peer(), entry.message()});
+                while (logTableModel.getRowCount() > MAX_LOG_TABLE_ROWS) {
+                    logTableModel.removeRow(logTableModel.getRowCount() - 1);
+                }
+            });
         });
         auditLog.log("Khởi động", TienIchMang.getLocalHostName(), "Ứng dụng Điều Khiển Từ Xa đã sẵn sàng");
     }
@@ -1360,6 +1490,10 @@ public final class CuaSoChinh extends JFrame {
         if (hostServer == null) {
             return;
         }
+        if (hostServer.hasAnyRemoteController()) {
+            hostServer.disconnectActiveClient("Máy chủ đã ngắt kết nối với đối tác");
+            return;
+        }
         if (hostServer.isRunning()) {
             hostServer.stop();
         } else {
@@ -1373,7 +1507,6 @@ public final class CuaSoChinh extends JFrame {
         }
         try {
             int port = Integer.parseInt(hostPortField.getText().trim());
-            applyHostStreamSettings();
             hostServer.start(port);
         } catch (NumberFormatException ex) {
             JOptionPane.showMessageDialog(this, "Cổng kết nối không hợp lệ.", "Kiểm tra lại cổng", JOptionPane.WARNING_MESSAGE);
@@ -1385,6 +1518,68 @@ public final class CuaSoChinh extends JFrame {
         }
     }
 
+    private void applyHostPortChange() {
+        if (hostServer == null) {
+            return;
+        }
+        if (hostServer.hasAnyRemoteController()) {
+            JOptionPane.showMessageDialog(this,
+                    "Vui lòng ngắt kết nối đối tác hiện tại trước khi đổi cổng máy chủ.",
+                    "Đang có phiên hoạt động", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        int newPort;
+        try {
+            newPort = Integer.parseInt(hostPortField.getText().trim());
+            if (newPort < 1024 || newPort > 65535) {
+                JOptionPane.showMessageDialog(this, "Cổng TCP phải nằm trong khoảng 1024 - 65535.", "Cổng không hợp lệ", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+        } catch (NumberFormatException ex) {
+            JOptionPane.showMessageDialog(this, "Cổng kết nối phải là số nguyên (ví dụ: 9500).", "Kiểm tra lại cổng", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        boolean wasRunning = hostServer.isRunning();
+        int oldPort = hostServer.getListenPort();
+        if (wasRunning && oldPort == newPort) {
+            flashButtonFeedback(applyHostPortBtn, "Đang dùng :" + newPort, "Áp dụng cổng");
+            return;
+        }
+        try {
+            if (wasRunning) {
+                hostServer.stop();
+            }
+            hostServer.start(newPort);
+            flashButtonFeedback(applyHostPortBtn, "Đã mở :" + newPort, "Áp dụng cổng");
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this,
+                    "Không thể mở cổng " + newPort + ": " + ex.getMessage(),
+                    "Cổng đang bận", JOptionPane.ERROR_MESSAGE);
+            if (wasRunning && !hostServer.isRunning()) {
+                try {
+                    hostServer.start(oldPort);
+                    hostPortField.setText(String.valueOf(oldPort));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void syncHostCollabCapabilities() {
+        boolean desktop = hostServer != null && hostServer.hasConnectedClient();
+        boolean mobile = hostServer != null && hostServer.getMobileGateway().hasActiveMobileClient();
+        boolean any = desktop || mobile;
+        hostCollabPanel.setSessionCapabilities(any, any, desktop, desktop);
+        disconnectPeerBtn.setEnabled(any);
+        hostVoiceCallBtn.setEnabled(desktop);
+        hostPortField.setEditable(!any);
+        applyHostPortBtn.setEnabled(!any);
+        if (!desktop) {
+            hostVoiceCallBtn.setVariant(ButtonVariant.SECONDARY);
+            hostVoiceCallBtn.setText("Đàm thoại Mic");
+        }
+    }
+
     private void updateHostStateUi(MayChuDieuKhien.State state, String detail) {
         switch (state) {
             case STOPPED -> {
@@ -1392,63 +1587,38 @@ public final class CuaSoChinh extends JFrame {
                 cardHostBadge.updateStatus("Đang tắt", ChuDeGiaoDien.TEXT_MUTED);
                 toggleHostBtnOverview.setText("Bật dịch vụ");
                 toggleHostBtnOverview.setVariant(ButtonVariant.ACCENT);
-                hostPortField.setEditable(true);
-                hostVoiceCallBtn.setEnabled(false);
-                hostVoiceCallBtn.setVariant(ButtonVariant.SECONDARY);
-                hostVoiceCallBtn.setText("Đàm thoại Mic");
-                disconnectPeerBtn.setEnabled(false);
-                hostCollabPanel.setSessionActive(false);
+                syncHostCollabCapabilities();
             }
             case LISTENING -> {
                 globalHostBadge.updateStatus("Sẵn sàng kết nối", ChuDeGiaoDien.STATUS_LIVE);
                 cardHostBadge.updateStatus("Đang mở :" + hostServer.getListenPort(), ChuDeGiaoDien.STATUS_LIVE);
                 toggleHostBtnOverview.setText("Tạm dừng");
                 toggleHostBtnOverview.setVariant(ButtonVariant.SECONDARY);
-                hostPortField.setEditable(false);
-                hostVoiceCallBtn.setEnabled(false);
-                hostVoiceCallBtn.setVariant(ButtonVariant.SECONDARY);
-                hostVoiceCallBtn.setText("Đàm thoại Mic");
-                disconnectPeerBtn.setEnabled(false);
-                hostCollabPanel.setSessionActive(false);
+                syncHostCollabCapabilities();
             }
             case CONNECTED -> {
                 globalHostBadge.updateStatus("Đang được điều khiển", ChuDeGiaoDien.STATUS_LIVE);
                 cardHostBadge.updateStatus("Đang có đối tác kết nối", ChuDeGiaoDien.STATUS_LIVE);
                 toggleHostBtnOverview.setText("Ngắt kết nối");
                 toggleHostBtnOverview.setVariant(ButtonVariant.DANGER);
-                hostVoiceCallBtn.setEnabled(true);
-                disconnectPeerBtn.setEnabled(true);
-                hostCollabPanel.setSessionActive(true);
+                syncHostCollabCapabilities();
                 hostCollabPanel.appendSystemNotice("Đã kết nối với " + hostServer.getConnectedPeerName());
             }
         }
     }
 
-    private void applyHostStreamSettings() {
-        if (hostServer == null) {
-            return;
-        }
-        int qIdx = hostQualityCombo.getSelectedIndex();
-        int quality = switch (qIdx) {
-            case 1 -> 80;
-            case 2 -> 42;
-            default -> 58;
-        };
-        int fIdx = hostFpsCombo.getSelectedIndex();
-        int fps = switch (fIdx) {
-            case 1 -> 45;
-            case 2 -> 24;
-            default -> 60;
-        };
-        hostServer.configureStreamer(quality, fps, dirtyTilesCheck.isSelected(), true);
-    }
-
     private void prepareSingleMachineDemo() {
         if (hostServer != null && !hostServer.isRunning()) {
             startHostServer();
+            if (!hostServer.isRunning()) {
+                return;
+            }
         }
         targetIpField.setText("127.0.0.1");
-        targetPortField.setText(hostPortField.getText().trim());
+        int effectivePort = (hostServer != null && hostServer.isRunning())
+                ? hostServer.getListenPort()
+                : MayChuDieuKhien.DEFAULT_TCP_PORT;
+        targetPortField.setText(String.valueOf(effectivePort));
         if (hostServer != null) {
             targetPinField.setText(hostServer.getSecurityPin());
         }
@@ -1463,7 +1633,8 @@ public final class CuaSoChinh extends JFrame {
             return;
         }
         DichVuXuyenMang tunnel = hostServer.getInternetTunnel();
-        if (tunnel.isActive() || !tunnel.getCurrentDomain().isBlank()) {
+        if (tunnel.isActive() || !tunnel.getCurrentDomain().isBlank() || !toggleInternetBtn.isEnabled()) {
+            tunnelGeneration.incrementAndGet();
             tunnel.stop();
             hostServer.notifyTunnelChanged();
             internetDomainField.setText("");
@@ -1472,7 +1643,7 @@ public final class CuaSoChinh extends JFrame {
             toggleInternetBtn.setEnabled(true);
             auditLog.log("Xuyên mạng", "Internet", "Đã tắt địa chỉ kết nối xuyên mạng");
             if (mobileQrPanel != null) {
-                mobileQrPanel.refreshQrAndState();
+                mobileQrPanel.setTunnelStartingUi(false);
             }
             return;
         }
@@ -1480,21 +1651,44 @@ public final class CuaSoChinh extends JFrame {
         if (!hostServer.isRunning()) {
             startHostServer();
         }
+        if (!hostServer.isRunning() || !hostServer.getMobileGateway().isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                    "Cổng Web di động chưa mở nên chưa thể tạo đường truyền xuyên mạng.\n"
+                            + "Hãy sang mục \"Kết nối Điện thoại\" để bật cổng Web trước.",
+                    "Chưa bật cổng Web", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         int webPort = hostServer.getMobileGateway().getListenPort();
+        final long gen = tunnelGeneration.incrementAndGet();
         tunnel.startAsync(webPort, new DichVuXuyenMang.TunnelObserver() {
             @Override
             public void onTunnelStarting() {
+                if (tunnelGeneration.get() != gen) {
+                    return;
+                }
                 SwingUtilities.invokeLater(() -> {
+                    if (tunnelGeneration.get() != gen) {
+                        return;
+                    }
                     toggleInternetBtn.setEnabled(false);
                     toggleInternetBtn.setText("Đang tạo mã...");
                     internetDomainField.setText("Đang cấp địa chỉ xuyên mạng...");
+                    if (mobileQrPanel != null) {
+                        mobileQrPanel.setTunnelStartingUi(true);
+                    }
                 });
             }
 
             @Override
             public void onTunnelActive(String publicDomain, String httpsUrl) {
+                if (tunnelGeneration.get() != gen) {
+                    return;
+                }
                 hostServer.notifyTunnelChanged();
                 SwingUtilities.invokeLater(() -> {
+                    if (tunnelGeneration.get() != gen) {
+                        return;
+                    }
                     internetDomainField.setText(publicDomain);
                     toggleInternetBtn.setEnabled(true);
                     toggleInternetBtn.setText("Tắt xuyên mạng");
@@ -1502,36 +1696,48 @@ public final class CuaSoChinh extends JFrame {
                     auditLog.log("Xuyên mạng", publicDomain,
                             "Đã bật kết nối xuyên 2 mạng khác nhau — Bấm Sao chép gửi cho máy kia");
                     if (mobileQrPanel != null) {
-                        mobileQrPanel.refreshQrAndState();
+                        mobileQrPanel.setTunnelStartingUi(false);
                     }
                 });
             }
 
             @Override
             public void onTunnelError(String reason) {
+                if (tunnelGeneration.get() != gen) {
+                    return;
+                }
                 hostServer.notifyTunnelChanged();
                 SwingUtilities.invokeLater(() -> {
+                    if (tunnelGeneration.get() != gen) {
+                        return;
+                    }
                     internetDomainField.setText("");
                     toggleInternetBtn.setEnabled(true);
                     toggleInternetBtn.setText("Bật xuyên mạng");
                     toggleInternetBtn.setVariant(ButtonVariant.SECONDARY);
                     auditLog.log("Lỗi xuyên mạng", "Internet", reason);
                     if (mobileQrPanel != null) {
-                        mobileQrPanel.refreshQrAndState();
+                        mobileQrPanel.setTunnelStartingUi(false);
                     }
                 });
             }
 
             @Override
             public void onTunnelStopped() {
+                if (tunnelGeneration.get() != gen) {
+                    return;
+                }
                 hostServer.notifyTunnelChanged();
                 SwingUtilities.invokeLater(() -> {
+                    if (tunnelGeneration.get() != gen) {
+                        return;
+                    }
                     internetDomainField.setText("");
                     toggleInternetBtn.setEnabled(true);
                     toggleInternetBtn.setText("Bật xuyên mạng");
                     toggleInternetBtn.setVariant(ButtonVariant.SECONDARY);
                     if (mobileQrPanel != null) {
-                        mobileQrPanel.refreshQrAndState();
+                        mobileQrPanel.setTunnelStartingUi(false);
                     }
                 });
             }
@@ -1547,8 +1753,11 @@ public final class CuaSoChinh extends JFrame {
         if (tunnelDomain != null && !tunnelDomain.isBlank()) {
             summary = "Mã xuyên mạng: " + tunnelDomain + " | Mã PIN: " + hostServer.getSecurityPin();
         } else {
+            String activePort = hostServer.isRunning()
+                    ? String.valueOf(hostServer.getListenPort())
+                    : hostPortField.getText().trim();
             summary = "IP: " + displayIpLabel.getText()
-                    + " | Cổng: " + hostPortField.getText().trim()
+                    + " | Cổng: " + activePort
                     + " | Mã PIN: " + hostServer.getSecurityPin();
         }
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(summary), null);
@@ -1643,19 +1852,33 @@ public final class CuaSoChinh extends JFrame {
                 foundHost = tunnelMatcher.group(1);
                 working = working.replace(tunnelMatcher.group(0), " ");
             } else {
-                // 3. Check IPv4 address with optional :port
+            // 3. Check IPv4 address with optional :port (ignore HTTP(S) mobile QR web ports)
+                boolean isHttpUrl = working.toLowerCase(Locale.ROOT).contains("http://")
+                        || working.toLowerCase(Locale.ROOT).contains("https://");
                 java.util.regex.Matcher ipMatcher = java.util.regex.Pattern
                         .compile("((?:\\d{1,3}\\.){3}\\d{1,3})(?::(\\d{2,5}))?")
                         .matcher(working);
                 if (ipMatcher.find()) {
                     foundHost = ipMatcher.group(1);
-                    if (ipMatcher.group(2) != null) {
+                    if (ipMatcher.group(2) != null && !isHttpUrl) {
                         int p = Integer.parseInt(ipMatcher.group(2));
-                        if (p != 8080) {
+                        if (p >= 1 && p <= 65535 && p != 8080) {
                             foundPort = String.valueOf(p);
                         }
                     }
                     working = working.replace(ipMatcher.group(0), " ");
+                } else {
+                    java.util.regex.Matcher namedHost = java.util.regex.Pattern
+                            .compile("(?i)(?:^|[\\s|:=])(localhost|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9-]+)*):(\\d{2,5})(?=[\\s/?|]|$)")
+                            .matcher(working);
+                    if (namedHost.find()) {
+                        foundHost = namedHost.group(1);
+                        int p = Integer.parseInt(namedHost.group(2));
+                        if (!isHttpUrl && p >= 1 && p <= 65535) {
+                            foundPort = String.valueOf(p);
+                        }
+                        working = working.replace(namedHost.group(0), " ");
+                    }
                 }
             }
 
@@ -1681,7 +1904,17 @@ public final class CuaSoChinh extends JFrame {
             boolean applied = false;
             if (foundHost != null && !foundHost.isBlank()) {
                 targetIpField.setText(foundHost);
+                if (foundPort == null || foundPort.isBlank()) {
+                    if (PhienMayKhach.isInternetTunnelAddress(foundHost)) {
+                        foundPort = "443";
+                    } else if ("443".equals(targetPortField.getText().trim()) || targetPortField.getText().trim().isEmpty()) {
+                        foundPort = String.valueOf(MayChuDieuKhien.DEFAULT_TCP_PORT);
+                    }
+                }
                 applied = true;
+            } else if (foundPin != null && raw.trim().equals(targetIpField.getText().trim())) {
+                // Tránh giữ lại chuỗi "PIN: 123456" trong ô Địa chỉ IP nếu người dùng dán thẳng vào ô IP
+                targetIpField.setText("");
             }
             if (foundPort != null && !foundPort.isBlank()) {
                 targetPortField.setText(foundPort);
@@ -1744,9 +1977,12 @@ public final class CuaSoChinh extends JFrame {
         if (idx >= 0 && idx < recentPeerItems.size()) {
             RecentPeer p = recentPeerItems.get(idx);
             targetIpField.setText(p.address());
-            if (p.port() != 443) {
-                targetPortField.setText(String.valueOf(p.port()));
+            if (PhienMayKhach.isInternetTunnelAddress(p.address())) {
+                targetPortField.setText("443");
+            } else {
+                targetPortField.setText(String.valueOf(p.port() > 0 ? p.port() : MayChuDieuKhien.DEFAULT_TCP_PORT));
             }
+            targetPinField.setText("");
             clientViewOnlyCheck.setSelected(false);
             targetPinField.requestFocusInWindow();
         }
@@ -1760,38 +1996,50 @@ public final class CuaSoChinh extends JFrame {
     }
 
     private void triggerLanScan() {
+        if (!lanScanInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        lanScanBtn.setEnabled(false);
+        lanScanBtn.setText("Đang quét...");
         lanScanStatusLabel.setText("Đang tìm các máy tính mở Điều Khiển Từ Xa quanh đây (quét cả LAN & cùng Wi-Fi)...");
         DichVuQuetMangLan.scanLanAsync(850, hosts -> SwingUtilities.invokeLater(() -> {
-            discoveredHosts.clear();
-            discoveredHosts.addAll(hosts);
-            lanTableModel.setRowCount(0);
+            try {
+                discoveredHosts.clear();
+                discoveredHosts.addAll(hosts);
+                lanTableModel.setRowCount(0);
 
-            String localHostName = TienIchMang.getLocalHostName();
-            List<String> myIps = TienIchMang.discoverLocalIpv4Addresses();
-            int otherMachines = 0;
+                String localHostName = TienIchMang.getLocalHostName();
+                List<String> myIps = TienIchMang.discoverLocalIpv4Addresses();
+                int otherMachines = 0;
 
-            for (ThongTinMayChu h : hosts) {
-                boolean isSelf = h.hostName().equalsIgnoreCase(localHostName)
-                        && (myIps.contains(h.ipAddress()) || "127.0.0.1".equals(h.ipAddress()));
-                if (!isSelf) {
-                    otherMachines++;
+                for (ThongTinMayChu h : hosts) {
+                    boolean isSelf = h.hostName().equalsIgnoreCase(localHostName)
+                            && (myIps.contains(h.ipAddress()) || "127.0.0.1".equals(h.ipAddress()));
+                    if (!isSelf) {
+                        otherMachines++;
+                    }
+                    String displayName = isSelf ? (h.hostName() + " (Máy của bạn)") : h.hostName();
+                    String latencyText = h.latencyMs() > 0 ? (h.latencyMs() + " ms") : "Cùng Wi-Fi";
+                    lanTableModel.addRow(new Object[]{
+                            displayName,
+                            h.endpointLabel(),
+                            h.resolutionLabel(),
+                            h.defaultPermission().getDisplayName(),
+                            latencyText
+                    });
                 }
-                String displayName = isSelf ? (h.hostName() + " (Máy của bạn)") : h.hostName();
-                String latencyText = h.latencyMs() > 0 ? (h.latencyMs() + " ms") : "Cùng Wi-Fi";
-                lanTableModel.addRow(new Object[]{
-                        displayName,
-                        h.endpointLabel(),
-                        h.resolutionLabel(),
-                        h.defaultPermission().getDisplayName(),
-                        latencyText
-                });
-            }
-            if (otherMachines > 0) {
-                lanScanStatusLabel.setText("Tìm thấy " + otherMachines + " máy tính xung quanh — Nhấp đúp vào tên máy đối tác để kết nối ngay");
-            } else if (!hosts.isEmpty()) {
-                lanScanStatusLabel.setText("Hiện chỉ thấy máy của bạn. Hãy mở bản Điều Khiển Từ Xa mới trên máy kia rồi bấm 'Quét lại ngay'");
-            } else {
-                lanScanStatusLabel.setText("Chưa tìm thấy máy nào khác. Hãy mở Điều Khiển Từ Xa trên máy đối tác rồi bấm 'Quét lại ngay'.");
+                if (otherMachines > 0) {
+                    lanScanStatusLabel.setText("Tìm thấy " + otherMachines + " máy tính xung quanh — Nhấp đúp vào tên máy đối tác để kết nối ngay");
+                } else if (!hosts.isEmpty()) {
+                    lanScanStatusLabel.setText("Hiện chỉ thấy máy của bạn. Hãy mở bản Điều Khiển Từ Xa mới trên máy kia rồi bấm 'Quét lại ngay'");
+                } else {
+                    lanScanStatusLabel.setText("Chưa tìm thấy máy nào khác. Hãy mở Điều Khiển Từ Xa trên máy đối tác rồi bấm 'Quét lại ngay'.");
+                }
+            } finally {
+                lastLanScanCompletedMs = System.currentTimeMillis();
+                lanScanInProgress.set(false);
+                lanScanBtn.setEnabled(true);
+                lanScanBtn.setText("Quét lại ngay");
             }
         }));
     }
@@ -1815,8 +2063,10 @@ public final class CuaSoChinh extends JFrame {
         }
 
         targetIpField.setText(info.ipAddress());
-        if (info.tcpPort() != 443) {
-            targetPortField.setText(String.valueOf(info.tcpPort()));
+        if (PhienMayKhach.isInternetTunnelAddress(info.ipAddress())) {
+            targetPortField.setText("443");
+        } else {
+            targetPortField.setText(String.valueOf(info.tcpPort() > 0 ? info.tcpPort() : MayChuDieuKhien.DEFAULT_TCP_PORT));
         }
         clientViewOnlyCheck.setSelected(false);
 
@@ -1833,9 +2083,15 @@ public final class CuaSoChinh extends JFrame {
 
     private void initiateClientConnection() {
         if (activeClientSession != null && activeClientSession.isConnected()) {
-            if (activeSessionFrame != null) {
-                activeSessionFrame.toFront();
+            CuaSoPhienTuXa frame = activeSessionFrame;
+            if (frame != null) {
+                frame.setExtendedState(frame.getExtendedState() & ~JFrame.ICONIFIED);
+                frame.toFront();
+                frame.requestFocus();
             }
+            return;
+        }
+        if (!clientConnecting.compareAndSet(false, true)) {
             return;
         }
 
@@ -1850,6 +2106,7 @@ public final class CuaSoChinh extends JFrame {
         String pin = targetPinField.getText().trim();
 
         if (hostIp.isEmpty()) {
+            clientConnecting.set(false);
             JOptionPane.showMessageDialog(this, "Vui lòng nhập địa chỉ IP hoặc Mã xuyên mạng của máy đối tác (hoặc bấm \"Dán nhanh IP & PIN\").", "Thiếu địa chỉ", JOptionPane.WARNING_MESSAGE);
             return;
         }
@@ -1857,7 +2114,13 @@ public final class CuaSoChinh extends JFrame {
         if (!PhienMayKhach.isInternetTunnelAddress(hostIp)) {
             try {
                 port = Integer.parseInt(portStr);
+                if (port < 1 || port > 65535) {
+                    clientConnecting.set(false);
+                    JOptionPane.showMessageDialog(this, "Cổng kết nối phải nằm trong khoảng 1 - 65535 (mặc định 9500).", "Sai cổng", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
             } catch (NumberFormatException ex) {
+                clientConnecting.set(false);
                 JOptionPane.showMessageDialog(this, "Cổng kết nối phải là con số (ví dụ 9500).", "Sai cổng", JOptionPane.WARNING_MESSAGE);
                 return;
             }
@@ -1872,16 +2135,23 @@ public final class CuaSoChinh extends JFrame {
                 new PhienMayKhach.SessionObserver() {
                     @Override
                     public void onConnected(String remoteHostName, String remoteIp, int tcpPort, int screenW, int screenH, CheDoQuyen grantedMode) {
+                        captionEngine.appendLine("Hệ thống", "Sự kiện",
+                                "Kết nối điều khiển máy " + remoteHostName + " (" + remoteIp + " — " + grantedMode.getDisplayName() + ")");
                         SwingUtilities.invokeLater(() -> {
+                            clientConnecting.set(false);
                             connectBtn.setEnabled(true);
                             connectBtn.setText("Đang điều khiển");
                             activeClientSession = holder[0];
-                            activeSessionFrame = new CuaSoPhienTuXa(holder[0], () -> {
-                                activeClientSession = null;
-                                activeSessionFrame = null;
-                                connectBtn.setText("Kết nối & Điều khiển ngay");
-                                connectBtn.setEnabled(true);
+                            CuaSoPhienTuXa frame = new CuaSoPhienTuXa(holder[0], () -> {
+                                if (activeClientSession == holder[0]) {
+                                    activeClientSession = null;
+                                    activeSessionFrame = null;
+                                    connectBtn.setText("Kết nối & Điều khiển ngay");
+                                    connectBtn.setEnabled(true);
+                                }
                             });
+                            frame.setOnLocalChatSent(msg -> captionEngine.appendLine("Bạn", "Chat", msg));
+                            activeSessionFrame = frame;
                             boolean isSelfLoopback = !PhienMayKhach.isInternetTunnelAddress(remoteIp)
                                     && hostServer != null && hostServer.isRunning()
                                     && tcpPort == hostServer.getListenPort()
@@ -1890,20 +2160,21 @@ public final class CuaSoChinh extends JFrame {
                                             || (remoteIp.equals(displayIpLabel.getText())
                                                     && remoteHostName.equalsIgnoreCase(TienIchMang.getLocalHostName())));
                             if (isSelfLoopback && grantedMode == CheDoQuyen.FULL_CONTROL) {
-                                activeSessionFrame.setInputPaused(true);
+                                frame.setInputPaused(true);
                             } else if (!isSelfLoopback && contactsPanel != null && contactsPanel.getCurrentAccount() != null) {
                                 recentPeersStore.recordPeer(remoteHostName, remoteIp, tcpPort);
                                 refreshRecentPeersCombo();
                                 contactsPanel.notifyConnectionSucceeded(remoteIp, tcpPort);
                             }
-                            activeSessionFrame.setVisible(true);
+                            frame.setVisible(true);
                         });
                     }
 
                     @Override
                     public void onMonitorChanged(int monitorIndex, int screenW, int screenH, int totalOptions, String label) {
+                        captionEngine.appendLine("Hệ thống", "Sự kiện", "Chuyển sang hiển thị: " + label);
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onMonitorChanged(monitorIndex, screenW, screenH, totalOptions, label);
                             }
                         });
@@ -1911,8 +2182,11 @@ public final class CuaSoChinh extends JFrame {
 
                     @Override
                     public void onPrivacyModeChanged(boolean active) {
+                        captionEngine.appendLine("Hệ thống", "Sự kiện", active
+                                ? "Đã bật Màn hình riêng tư trên máy đối tác"
+                                : "Đã tắt Màn hình riêng tư trên máy đối tác");
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onPrivacyModeUpdated(active);
                             }
                         });
@@ -1920,8 +2194,14 @@ public final class CuaSoChinh extends JFrame {
 
                     @Override
                     public void onVoiceStateChanged(boolean active, String detail) {
+                        captionEngine.appendLine("Hệ thống", "Sự kiện", active
+                                ? "Bật đàm thoại giọng nói 2 chiều"
+                                : "Kết thúc đàm thoại giọng nói");
+                        if (!active) {
+                            captionEngine.flushAllSpeakers();
+                        }
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onVoiceStateUpdated(active, detail);
                             }
                         });
@@ -1930,6 +2210,7 @@ public final class CuaSoChinh extends JFrame {
                     @Override
                     public void onConnectFailed(String reason) {
                         SwingUtilities.invokeLater(() -> {
+                            clientConnecting.set(false);
                             connectBtn.setEnabled(true);
                             connectBtn.setText("Kết nối & Điều khiển ngay");
                             JOptionPane.showMessageDialog(CuaSoChinh.this, reason, "Không thể kết nối", JOptionPane.ERROR_MESSAGE);
@@ -1939,15 +2220,16 @@ public final class CuaSoChinh extends JFrame {
                     @Override
                     public void onFrameUpdated(BufferedImage canvas) {
                         CuaSoPhienTuXa frame = activeSessionFrame;
-                        if (frame != null) {
+                        if (activeClientSession == holder[0] && frame != null) {
                             frame.onFrameArrived(canvas);
                         }
                     }
 
                     @Override
                     public void onPermissionChanged(CheDoQuyen newMode) {
+                        captionEngine.appendLine("Hệ thống", "Sự kiện", "Đổi quyền phiên sang: " + newMode.getDisplayName());
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onPermissionUpdated(newMode);
                             }
                         });
@@ -1955,8 +2237,9 @@ public final class CuaSoChinh extends JFrame {
 
                     @Override
                     public void onChatReceived(String sender, String message, long timestamp) {
+                        captionEngine.appendLine(sender, "Chat", message);
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onChatArrived(sender, message, timestamp);
                             }
                         });
@@ -1964,8 +2247,10 @@ public final class CuaSoChinh extends JFrame {
 
                     @Override
                     public void onClipboardReceived(String text) {
+                        captionEngine.appendLine("Hệ thống", "Sự kiện",
+                                "Nhận Clipboard từ máy đối tác (" + text.length() + " ký tự)");
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onClipboardArrived(text);
                             }
                         });
@@ -1973,14 +2258,27 @@ public final class CuaSoChinh extends JFrame {
 
                     @Override
                     public void onDisconnected(String reason) {
+                        captionEngine.appendLine("Hệ thống", "Sự kiện",
+                                "Kết thúc phiên điều khiển: " + (reason == null || reason.isBlank() ? "Đã ngắt kết nối" : reason));
+                        captionEngine.flushAllSpeakers();
                         SwingUtilities.invokeLater(() -> {
+                            clientConnecting.set(false);
+                            if (activeClientSession != holder[0]) {
+                                return;
+                            }
                             connectBtn.setEnabled(true);
                             connectBtn.setText("Kết nối & Điều khiển ngay");
-                            if (activeSessionFrame != null) {
-                                activeSessionFrame.onRemoteDisconnected(reason);
-                                activeSessionFrame = null;
-                            }
+                            CuaSoPhienTuXa frame = activeSessionFrame;
+                            activeSessionFrame = null;
                             activeClientSession = null;
+                            if (frame != null) {
+                                frame.onRemoteDisconnected(reason);
+                                if (reason != null && !reason.isBlank() && isVisible()) {
+                                    JOptionPane.showMessageDialog(CuaSoChinh.this,
+                                            "Phiên điều khiển đã ngắt kết nối:\n" + reason,
+                                            "Đã ngắt phiên từ xa", JOptionPane.INFORMATION_MESSAGE);
+                                }
+                            }
                         });
                     }
                 },
@@ -1988,7 +2286,7 @@ public final class CuaSoChinh extends JFrame {
                     @Override
                     public void onTransferStarted(int id, String fileName, long totalBytes, boolean outgoing) {
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onTransferStarted(fileName, totalBytes, outgoing);
                             }
                         });
@@ -1997,7 +2295,7 @@ public final class CuaSoChinh extends JFrame {
                     @Override
                     public void onTransferProgress(int id, String fileName, long done, long total, boolean outgoing) {
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onTransferProgress(fileName, done, total, outgoing);
                             }
                         });
@@ -2006,8 +2304,17 @@ public final class CuaSoChinh extends JFrame {
                     @Override
                     public void onTransferCompleted(int id, String fileName, Path savedPath, boolean verified, boolean outgoing, String note) {
                         auditLog.log("Hoàn tất tệp", holder[0].getRemoteEndpoint(), note);
+                        long size = 0L;
+                        try {
+                            if (savedPath != null && Files.isRegularFile(savedPath)) {
+                                size = Files.size(savedPath);
+                            }
+                        } catch (IOException ignored) {
+                        }
+                        anomalyEngine.analyzeFileTransfer(holder[0].getRemoteEndpoint(), fileName, size, verified);
+                        captionEngine.appendLine("Hệ thống", "Sự kiện", note);
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onTransferCompleted(fileName, verified, outgoing, note);
                             }
                         });
@@ -2016,8 +2323,10 @@ public final class CuaSoChinh extends JFrame {
                     @Override
                     public void onTransferFailed(int id, String fileName, String reason, boolean outgoing) {
                         auditLog.log("Lỗi tệp", holder[0].getRemoteEndpoint(), "Lỗi " + fileName + ": " + reason);
+                        anomalyEngine.analyzeFileTransfer(holder[0].getRemoteEndpoint(), fileName, 0L, false);
+                        captionEngine.appendLine("Hệ thống", "Sự kiện", "Lỗi truyền tệp " + fileName + ": " + reason);
                         SwingUtilities.invokeLater(() -> {
-                            if (activeSessionFrame != null) {
+                            if (activeClientSession == holder[0] && activeSessionFrame != null) {
                                 activeSessionFrame.onTransferFailed(fileName, reason, outgoing);
                             }
                         });
@@ -2025,6 +2334,7 @@ public final class CuaSoChinh extends JFrame {
                 }
         );
         holder[0] = session;
+        session.setVoiceSpeechListener(captionEngine::onSpeechPcmFrame);
         session.connectAsync(hostIp, port, pin, clientViewOnlyCheck.isSelected());
     }
 
@@ -2034,13 +2344,26 @@ public final class CuaSoChinh extends JFrame {
     }
 
     private void refreshTelemetry() {
-        // Dynamically update displayed IP if user enables Windows Mobile Hotspot or plugs in an Ethernet cable
-        String currentPrimaryIp = TienIchMang.discoverLocalIpv4Addresses().get(0);
-        if (!currentPrimaryIp.equals(displayIpLabel.getText())) {
-            displayIpLabel.setText(currentPrimaryIp);
-            if (mobileQrPanel != null) {
-                mobileQrPanel.refreshQrAndState();
-            }
+        // Kiểm tra đổi IP mạng mỗi 15 giây trên luồng nền (không gọi getNetworkInterfaces trên Swing EDT gây khựng UI)
+        ipRefreshTickCounter++;
+        if (ipRefreshTickCounter >= 15 && ipRefreshRunning.compareAndSet(false, true)) {
+            ipRefreshTickCounter = 0;
+            CompletableFuture.runAsync(() -> {
+                try {
+                    String currentPrimaryIp = TienIchMang.discoverLocalIpv4Addresses().get(0);
+                    SwingUtilities.invokeLater(() -> {
+                        if (!currentPrimaryIp.equals(displayIpLabel.getText())) {
+                            displayIpLabel.setText(currentPrimaryIp);
+                            if (mobileQrPanel != null) {
+                                mobileQrPanel.reloadLanIpsQuietly();
+                                mobileQrPanel.refreshQrAndState();
+                            }
+                        }
+                    });
+                } finally {
+                    ipRefreshRunning.set(false);
+                }
+            });
         }
 
         PhienMayKhach client = this.activeClientSession;
@@ -2069,18 +2392,29 @@ public final class CuaSoChinh extends JFrame {
         }
 
         if (hostServer != null && hostServer.isRunning()) {
-            statSessionLabel.setText("Sẵn sàng • TCP :" + hostServer.getListenPort() + " • QR :" + hostServer.getMobileGateway().getListenPort());
+            if (hostServer.getMobileGateway().isRunning()) {
+                statSessionLabel.setText("Sẵn sàng • TCP :" + hostServer.getListenPort() + " • QR :" + hostServer.getMobileGateway().getListenPort());
+            } else {
+                statSessionLabel.setText("Sẵn sàng • TCP :" + hostServer.getListenPort() + " (QR tạm tắt)");
+            }
         } else {
             statSessionLabel.setText("Đang tạm dừng nhận kết nối");
         }
         statSpeedLabel.setText("0.0 KB/s • 0 FPS • -- ms");
         throughputChart.pushSample(0.0, 0.0, 0.0, 0);
+        if (aiPanel != null) {
+            aiPanel.refreshTelemetryKpi();
+        }
     }
 
     private void updateMetricLabels(ThongKeLuong s) {
         String rtt = s.rttMs() > 0 ? String.format(Locale.ROOT, "%.0f ms", s.rttMs()) : "<1 ms";
-        statSpeedLabel.setText(String.format(Locale.ROOT, "%.1f KB/s • %.0f FPS • %s",
-                s.throughputKbps(), s.fps(), rtt));
+        if (s.fps() < 0.5 && s.totalFrames() > 0) {
+            statSpeedLabel.setText(String.format(Locale.ROOT, "Màn hình tĩnh • 0 KB/s • %s", rtt));
+        } else {
+            statSpeedLabel.setText(String.format(Locale.ROOT, "%.1f KB/s • %.0f FPS • %s",
+                    s.throughputKbps(), s.fps(), rtt));
+        }
         throughputChart.pushSample(s.throughputKbps(), s.fps(), s.rttMs(), s.activeTilesPerFrame());
         String activePeer = (hostServer != null && hostServer.hasAnyRemoteController())
                 ? hostServer.getActiveControllerDescription()

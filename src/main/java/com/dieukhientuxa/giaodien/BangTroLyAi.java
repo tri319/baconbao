@@ -6,6 +6,7 @@ import com.dieukhientuxa.ai.BoPhatHienBatThuongAi.Severity;
 import com.dieukhientuxa.ai.BoPhuDeTomTatAi;
 import com.dieukhientuxa.ai.BoPhuDeTomTatAi.SummaryResult;
 import com.dieukhientuxa.ai.BoPhuDeTomTatAi.TranscriptLine;
+import com.dieukhientuxa.ai.CauNoiGiongNoiWeb;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql.AnomalyAlertRow;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql.SessionSummaryRow;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
@@ -50,6 +52,7 @@ import javax.swing.JTable;
 import javax.swing.JTextArea;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 
@@ -102,11 +105,28 @@ public final class BangTroLyAi extends JPanel {
     private final List<AnomalyAlert> displayedAlerts = new ArrayList<>();
 
     // Caption & Summary widgets
+    private static final String SUMMARY_PLACEHOLDER =
+            "Bấm \"Ghi giọng nói\" để tự động chép mọi lời nói tiếng Việt vào khung bên trái, sau đó bấm \"Tóm tắt phiên\" — biên bản sẽ được tổng hợp và tự động lưu lại.";
+
+    private final CauNoiGiongNoiWeb speechBridge = new CauNoiGiongNoiWeb();
     private final JTextArea transcriptArea = new JTextArea();
+    private final JLabel liveSpeechPreviewLabel = new JLabel("Sẵn sàng ghi giọng nói tiếng Việt (không cần cài đặt thêm)");
     private final ModernTextField manualNoteField = new ModernTextField(
-            "", "Nhập ghi chú hỗ trợ...", 20, ChuDeGiaoDien.FONT_BODY);
+            "", "Nhập thêm ghi chú hỗ trợ...", 20, ChuDeGiaoDien.FONT_BODY);
     private final JTextArea summaryArea = new JTextArea();
-    private final StatusBadge summaryEngineBadge = new StatusBadge("Chế độ: Trích xuất cục bộ", ChuDeGiaoDien.ACCENT);
+    private final StatusBadge summaryEngineBadge = new StatusBadge("Tóm tắt thông minh", ChuDeGiaoDien.ACCENT);
+    private final ModernButton scanSqlBtn = new ModernButton(
+            "Quét nhật ký bảo mật", BieuTuongVector.of(BieuTuongVector.Kind.SHIELD), ButtonVariant.SECONDARY);
+    private final ModernButton micDictateBtn = new ModernButton(
+            "Ghi giọng nói", BieuTuongVector.of(BieuTuongVector.Kind.MIC), ButtonVariant.ACCENT);
+    private final ModernButton backToLiveBtn = new ModernButton(
+            "Về phiên hiện tại", null, ButtonVariant.ACCENT);
+    private final ModernButton summarizeBtn = new ModernButton(
+            "Tóm tắt phiên", BieuTuongVector.of(BieuTuongVector.Kind.SPARK), ButtonVariant.PRIMARY);
+    private final ModernButton copyBtn = new ModernButton(
+            "Sao chép", BieuTuongVector.of(BieuTuongVector.Kind.COPY), ButtonVariant.SECONDARY);
+    private final ModernButton exportBtn = new ModernButton(
+            "Xuất .txt", BieuTuongVector.of(BieuTuongVector.Kind.LOG), ButtonVariant.SECONDARY);
     private final DefaultTableModel summaryHistoryModel = new DefaultTableModel(
             new Object[]{"Thời gian", "Đối tác", "Nguồn xử lý", "Nội dung tóm tắt"}, 0) {
         @Override
@@ -117,6 +137,10 @@ public final class BangTroLyAi extends JPanel {
     private final JTable summaryHistoryTable = new JTable(summaryHistoryModel);
     private final List<SessionSummaryRow> savedSummaries = new ArrayList<>();
     private SummaryResult lastGeneratedSummary;
+    private String lastSummarizedTranscript = "";
+    private boolean viewingHistory = false;
+    private final AtomicLong summaryJobGen = new AtomicLong(0);
+    private Timer copyFeedbackTimer;
 
     public BangTroLyAi(
             QuanLyCsdlSql dbManager,
@@ -159,13 +183,12 @@ public final class BangTroLyAi extends JPanel {
         JPanel headerRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         headerRight.setOpaque(false);
         headerRight.add(riskStatusBadge);
-        ModernButton scanSqlBtn = new ModernButton(
-                "Quét lịch sử SQL", BieuTuongVector.of(BieuTuongVector.Kind.DATABASE), ButtonVariant.SECONDARY);
+        scanSqlBtn.setToolTipText("Rà soát các đăng nhập sai mã PIN, lỗi tệp tin và truy cập bất thường trong nhật ký");
         scanSqlBtn.addActionListener(e -> scanSqlHistoryAsync());
         headerRight.add(scanSqlBtn);
         header.add(headerRight, BorderLayout.EAST);
 
-        // Segmented sub-tab switch row + AI cục bộ button on the right
+        // Segmented sub-tab switch row + AI nâng cao button on the right
         JPanel tabRow = new JPanel(new BorderLayout(8, 0));
         tabRow.setOpaque(false);
         JPanel tabLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
@@ -177,8 +200,8 @@ public final class BangTroLyAi extends JPanel {
         tabRow.add(tabLeft, BorderLayout.WEST);
 
         ModernButton configAiTopBtn = new ModernButton(
-                "Cấu hình AI cục bộ", BieuTuongVector.of(BieuTuongVector.Kind.SPARK), ButtonVariant.SECONDARY);
-        configAiTopBtn.setToolTipText("Cấu hình máy chủ Whisper / Ollama cục bộ tùy chọn (127.0.0.1)");
+                "Cấu hình AI nâng cao", BieuTuongVector.of(BieuTuongVector.Kind.SPARK), ButtonVariant.SECONDARY);
+        configAiTopBtn.setToolTipText("Tùy chọn kết nối máy chủ Whisper / Ollama cục bộ nếu bạn tự cài riêng");
         configAiTopBtn.addActionListener(e -> showLocalAiConfigDialog());
         tabRow.add(configAiTopBtn, BorderLayout.EAST);
 
@@ -250,7 +273,7 @@ public final class BangTroLyAi extends JPanel {
         toolbar.add(rightTools, BorderLayout.EAST);
         card.add(toolbar, BorderLayout.NORTH);
 
-        ChuDeGiaoDien.styleTable(alertTable);
+        ChuDeGiaoDien.styleTable(alertTable, 0, 2, 4);
         alertTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         alertTable.getColumnModel().getColumn(0).setPreferredWidth(88);
         alertTable.getColumnModel().getColumn(0).setMinWidth(86);
@@ -261,8 +284,8 @@ public final class BangTroLyAi extends JPanel {
         alertTable.getColumnModel().getColumn(2).setPreferredWidth(70);
         alertTable.getColumnModel().getColumn(2).setMinWidth(68);
         alertTable.getColumnModel().getColumn(2).setMaxWidth(78);
-        alertTable.getColumnModel().getColumn(3).setPreferredWidth(155);
-        alertTable.getColumnModel().getColumn(3).setMinWidth(135);
+        alertTable.getColumnModel().getColumn(3).setPreferredWidth(172);
+        alertTable.getColumnModel().getColumn(3).setMinWidth(155);
         alertTable.getColumnModel().getColumn(4).setPreferredWidth(120);
         alertTable.getColumnModel().getColumn(5).setPreferredWidth(310);
         alertTable.getColumnModel().getColumn(6).setPreferredWidth(98);
@@ -295,6 +318,11 @@ public final class BangTroLyAi extends JPanel {
                 } else {
                     lbl.setForeground(isSelected ? ChuDeGiaoDien.ACCENT_TEXT : ChuDeGiaoDien.TEXT_PRIMARY);
                 }
+                if (column == 3 || column == 5) {
+                    lbl.setToolTipText(value == null ? null : String.valueOf(value));
+                } else {
+                    lbl.setToolTipText(null);
+                }
                 return lbl;
             }
         });
@@ -312,22 +340,43 @@ public final class BangTroLyAi extends JPanel {
         root.setOpaque(false);
 
         // Top Split: Transcript (Left) | Summary (Right)
-        SurfaceCard leftCard = new SurfaceCard(new BorderLayout(0, 10), 14, 14);
-        JPanel leftHead = new JPanel(new BorderLayout(8, 0));
+        SurfaceCard leftCard = new SurfaceCard(new BorderLayout(0, 8), 14, 14);
+        JPanel leftHead = new JPanel(new BorderLayout(6, 0));
         leftHead.setOpaque(false);
-        JLabel lTitle = new JLabel("Phụ đề & Hội thoại phiên trực tiếp");
+        JLabel lTitle = new JLabel("Nội dung phiên & Ghi lời nói");
         lTitle.setFont(ChuDeGiaoDien.FONT_SECTION);
         lTitle.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
         leftHead.add(lTitle, BorderLayout.WEST);
-        ModernButton clearTranscriptBtn = new ModernButton("Xóa tạm", null, ButtonVariant.SECONDARY);
-        clearTranscriptBtn.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
+
+        JPanel leftBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
+        leftBtns.setOpaque(false);
+        micDictateBtn.setBorder(BorderFactory.createEmptyBorder(5, 9, 5, 9));
+        micDictateBtn.setToolTipText("Mở bộ nghe Micro nhận dạng giọng nói tiếng Việt trực tiếp thành chữ");
+        micDictateBtn.addActionListener(e -> toggleSpeechBridge());
+        leftBtns.add(micDictateBtn);
+
+        backToLiveBtn.setBorder(BorderFactory.createEmptyBorder(5, 9, 5, 9));
+        backToLiveBtn.setVisible(false);
+        backToLiveBtn.addActionListener(e -> returnToLiveTranscriptView());
+        leftBtns.add(backToLiveBtn);
+
+        ModernButton clearTranscriptBtn = new ModernButton("Xóa", null, ButtonVariant.SECONDARY);
+        clearTranscriptBtn.setToolTipText("Xóa nội dung phiên tạm thời để bắt đầu biên bản mới");
+        clearTranscriptBtn.setBorder(BorderFactory.createEmptyBorder(5, 9, 5, 9));
         clearTranscriptBtn.addActionListener(e -> {
+            summaryJobGen.incrementAndGet();
+            viewingHistory = false;
+            summaryHistoryTable.clearSelection();
+            backToLiveBtn.setVisible(false);
             captionEngine.clearTranscript();
             transcriptArea.setText("");
-            summaryArea.setText("");
+            summaryArea.setText(SUMMARY_PLACEHOLDER);
             lastGeneratedSummary = null;
+            lastSummarizedTranscript = "";
+            updateDefaultSummaryEngineBadge();
         });
-        leftHead.add(clearTranscriptBtn, BorderLayout.EAST);
+        leftBtns.add(clearTranscriptBtn);
+        leftHead.add(leftBtns, BorderLayout.EAST);
         leftCard.add(leftHead, BorderLayout.NORTH);
 
         transcriptArea.setEditable(false);
@@ -338,8 +387,15 @@ public final class BangTroLyAi extends JPanel {
         transcriptArea.setBackground(ChuDeGiaoDien.BG_ELEVATED);
         transcriptArea.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         JScrollPane tSp = new JScrollPane(transcriptArea);
+        tSp.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         tSp.setBorder(BorderFactory.createLineBorder(ChuDeGiaoDien.BORDER_SUBTLE));
         leftCard.add(tSp, BorderLayout.CENTER);
+
+        JPanel leftBottom = new JPanel(new BorderLayout(0, 6));
+        leftBottom.setOpaque(false);
+        liveSpeechPreviewLabel.setFont(ChuDeGiaoDien.FONT_SMALL);
+        liveSpeechPreviewLabel.setForeground(ChuDeGiaoDien.TEXT_MUTED);
+        leftBottom.add(liveSpeechPreviewLabel, BorderLayout.NORTH);
 
         JPanel addRow = new JPanel(new BorderLayout(8, 0));
         addRow.setOpaque(false);
@@ -348,15 +404,16 @@ public final class BangTroLyAi extends JPanel {
         ModernButton addNoteBtn = new ModernButton("Thêm", BieuTuongVector.of(BieuTuongVector.Kind.PLUS), ButtonVariant.SECONDARY);
         addNoteBtn.addActionListener(e -> addManualTranscriptNote());
         addRow.add(addNoteBtn, BorderLayout.EAST);
-        leftCard.add(addRow, BorderLayout.SOUTH);
+        leftBottom.add(addRow, BorderLayout.SOUTH);
+        leftCard.add(leftBottom, BorderLayout.SOUTH);
 
         SurfaceCard rightCard = new SurfaceCard(new BorderLayout(0, 10), 14, 14);
         JPanel rHead = new JPanel(new BorderLayout(8, 0));
         rHead.setOpaque(false);
-        JLabel rTitle = new JLabel("Tóm tắt hỗ trợ tự động");
+        JLabel rTitle = new JLabel("Biên bản tóm tắt AI");
         rTitle.setFont(ChuDeGiaoDien.FONT_SECTION);
         rTitle.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
-        rHead.add(rTitle, BorderLayout.WEST);
+        rHead.add(rTitle, BorderLayout.CENTER);
         rHead.add(summaryEngineBadge, BorderLayout.EAST);
         rightCard.add(rHead, BorderLayout.NORTH);
 
@@ -367,23 +424,22 @@ public final class BangTroLyAi extends JPanel {
         summaryArea.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
         summaryArea.setBackground(Color.WHITE);
         summaryArea.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
-        summaryArea.setText("Nhấn \"Tóm tắt ngay\" để tổng hợp các vấn đề, thao tác đã xử lý và đề xuất bước tiếp theo từ phiên hỗ trợ hiện tại.");
+        summaryArea.setText(SUMMARY_PLACEHOLDER);
         JScrollPane sSp = new JScrollPane(summaryArea);
+        sSp.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         sSp.setBorder(BorderFactory.createLineBorder(ChuDeGiaoDien.BORDER_SUBTLE));
         rightCard.add(sSp, BorderLayout.CENTER);
 
-        JPanel rActions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        JPanel rActions = new JPanel(new GridLayout(1, 3, 8, 0));
         rActions.setOpaque(false);
-        ModernButton summarizeBtn = new ModernButton("Tóm tắt ngay", BieuTuongVector.of(BieuTuongVector.Kind.SPARK), ButtonVariant.PRIMARY);
-        summarizeBtn.addActionListener(e -> runSummarizeAsync());
-        ModernButton saveSqlBtn = new ModernButton("Lưu SQL", BieuTuongVector.of(BieuTuongVector.Kind.DATABASE), ButtonVariant.ACCENT);
-        saveSqlBtn.addActionListener(e -> saveCurrentSummaryToSqlAsync());
-        ModernButton copyBtn = new ModernButton("Sao chép", BieuTuongVector.of(BieuTuongVector.Kind.COPY), ButtonVariant.SECONDARY);
+        summarizeBtn.setBorder(BorderFactory.createEmptyBorder(7, 10, 7, 10));
+        summarizeBtn.setToolTipText("Tổng hợp toàn bộ lời nói, tin nhắn và thao tác trong phiên, sau đó tự động lưu vào lịch sử");
+        copyBtn.setBorder(BorderFactory.createEmptyBorder(7, 10, 7, 10));
+        exportBtn.setBorder(BorderFactory.createEmptyBorder(7, 10, 7, 10));
+        summarizeBtn.addActionListener(e -> runSummarizeAndAutoSaveAsync());
         copyBtn.addActionListener(e -> copySummary());
-        ModernButton exportBtn = new ModernButton("Xuất .txt", BieuTuongVector.of(BieuTuongVector.Kind.LOG), ButtonVariant.SECONDARY);
         exportBtn.addActionListener(e -> exportSummaryTxt());
         rActions.add(summarizeBtn);
-        rActions.add(saveSqlBtn);
         rActions.add(copyBtn);
         rActions.add(exportBtn);
         rightCard.add(rActions, BorderLayout.SOUTH);
@@ -391,7 +447,7 @@ public final class BangTroLyAi extends JPanel {
         JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftCard, rightCard);
         split.setOpaque(false);
         split.setBorder(BorderFactory.createEmptyBorder());
-        split.setResizeWeight(0.45);
+        split.setResizeWeight(0.47);
         split.setDividerSize(10);
         split.setPreferredSize(new Dimension(0, 340));
         root.add(split, BorderLayout.CENTER);
@@ -399,12 +455,12 @@ public final class BangTroLyAi extends JPanel {
         // Bottom saved summaries history card
         SurfaceCard histCard = new SurfaceCard(new BorderLayout(0, 8), 14, 12);
         histCard.setPreferredSize(new Dimension(0, 170));
-        JLabel hLbl = new JLabel("Lịch sử biên bản tóm tắt đã lưu (dbo.TomTatPhienAi)");
+        JLabel hLbl = new JLabel("Lịch sử biên bản phiên đã lưu (tự động lưu sau mỗi lần tóm tắt)");
         hLbl.setFont(ChuDeGiaoDien.FONT_BODY_MEDIUM);
         hLbl.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
         histCard.add(hLbl, BorderLayout.NORTH);
 
-        ChuDeGiaoDien.styleTable(summaryHistoryTable);
+        ChuDeGiaoDien.styleTable(summaryHistoryTable, 0);
         summaryHistoryTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         summaryHistoryTable.setDefaultRenderer(Object.class, new DefaultTableCellRenderer() {
             @Override
@@ -416,6 +472,11 @@ public final class BangTroLyAi extends JPanel {
                 lbl.setBackground(isSelected ? ChuDeGiaoDien.ACCENT_SURFACE : Color.WHITE);
                 lbl.setForeground(isSelected ? ChuDeGiaoDien.ACCENT_TEXT : ChuDeGiaoDien.TEXT_PRIMARY);
                 lbl.setBorder(BorderFactory.createEmptyBorder(0, 10, 0, 10));
+                if (column == 3) {
+                    lbl.setToolTipText(value == null ? null : String.valueOf(value));
+                } else {
+                    lbl.setToolTipText(null);
+                }
                 return lbl;
             }
         });
@@ -428,9 +489,13 @@ public final class BangTroLyAi extends JPanel {
                 int idx = summaryHistoryTable.getSelectedRow();
                 if (idx >= 0 && idx < savedSummaries.size()) {
                     SessionSummaryRow row = savedSummaries.get(idx);
+                    this.viewingHistory = true;
+                    backToLiveBtn.setVisible(true);
                     transcriptArea.setText(row.transcript());
+                    transcriptArea.setCaretPosition(0);
                     summaryArea.setText(row.summary());
-                    summaryEngineBadge.updateStatus("Nguồn: " + row.engineSource(), ChuDeGiaoDien.ACCENT);
+                    summaryArea.setCaretPosition(0);
+                    summaryEngineBadge.updateStatus("Đã lưu • " + friendlyEngineLabel(row.engineSource()), ChuDeGiaoDien.ACCENT);
                 }
             }
         });
@@ -446,12 +511,109 @@ public final class BangTroLyAi extends JPanel {
     private void wireEngineListeners() {
         anomalyEngine.setOnAlertCreated(alert -> SwingUtilities.invokeLater(this::refreshAllFromMemory));
         captionEngine.setOnTranscriptAdded(line -> SwingUtilities.invokeLater(() -> {
+            if (viewingHistory) {
+                return;
+            }
             if (!transcriptArea.getText().isEmpty()) {
                 transcriptArea.append("\n");
             }
             transcriptArea.append(line.formatted());
             transcriptArea.setCaretPosition(transcriptArea.getDocument().getLength());
         }));
+    }
+
+    private void returnToLiveTranscriptView() {
+        this.viewingHistory = false;
+        summaryHistoryTable.clearSelection();
+        backToLiveBtn.setVisible(false);
+        transcriptArea.setText(captionEngine.formatFullTranscript());
+        transcriptArea.setCaretPosition(transcriptArea.getDocument().getLength());
+        if (lastGeneratedSummary != null) {
+            summaryArea.setText(lastGeneratedSummary.summaryText());
+            summaryEngineBadge.updateStatus(friendlyEngineLabel(lastGeneratedSummary.engineSource()), ChuDeGiaoDien.ACCENT);
+        } else {
+            summaryArea.setText(SUMMARY_PLACEHOLDER);
+            updateDefaultSummaryEngineBadge();
+        }
+    }
+
+    private void updateDefaultSummaryEngineBadge() {
+        String status = (!captionEngine.getOllamaEndpointUrl().isEmpty() ? "Ollama cục bộ" : "Tóm tắt thông minh")
+                + (!captionEngine.getWhisperEndpointUrl().isEmpty() ? " + Whisper" : "");
+        summaryEngineBadge.updateStatus(status, ChuDeGiaoDien.ACCENT);
+    }
+
+    private static String friendlyEngineLabel(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "Tóm tắt thông minh";
+        }
+        if (raw.contains("Ollama")) {
+            return "Ollama cục bộ";
+        }
+        if (raw.contains("CucBo") || raw.contains("TomTat")) {
+            return "Tóm tắt thông minh";
+        }
+        return raw;
+    }
+
+    private void toggleSpeechBridge() {
+        if (speechBridge.isRunning()) {
+            speechBridge.stop();
+            micDictateBtn.setText("Ghi giọng nói");
+            micDictateBtn.setVariant(ButtonVariant.ACCENT);
+            liveSpeechPreviewLabel.setForeground(ChuDeGiaoDien.TEXT_MUTED);
+            liveSpeechPreviewLabel.setText("Đã dừng ghi giọng nói — Bấm \"Tóm tắt phiên\" để tổng hợp biên bản");
+            return;
+        }
+        if (viewingHistory) {
+            returnToLiveTranscriptView();
+        }
+        try {
+            speechBridge.startAndOpenBrowser(
+                    (speaker, sentence) -> captionEngine.appendLine(speaker, "Giọng nói", sentence),
+                    interim -> SwingUtilities.invokeLater(() -> {
+                        if (!speechBridge.isRunning()) {
+                            return;
+                        }
+                        if (interim == null || interim.isBlank()) {
+                            liveSpeechPreviewLabel.setForeground(ChuDeGiaoDien.STATUS_LIVE);
+                            liveSpeechPreviewLabel.setText("Đang lắng nghe Micro (Tiếng Việt)...");
+                        } else {
+                            String shown = interim.length() > 75 ? ("..." + interim.substring(interim.length() - 75)) : interim;
+                            liveSpeechPreviewLabel.setForeground(ChuDeGiaoDien.ACCENT_TEXT);
+                            liveSpeechPreviewLabel.setText("Đang nghe: " + shown);
+                        }
+                    }),
+                    () -> SwingUtilities.invokeLater(() -> {
+                        micDictateBtn.setText("Ghi giọng nói");
+                        micDictateBtn.setVariant(ButtonVariant.ACCENT);
+                        liveSpeechPreviewLabel.setForeground(ChuDeGiaoDien.TEXT_MUTED);
+                        liveSpeechPreviewLabel.setText("Đã đóng cửa sổ ghi giọng nói");
+                    })
+            );
+            micDictateBtn.setText("Dừng ghi âm");
+            micDictateBtn.setVariant(ButtonVariant.DANGER);
+            liveSpeechPreviewLabel.setForeground(ChuDeGiaoDien.STATUS_LIVE);
+            liveSpeechPreviewLabel.setText("Đang bật Micro (Tiếng Việt) — hãy nói bình thường vào Micro...");
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this,
+                    "Không thể mở bộ nhận dạng giọng nói trên trình duyệt: " + ex.getMessage(),
+                    "Không bật được Micro", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    private void refreshSummariesFromSqlAsync() {
+        uiWorker.execute(() -> {
+            if (dbManager == null || !dbManager.isOnline()) {
+                return;
+            }
+            List<SessionSummaryRow> sumRows = dbManager.querySessionSummaries(50);
+            SwingUtilities.invokeLater(() -> {
+                savedSummaries.clear();
+                savedSummaries.addAll(sumRows);
+                rebuildSummaryHistoryTable();
+            });
+        });
     }
 
     public void refreshFromSqlAsync() {
@@ -553,27 +715,38 @@ public final class BangTroLyAi extends JPanel {
             return;
         }
         AnomalyAlert chosen = displayedAlerts.get(row);
-        anomalyEngine.markResolvedLocal(chosen.dbAlertId(), row);
+        anomalyEngine.markResolved(chosen);
         refreshAllFromMemory();
-        if (chosen.dbAlertId() > 0 && dbManager != null && dbManager.isOnline()) {
-            uiWorker.execute(() -> dbManager.markAnomalyAlertResolved(chosen.dbAlertId(), true));
-        }
     }
 
     private void scanSqlHistoryAsync() {
-        if (dbManager == null || !dbManager.isOnline()) {
-            JOptionPane.showMessageDialog(this, "Chưa kết nối SQL Server để quét lịch sử.", "Ngoại tuyến", JOptionPane.WARNING_MESSAGE);
+        if (!scanSqlBtn.isEnabled()) {
             return;
         }
+        if (dbManager == null || !dbManager.isOnline()) {
+            JOptionPane.showMessageDialog(this, "Chưa kết nối máy chủ dữ liệu để quét nhật ký lịch sử.", "Ngoại tuyến", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        scanSqlBtn.setEnabled(false);
+        scanSqlBtn.setText("Đang quét...");
         uiWorker.execute(() -> {
-            List<String> lines = dbManager.queryAuditEventsForScan(200);
-            int added = anomalyEngine.scanHistoricalAuditLines(lines);
-            SwingUtilities.invokeLater(() -> {
-                refreshAllFromMemory();
-                JOptionPane.showMessageDialog(this,
-                        "Đã quét " + lines.size() + " dòng nhật ký từ SQL Server (dbo.NhatKyHeThong).\nPhát hiện " + added + " cảnh báo bảo mật đáng chú ý.",
-                        "Hoàn tất quét lịch sử", JOptionPane.INFORMATION_MESSAGE);
-            });
+            try {
+                List<String> lines = dbManager.queryAuditEventsForScan(200);
+                int added = anomalyEngine.scanHistoricalAuditLines(lines);
+                SwingUtilities.invokeLater(() -> {
+                    scanSqlBtn.setEnabled(true);
+                    scanSqlBtn.setText("Quét nhật ký bảo mật");
+                    refreshAllFromMemory();
+                    JOptionPane.showMessageDialog(this,
+                            "Đã quét " + lines.size() + " dòng nhật ký bảo mật gần nhất.\nPhát hiện " + added + " cảnh báo đáng chú ý.",
+                            "Hoàn tất quét nhật ký", JOptionPane.INFORMATION_MESSAGE);
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    scanSqlBtn.setEnabled(true);
+                    scanSqlBtn.setText("Quét nhật ký bảo mật");
+                });
+            }
         });
     }
 
@@ -583,55 +756,87 @@ public final class BangTroLyAi extends JPanel {
             return;
         }
         manualNoteField.setText("");
+        if (viewingHistory) {
+            returnToLiveTranscriptView();
+        }
         captionEngine.appendLine("Ghi chú", "Ghi chú hỗ trợ", txt);
     }
 
-    private void runSummarizeAsync() {
+    private void runSummarizeAndAutoSaveAsync() {
+        if (!summarizeBtn.isEnabled()) {
+            return;
+        }
+        if (viewingHistory) {
+            returnToLiveTranscriptView();
+        }
         String peer = activePeerNameSupplier != null ? activePeerNameSupplier.get() : "Phiên hỗ trợ";
-        summaryArea.setText("Đang tổng hợp tóm tắt phiên hỗ trợ...");
+        final String transcriptSnap = captionEngine.formatFullTranscript();
+        final boolean hasAnyContent = !captionEngine.snapshotTranscript().isEmpty();
+        final long gen = summaryJobGen.incrementAndGet();
+        summarizeBtn.setEnabled(false);
+        summarizeBtn.setText("Đang tóm tắt...");
+        summaryArea.setText("Đang phân tích và tóm tắt toàn bộ nội dung phiên...");
         uiWorker.execute(() -> {
             SummaryResult res = captionEngine.generateSummary(peer);
+            long savedId = -1L;
+            if (hasAnyContent && dbManager != null && dbManager.isOnline()) {
+                savedId = captionEngine.saveSummaryToDb(peer, res, transcriptSnap);
+            }
+            final long finalSavedId = savedId;
             SwingUtilities.invokeLater(() -> {
+                summarizeBtn.setEnabled(true);
+                summarizeBtn.setText("Tóm tắt phiên");
+                if (summaryJobGen.get() != gen) {
+                    return;
+                }
                 this.lastGeneratedSummary = res;
-                summaryArea.setText(res.summaryText());
-                summaryEngineBadge.updateStatus("Chế độ: " + res.engineSource(), ChuDeGiaoDien.ACCENT);
-            });
-        });
-    }
-
-    private void saveCurrentSummaryToSqlAsync() {
-        if (lastGeneratedSummary == null) {
-            JOptionPane.showMessageDialog(this, "Hãy nhấn \"Tóm tắt ngay\" trước khi lưu vào SQL Server.", "Chưa có bản tóm tắt", JOptionPane.INFORMATION_MESSAGE);
-            return;
-        }
-        if (dbManager == null || !dbManager.isOnline()) {
-            JOptionPane.showMessageDialog(this, "Chưa kết nối SQL Server.", "Ngoại tuyến", JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        String peer = activePeerNameSupplier != null ? activePeerNameSupplier.get() : "Phiên hỗ trợ";
-        SummaryResult toSave = this.lastGeneratedSummary;
-        uiWorker.execute(() -> {
-            long id = captionEngine.saveSummaryToDb(peer, toSave);
-            SwingUtilities.invokeLater(() -> {
-                if (id > 0) {
-                    JOptionPane.showMessageDialog(this, "Đã lưu biên bản tóm tắt vào SQL Server (dbo.TomTatPhienAi, mã #" + id + ").", "Thành công", JOptionPane.INFORMATION_MESSAGE);
-                    refreshFromSqlAsync();
-                } else {
-                    JOptionPane.showMessageDialog(this, "Không thể lưu vào SQL Server.", "Lỗi", JOptionPane.ERROR_MESSAGE);
+                this.lastSummarizedTranscript = transcriptSnap;
+                if (!viewingHistory) {
+                    summaryArea.setText(res.summaryText());
+                    summaryArea.setCaretPosition(0);
+                    String statusTag = finalSavedId > 0
+                            ? "Đã tự động lưu • " + friendlyEngineLabel(res.engineSource())
+                            : friendlyEngineLabel(res.engineSource());
+                    summaryEngineBadge.updateStatus(statusTag, finalSavedId > 0 ? ChuDeGiaoDien.STATUS_LIVE : ChuDeGiaoDien.ACCENT);
+                }
+                if (finalSavedId > 0) {
+                    refreshSummariesFromSqlAsync();
+                } else if (hasAnyContent) {
+                    String nowStr = java.time.LocalDateTime.now()
+                            .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+                    savedSummaries.add(0, new SessionSummaryRow(
+                            -System.currentTimeMillis(), null, peer, transcriptSnap, res.summaryText(),
+                            res.recommendations(), friendlyEngineLabel(res.engineSource()), nowStr));
+                    rebuildSummaryHistoryTable();
                 }
             });
         });
     }
 
     private void copySummary() {
+        if (!viewingHistory && lastGeneratedSummary == null) {
+            JOptionPane.showMessageDialog(this, "Chưa có nội dung tóm tắt để sao chép. Hãy nhấn \"Tóm tắt phiên\" trước.", "Chưa có bản tóm tắt", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
         String text = summaryArea.getText().trim();
         if (text.isEmpty()) {
             return;
         }
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
+        copyBtn.setText("Đã chép");
+        if (copyFeedbackTimer != null) {
+            copyFeedbackTimer.stop();
+        }
+        copyFeedbackTimer = new Timer(1500, e -> copyBtn.setText("Sao chép"));
+        copyFeedbackTimer.setRepeats(false);
+        copyFeedbackTimer.start();
     }
 
     private void exportSummaryTxt() {
+        if (!viewingHistory && lastGeneratedSummary == null) {
+            JOptionPane.showMessageDialog(this, "Chưa có nội dung tóm tắt để xuất tệp. Hãy nhấn \"Tóm tắt phiên\" trước.", "Chưa có bản tóm tắt", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
         String text = summaryArea.getText().trim();
         if (text.isEmpty()) {
             return;
@@ -641,7 +846,7 @@ public final class BangTroLyAi extends JPanel {
         if (chooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
             try {
                 Path out = chooser.getSelectedFile().toPath();
-                String content = text + "\n\n--- PHỤ ĐỀ / NHẬT KÝ PHIÊN ---\n" + transcriptArea.getText();
+                String content = text + "\n\n--- NỘI DUNG LỜI NÓI / HỘI THOẠI PHIÊN ---\n" + transcriptArea.getText();
                 Files.writeString(out, content, StandardCharsets.UTF_8);
                 JOptionPane.showMessageDialog(this, "Đã xuất tệp tại:\n" + out, "Thành công", JOptionPane.INFORMATION_MESSAGE);
             } catch (Exception ex) {
@@ -674,9 +879,9 @@ public final class BangTroLyAi extends JPanel {
         }
         try {
             captionEngine.configureLocalEndpoints(whisperField.getText(), ollamaField.getText(), modelField.getText());
-            String status = (!captionEngine.getOllamaEndpointUrl().isEmpty() ? "Ollama_Local" : "Trích xuất cục bộ")
-                    + (!captionEngine.getWhisperEndpointUrl().isEmpty() ? " + Whisper" : "");
-            summaryEngineBadge.updateStatus("Chế độ: " + status, ChuDeGiaoDien.ACCENT);
+            if (!viewingHistory) {
+                updateDefaultSummaryEngineBadge();
+            }
         } catch (IllegalArgumentException ex) {
             JOptionPane.showMessageDialog(this, ex.getMessage(), "Địa chỉ không hợp lệ", JOptionPane.WARNING_MESSAGE);
         }
@@ -687,7 +892,7 @@ public final class BangTroLyAi extends JPanel {
                 new AnomalyAlertRow(1L, null, "DO_MA_PIN", "NGHIEM_TRONG", 95, "192.168.1.45",
                         "Phát hiện dấu hiệu dò mã PIN (5 lần sai liên tiếp).", "Đã tạm khóa IP 2 phút", false, "2026-12-25 19:50:12"),
                 new AnomalyAlertRow(2L, null, "BIEN_DONG_MANG_RTT", "TRUNG_BINH", 48, "DESKTOP-KHACH",
-                        "Độ trễ RTT tăng đột biến: 245 ms (nền TB: 32 ms, Z=3.8).", "Khuyến nghị giảm FPS", false, "2026-12-25 19:48:05"),
+                        "Độ trễ RTT tăng đột biến: 245 ms (nền TB: 32 ms, Z=3.8).", "Khuyến nghị kiểm tra đường truyền mạng", false, "2026-12-25 19:48:05"),
                 new AnomalyAlertRow(3L, null, "TRUYEN_TEP_LON", "TRUNG_BINH", 55, "192.168.1.24",
                         "Phát hiện truyền tệp dung lượng lớn: Backup_DB.zip (84 MB).", "Đã ghi nhận SHA-256", true, "2026-12-25 19:35:40")
         ));
@@ -703,6 +908,7 @@ public final class BangTroLyAi extends JPanel {
     }
 
     public void shutdown() {
+        speechBridge.stop();
         uiWorker.shutdownNow();
     }
 

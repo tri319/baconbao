@@ -27,17 +27,25 @@ public final class BieuDoBangThong extends JPanel {
     }
 
     public void pushSample(double kbps, double fps, double rttMs, int activeTiles) {
+        double safeKbps = Double.isFinite(kbps) ? Math.max(0.0, kbps) : 0.0;
         System.arraycopy(kbpsSamples, 1, kbpsSamples, 0, MAX_SAMPLES - 1);
-        kbpsSamples[MAX_SAMPLES - 1] = Math.max(0.0, kbps);
+        kbpsSamples[MAX_SAMPLES - 1] = safeKbps;
 
         double max = 64.0;
         for (double v : kbpsSamples) {
-            if (v > max) {
+            if (Double.isFinite(v) && v > max) {
                 max = v;
             }
         }
         this.peakKbps = max;
         repaint();
+    }
+
+    private static String formatAxisValue(double val) {
+        if (val >= 10_000.0) {
+            return String.format(Locale.ROOT, "%.1fM", val / 1024.0);
+        }
+        return String.format(Locale.ROOT, "%.0f", val);
     }
 
     @Override
@@ -49,17 +57,17 @@ public final class BieuDoBangThong extends JPanel {
             int w = getWidth();
             int h = getHeight();
 
-            int leftPad = 44;
-            int rightPad = 12;
-            int topPad = 8;
-            int bottomPad = 24;
-            int plotW = Math.max(40, w - leftPad - rightPad);
-            int plotH = Math.max(36, h - topPad - bottomPad);
-
             double scaleMax = Math.max(100.0, Math.ceil(peakKbps / 100.0) * 100.0);
 
             g2.setFont(ChuDeGiaoDien.FONT_MONO);
             FontMetrics axisFm = g2.getFontMetrics();
+            int leftPad = Math.max(48, axisFm.stringWidth(formatAxisValue(scaleMax)) + 14);
+            int rightPad = 12;
+            int topPad = Math.max(14, axisFm.getAscent() + 2);
+            int bottomPad = 24;
+            int plotW = Math.max(40, w - leftPad - rightPad);
+            int plotH = Math.max(36, h - topPad - bottomPad);
+
             g2.setStroke(new BasicStroke(1f));
 
             int gridRows = 3;
@@ -69,7 +77,7 @@ public final class BieuDoBangThong extends JPanel {
                 g2.drawLine(leftPad, gy, leftPad + plotW, gy);
 
                 double val = scaleMax * (1.0 - (double) i / gridRows);
-                String label = String.format(Locale.ROOT, "%.0f", val);
+                String label = formatAxisValue(val);
                 g2.setColor(ChuDeGiaoDien.TEXT_MUTED);
                 g2.drawString(label, Math.max(0, leftPad - axisFm.stringWidth(label) - 10), gy + 4);
             }

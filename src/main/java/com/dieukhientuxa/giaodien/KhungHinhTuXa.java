@@ -19,6 +19,8 @@ import java.awt.dnd.DropTargetAdapter;
 import java.awt.dnd.DropTargetDragEvent;
 import java.awt.dnd.DropTargetDropEvent;
 import java.awt.dnd.DropTargetEvent;
+import java.awt.event.FocusAdapter;
+import java.awt.event.FocusEvent;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
@@ -28,10 +30,14 @@ import java.awt.image.BufferedImage;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 import javax.swing.JPanel;
+import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 
 /**
@@ -48,7 +54,6 @@ public final class KhungHinhTuXa extends JPanel {
     private final Runnable onFullscreenToggleRequested;
 
     private volatile BufferedImage latestFrame;
-    private volatile boolean fitToWindow = true;
     private volatile boolean inputPaused = false;
     private volatile boolean annotationMode = false;
     private volatile byte annotationColorId = LopVeButLaser.COLOR_RED;
@@ -56,6 +61,9 @@ public final class KhungHinhTuXa extends JPanel {
     private Rectangle activeViewport = new Rectangle(0, 0, 1, 1);
 
     private final List<StrokeSegment> localAnnotationPreview = new CopyOnWriteArrayList<>();
+    private final Set<Integer> pressedRemoteKeys = new HashSet<>();
+    private final Set<Byte> pressedRemoteButtons = new HashSet<>();
+    private boolean lastKeyPressedUndefined = false;
     private int lastAnnotNormX = -1;
     private int lastAnnotNormY = -1;
     private final Timer previewFadeTimer;
@@ -82,16 +90,10 @@ public final class KhungHinhTuXa extends JPanel {
         repaint(12L);
     }
 
-    public void setFitToWindow(boolean fit) {
-        this.fitToWindow = fit;
-        repaint();
-    }
-
-    public boolean isFitToWindow() {
-        return fitToWindow;
-    }
-
     public void setInputPaused(boolean paused) {
+        if (paused) {
+            releaseAllLocalHeldInputs();
+        }
         this.inputPaused = paused;
         if (onPauseToggled != null) {
             onPauseToggled.accept(paused);
@@ -104,6 +106,9 @@ public final class KhungHinhTuXa extends JPanel {
     }
 
     public void setAnnotationMode(boolean enabled, byte colorId) {
+        if (enabled) {
+            releaseAllLocalHeldInputs();
+        }
         this.annotationMode = enabled;
         this.annotationColorId = colorId;
         this.lastAnnotNormX = -1;
@@ -114,6 +119,25 @@ public final class KhungHinhTuXa extends JPanel {
 
     public boolean isAnnotationMode() {
         return annotationMode;
+    }
+
+    public void releaseAllLocalHeldInputs() {
+        if (session != null && session.isConnected() && session.getPermissionMode().canControlInput()) {
+            for (int keyCode : new ArrayList<>(pressedRemoteKeys)) {
+                session.sendKeyEvent(keyCode, false);
+            }
+            for (byte btn : new ArrayList<>(pressedRemoteButtons)) {
+                session.sendMouseButton(btn, false, -1, -1);
+            }
+        }
+        pressedRemoteKeys.clear();
+        pressedRemoteButtons.clear();
+    }
+
+    public void cleanup() {
+        releaseAllLocalHeldInputs();
+        previewFadeTimer.stop();
+        localAnnotationPreview.clear();
     }
 
     public void clearAnnotations() {
@@ -185,13 +209,6 @@ public final class KhungHinhTuXa extends JPanel {
     private void installInputHandlers() {
         MouseAdapter mouseHandler = new MouseAdapter() {
             @Override
-            public void mouseEntered(MouseEvent e) {
-                if (!hasFocus()) {
-                    requestFocusInWindow();
-                }
-            }
-
-            @Override
             public void mouseMoved(MouseEvent e) {
                 if (!annotationMode) {
                     forwardMouseMove(e.getX(), e.getY());
@@ -201,7 +218,9 @@ public final class KhungHinhTuXa extends JPanel {
             @Override
             public void mouseDragged(MouseEvent e) {
                 if (annotationMode) {
-                    handleAnnotationDrag(e.getX(), e.getY());
+                    if (SwingUtilities.isLeftMouseButton(e)) {
+                        handleAnnotationDrag(e.getX(), e.getY());
+                    }
                 } else {
                     forwardMouseMove(e.getX(), e.getY());
                 }
@@ -211,10 +230,15 @@ public final class KhungHinhTuXa extends JPanel {
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
                 if (annotationMode) {
-                    int[] norm = toViewportNorm(e.getX(), e.getY());
-                    if (norm != null) {
-                        lastAnnotNormX = norm[0];
-                        lastAnnotNormY = norm[1];
+                    if (SwingUtilities.isLeftMouseButton(e) && isInsideViewport(e.getX(), e.getY())) {
+                        int[] norm = toViewportNorm(e.getX(), e.getY());
+                        if (norm != null) {
+                            lastAnnotNormX = norm[0];
+                            lastAnnotNormY = norm[1];
+                        }
+                    } else {
+                        lastAnnotNormX = -1;
+                        lastAnnotNormY = -1;
                     }
                 } else {
                     forwardMouseButton(e, true);
@@ -224,8 +248,10 @@ public final class KhungHinhTuXa extends JPanel {
             @Override
             public void mouseReleased(MouseEvent e) {
                 if (annotationMode) {
-                    lastAnnotNormX = -1;
-                    lastAnnotNormY = -1;
+                    if (e.getButton() == MouseEvent.BUTTON1) {
+                        lastAnnotNormX = -1;
+                        lastAnnotNormY = -1;
+                    }
                 } else {
                     forwardMouseButton(e, false);
                 }
@@ -243,6 +269,13 @@ public final class KhungHinhTuXa extends JPanel {
         addMouseMotionListener(mouseHandler);
         addMouseWheelListener(mouseHandler);
 
+        addFocusListener(new FocusAdapter() {
+            @Override
+            public void focusLost(FocusEvent e) {
+                releaseAllLocalHeldInputs();
+            }
+        });
+
         addKeyListener(new KeyAdapter() {
             @Override
             public void keyPressed(KeyEvent e) {
@@ -256,19 +289,40 @@ public final class KhungHinhTuXa extends JPanel {
                     e.consume();
                     return;
                 }
-                if (canForwardInput()) {
-                    session.sendKeyEvent(e.getKeyCode(), true);
+                int code = e.getKeyCode();
+                lastKeyPressedUndefined = (code == KeyEvent.VK_UNDEFINED);
+                if (code != KeyEvent.VK_UNDEFINED && canForwardInput()) {
+                    pressedRemoteKeys.add(code);
+                    session.sendKeyEvent(code, true);
+                    e.consume();
+                }
+            }
+
+            @Override
+            public void keyTyped(KeyEvent e) {
+                if (!canForwardInput() || e.isControlDown() || e.isAltDown() || e.isMetaDown()) {
+                    return;
+                }
+                char ch = e.getKeyChar();
+                // Gửi ký tự tiếng Việt / Unicode (từ UniKey, EVKey, bộ gõ Windows) trực tiếp bằng SendInput
+                boolean isUnicodeOrUndefined = (ch >= 128 && ch != KeyEvent.CHAR_UNDEFINED)
+                        || (lastKeyPressedUndefined && ch >= 32 && ch != KeyEvent.CHAR_UNDEFINED);
+                if (isUnicodeOrUndefined) {
+                    session.sendUnicodeText(String.valueOf(ch));
                     e.consume();
                 }
             }
 
             @Override
             public void keyReleased(KeyEvent e) {
-                if (e.getKeyCode() == KeyEvent.VK_F9 || e.getKeyCode() == KeyEvent.VK_F11) {
+                int code = e.getKeyCode();
+                if (code == KeyEvent.VK_F9 || code == KeyEvent.VK_F11 || code == KeyEvent.VK_UNDEFINED) {
                     return;
                 }
-                if (canForwardInput()) {
-                    session.sendKeyEvent(e.getKeyCode(), false);
+                boolean wasHeld = pressedRemoteKeys.remove(code);
+                if (canForwardInput() || (wasHeld && session != null && session.isConnected()
+                        && session.getPermissionMode().canControlInput())) {
+                    session.sendKeyEvent(code, false);
                     e.consume();
                 }
             }
@@ -309,8 +363,16 @@ public final class KhungHinhTuXa extends JPanel {
         };
     }
 
+    private boolean isInsideViewport(int mx, int my) {
+        Rectangle r = this.activeViewport;
+        return r.width > 1 && r.height > 1
+                && mx >= r.x && my >= r.y
+                && mx < r.x + r.width && my < r.y + r.height;
+    }
+
     private boolean canForwardInput() {
         return !inputPaused
+                && !annotationMode
                 && session != null
                 && session.isConnected()
                 && session.getPermissionMode().canControlInput()
@@ -336,21 +398,28 @@ public final class KhungHinhTuXa extends JPanel {
     }
 
     private void forwardMouseButton(MouseEvent e, boolean pressed) {
-        if (!canForwardInput()) {
-            return;
-        }
-        int[] norm = toViewportNorm(e.getX(), e.getY());
-        if (norm == null) {
-            return;
-        }
         byte btn = switch (e.getButton()) {
             case MouseEvent.BUTTON1 -> BoDieuKhienChuotPhim.BUTTON_LEFT;
             case MouseEvent.BUTTON2 -> BoDieuKhienChuotPhim.BUTTON_MIDDLE;
             case MouseEvent.BUTTON3 -> BoDieuKhienChuotPhim.BUTTON_RIGHT;
             default -> (byte) 0;
         };
-        if (btn != 0) {
-            session.sendMouseButton(btn, pressed, norm[0], norm[1]);
+        if (btn == 0) {
+            return;
+        }
+        int[] norm = toViewportNorm(e.getX(), e.getY());
+        if (pressed) {
+            if (!canForwardInput() || norm == null || !isInsideViewport(e.getX(), e.getY())) {
+                return;
+            }
+            pressedRemoteButtons.add(btn);
+            session.sendMouseButton(btn, true, norm[0], norm[1]);
+        } else {
+            boolean wasHeld = pressedRemoteButtons.remove(btn);
+            if ((canForwardInput() || (wasHeld && session != null && session.isConnected()
+                    && session.getPermissionMode().canControlInput())) && norm != null) {
+                session.sendMouseButton(btn, false, norm[0], norm[1]);
+            }
         }
     }
 
@@ -365,10 +434,10 @@ public final class KhungHinhTuXa extends JPanel {
 
             if (img == null) {
                 ChuDeGiaoDien.enableAntialiasing(g2);
-                int cardW = Math.min(512, panelW - 40);
+                int cardW = Math.max(220, Math.min(512, panelW - 40));
                 int cardH = 98;
-                int cx = (panelW - cardW) / 2;
-                int cy = (panelH - cardH) / 2;
+                int cx = Math.max(12, (panelW - cardW) / 2);
+                int cy = Math.max(12, (panelH - cardH) / 2);
 
                 g2.setColor(new Color(15, 23, 42, 12));
                 g2.fillRoundRect(cx + 1, cy + 3, cardW - 2, cardH - 1, 15, 15);
@@ -380,33 +449,34 @@ public final class KhungHinhTuXa extends JPanel {
                 g2.setColor(ChuDeGiaoDien.ACCENT);
                 g2.fillOval(cx + 22, cy + 29, 8, 8);
 
+                int textMaxW = Math.max(120, cardW - 56);
                 g2.setFont(ChuDeGiaoDien.FONT_SECTION);
                 g2.setColor(ChuDeGiaoDien.TEXT_PRIMARY);
-                g2.drawString("Đang đồng bộ khung hình từ máy đối tác", cx + 40, cy + 38);
+                g2.drawString(clipText(g2.getFontMetrics(), "Đang đồng bộ khung hình từ máy đối tác", textMaxW), cx + 40, cy + 38);
 
                 g2.setFont(ChuDeGiaoDien.FONT_SMALL);
                 g2.setColor(ChuDeGiaoDien.TEXT_SECONDARY);
-                g2.drawString("Luồng hình ảnh mã hóa AES-256-GCM  •  F9 tạm dừng chuột  •  F11 toàn màn hình", cx + 40, cy + 64);
+                g2.drawString(clipText(g2.getFontMetrics(), "Luồng hình ảnh mã hóa AES-256-GCM  •  F9 tạm dừng chuột  •  F11 toàn màn hình", textMaxW), cx + 40, cy + 64);
                 return;
             }
 
-            Rectangle drawRect;
-            if (fitToWindow) {
-                drawRect = AnhXaToaDo.computeFitViewport(panelW, panelH, img.getWidth(), img.getHeight());
-            } else {
-                int dx = Math.max(0, (panelW - img.getWidth()) / 2);
-                int dy = Math.max(0, (panelH - img.getHeight()) / 2);
-                drawRect = new Rectangle(dx, dy, img.getWidth(), img.getHeight());
-            }
+            Rectangle drawRect = AnhXaToaDo.computeFitViewport(panelW, panelH, img.getWidth(), img.getHeight());
             this.activeViewport = drawRect;
 
-            g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_SPEED);
+            g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
             if (drawRect.width == img.getWidth() && drawRect.height == img.getHeight()) {
                 g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
             } else {
                 g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             }
-            g2.drawImage(img, drawRect.x, drawRect.y, drawRect.width, drawRect.height, null);
+            Object canvasLock = (session != null) ? session.getCanvasLock() : null;
+            if (canvasLock != null) {
+                synchronized (canvasLock) {
+                    g2.drawImage(img, drawRect.x, drawRect.y, drawRect.width, drawRect.height, null);
+                }
+            } else {
+                g2.drawImage(img, drawRect.x, drawRect.y, drawRect.width, drawRect.height, null);
+            }
 
             if (!localAnnotationPreview.isEmpty()) {
                 Graphics2D sub = (Graphics2D) g2.create(drawRect.x, drawRect.y, drawRect.width, drawRect.height);
@@ -452,7 +522,9 @@ public final class KhungHinhTuXa extends JPanel {
         ChuDeGiaoDien.enableAntialiasing(g2);
         g2.setFont(ChuDeGiaoDien.FONT_SMALL);
         FontMetrics fm = g2.getFontMetrics();
-        int bw = fm.stringWidth(msg) + 38;
+        int maxBannerW = Math.max(140, panelW - 24);
+        String shown = clipText(fm, msg, maxBannerW - 38);
+        int bw = Math.min(maxBannerW, fm.stringWidth(shown) + 38);
         int bh = 32;
         int bx = Math.max(8, (panelW - bw) / 2);
         int by = 14;
@@ -464,6 +536,25 @@ public final class KhungHinhTuXa extends JPanel {
         g2.setColor(dotColor);
         g2.fillOval(bx + 12, by + 13, 6, 6);
         g2.setColor(ChuDeGiaoDien.TEXT_PRIMARY);
-        g2.drawString(msg, bx + 25, by + 20);
+        g2.drawString(shown, bx + 25, by + 20);
+    }
+
+    private static String clipText(FontMetrics fm, String text, int maxWidth) {
+        if (text == null || maxWidth <= 20 || fm.stringWidth(text) <= maxWidth) {
+            return text == null ? "" : text;
+        }
+        String ellipsis = "...";
+        int ellW = fm.stringWidth(ellipsis);
+        int lo = 0;
+        int hi = text.length();
+        while (lo < hi) {
+            int mid = (lo + hi + 1) >>> 1;
+            if (fm.stringWidth(text.substring(0, mid)) + ellW <= maxWidth) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return text.substring(0, lo) + ellipsis;
     }
 }

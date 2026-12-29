@@ -7,9 +7,9 @@ import com.dieukhientuxa.giaodien.ChuDeGiaoDien.SurfaceCard;
 import com.dieukhientuxa.tienich.TienIchMang;
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Component;
 import java.awt.Desktop;
 import java.awt.Dimension;
-import java.awt.FlowLayout;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridLayout;
@@ -17,6 +17,7 @@ import java.awt.datatransfer.DataFlavor;
 import java.awt.dnd.DnDConstants;
 import java.awt.dnd.DropTarget;
 import java.awt.dnd.DropTargetAdapter;
+import java.awt.dnd.DropTargetDragEvent;
 import java.awt.dnd.DropTargetDropEvent;
 import java.io.File;
 import java.nio.file.Files;
@@ -63,7 +64,9 @@ public final class NganTroChuyenTruyenTep extends SurfaceCard {
     private final JLabel headingLabel = new JLabel();
     private final JLabel transferStatusLabel = new JLabel("Kéo-thả tệp vào đây để gửi (SHA-256)");
     private boolean sessionActive = false;
+    private boolean fileTransferEnabled = false;
     private boolean darkStudio = false;
+    private static final int MAX_CHAT_CHARS = 120_000;
     private final CleanProgressBar progressBar = new CleanProgressBar();
 
     private final JTextArea chatHistoryArea = new JTextArea();
@@ -90,23 +93,72 @@ public final class NganTroChuyenTruyenTep extends SurfaceCard {
     }
 
     private void installFileDropTarget() {
-        new DropTarget(this, DnDConstants.ACTION_COPY, new DropTargetAdapter() {
+        attachDropTarget(this);
+        attachDropTarget(chatScroll);
+        attachDropTarget(chatHistoryArea);
+        attachDropTarget(chatInputField);
+    }
+
+    private void attachDropTarget(Component component) {
+        if (component == null) {
+            return;
+        }
+        new DropTarget(component, DnDConstants.ACTION_COPY, new DropTargetAdapter() {
+            private boolean canAccept(DropTargetDragEvent dtde) {
+                return fileTransferEnabled
+                        && onSendFile != null
+                        && dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor);
+            }
+
+            @Override
+            public void dragEnter(DropTargetDragEvent dtde) {
+                if (canAccept(dtde)) {
+                    dtde.acceptDrag(DnDConstants.ACTION_COPY);
+                } else {
+                    dtde.rejectDrag();
+                }
+            }
+
+            @Override
+            public void dragOver(DropTargetDragEvent dtde) {
+                if (canAccept(dtde)) {
+                    dtde.acceptDrag(DnDConstants.ACTION_COPY);
+                } else {
+                    dtde.rejectDrag();
+                }
+            }
+
             @Override
             @SuppressWarnings("unchecked")
             public void drop(DropTargetDropEvent dtde) {
                 try {
-                    if (!sessionActive || onSendFile == null || !dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                    if (!fileTransferEnabled || onSendFile == null || !dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
                         dtde.rejectDrop();
                         return;
                     }
                     dtde.acceptDrop(DnDConstants.ACTION_COPY);
                     Object data = dtde.getTransferable().getTransferData(DataFlavor.javaFileListFlavor);
+                    int sentCount = 0;
+                    int skippedCount = 0;
                     if (data instanceof List<?> list) {
                         for (Object item : list) {
-                            if (item instanceof File f && Files.isRegularFile(f.toPath())) {
-                                onSendFile.accept(f.toPath());
+                            if (item instanceof File f) {
+                                Path p = f.toPath();
+                                if (Files.isRegularFile(p)) {
+                                    onSendFile.accept(p);
+                                    sentCount++;
+                                } else {
+                                    skippedCount++;
+                                }
+                            } else {
+                                skippedCount++;
                             }
                         }
+                    }
+                    if (skippedCount > 0) {
+                        appendSystemNotice(sentCount == 0
+                                ? "Chỉ hỗ trợ kéo-thả tệp tin (chưa hỗ trợ kéo-thả thư mục)."
+                                : "Đã bỏ qua " + skippedCount + " thư mục/mục không phải tệp tin.");
                     }
                     dtde.dropComplete(true);
                 } catch (Exception ex) {
@@ -160,6 +212,7 @@ public final class NganTroChuyenTruyenTep extends SurfaceCard {
 
         transferStatusLabel.setFont(ChuDeGiaoDien.FONT_SMALL);
         transferStatusLabel.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
+        transferStatusLabel.setToolTipText(transferStatusLabel.getText());
         transferStatusLabel.setAlignmentX(LEFT_ALIGNMENT);
         topPanel.add(transferStatusLabel);
         topPanel.add(Box.createVerticalStrut(6));
@@ -253,27 +306,42 @@ public final class NganTroChuyenTruyenTep extends SurfaceCard {
     }
 
     public void setSessionActive(boolean active) {
-        this.sessionActive = active;
-        sendFileBtn.setEnabled(active);
-        syncClipBtn.setEnabled(active);
-        voiceCallBtn.setEnabled(active);
-        if (!active) {
+        setSessionCapabilities(active, active, active, active);
+    }
+
+    public void setSessionCapabilities(boolean canChat, boolean canFile, boolean canClipboard, boolean canVoice) {
+        this.sessionActive = canChat;
+        this.fileTransferEnabled = canFile;
+        sendFileBtn.setEnabled(canFile);
+        syncClipBtn.setEnabled(canClipboard);
+        voiceCallBtn.setEnabled(canVoice);
+        if (!canVoice) {
             updateVoiceButtonState(false);
         }
-        chatInputField.setEditable(active);
-        sendChatBtn.setEnabled(active);
+        chatInputField.setEditable(canChat);
+        sendChatBtn.setEnabled(canChat);
     }
 
     public void appendChatMessage(String sender, String message, long timestampMs, boolean local) {
         String ts = CHAT_TIME.format(Instant.ofEpochMilli(timestampMs));
         String line = "[" + ts + "] " + sender + ":\n" + message + "\n\n";
-        chatHistoryArea.append(line);
-        chatHistoryArea.setCaretPosition(chatHistoryArea.getDocument().getLength());
+        appendBoundedChatText(line);
     }
 
     public void appendSystemNotice(String notice) {
         String ts = CHAT_TIME.format(Instant.now());
-        chatHistoryArea.append("[" + ts + "] Hệ thống: " + notice + "\n\n");
+        appendBoundedChatText("[" + ts + "] Hệ thống: " + notice + "\n\n");
+    }
+
+    private void appendBoundedChatText(String text) {
+        chatHistoryArea.append(text);
+        int len = chatHistoryArea.getDocument().getLength();
+        if (len > MAX_CHAT_CHARS) {
+            try {
+                chatHistoryArea.getDocument().remove(0, len - (MAX_CHAT_CHARS - 20_000));
+            } catch (Exception ignored) {
+            }
+        }
         chatHistoryArea.setCaretPosition(chatHistoryArea.getDocument().getLength());
     }
 
@@ -282,8 +350,10 @@ public final class NganTroChuyenTruyenTep extends SurfaceCard {
         int pct = (int) Math.round(ratio * 100.0);
         progressBar.setProgress(ratio, true);
         String dir = outgoing ? "Đang gửi " : "Đang nhận ";
+        String text = dir + fileName + " — " + pct + "% (" + TienIchMang.formatBytes(doneBytes) + ")";
         transferStatusLabel.setForeground(darkStudio ? ChuDeGiaoDien.STUDIO_TEXT_PRIMARY : ChuDeGiaoDien.TEXT_PRIMARY);
-        transferStatusLabel.setText(dir + fileName + " — " + pct + "% (" + TienIchMang.formatBytes(doneBytes) + ")");
+        transferStatusLabel.setText(text);
+        transferStatusLabel.setToolTipText(text);
     }
 
     public void completeTransfer(String summary, boolean success) {
@@ -291,10 +361,14 @@ public final class NganTroChuyenTruyenTep extends SurfaceCard {
         Color okColor = darkStudio ? ChuDeGiaoDien.STATUS_LIVE_DARK : ChuDeGiaoDien.STATUS_LIVE;
         transferStatusLabel.setForeground(success ? okColor : ChuDeGiaoDien.STATUS_DANGER);
         transferStatusLabel.setText(summary);
+        transferStatusLabel.setToolTipText(summary);
         appendSystemNotice(summary);
     }
 
     private void submitChat() {
+        if (!sessionActive) {
+            return;
+        }
         String msg = chatInputField.getText().trim();
         if (msg.isEmpty()) {
             return;
@@ -306,10 +380,18 @@ public final class NganTroChuyenTruyenTep extends SurfaceCard {
     }
 
     private void chooseAndSendFile() {
+        if (!fileTransferEnabled || onSendFile == null) {
+            return;
+        }
         JFileChooser chooser = new JFileChooser();
         chooser.setDialogTitle("Chọn tệp tin gửi qua kênh TCP");
-        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION && onSendFile != null) {
-            onSendFile.accept(chooser.getSelectedFile().toPath());
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            Path selected = chooser.getSelectedFile().toPath();
+            if (Files.isRegularFile(selected)) {
+                onSendFile.accept(selected);
+            } else {
+                appendSystemNotice("Vui lòng chọn một tệp tin hợp lệ (không phải thư mục).");
+            }
         }
     }
 

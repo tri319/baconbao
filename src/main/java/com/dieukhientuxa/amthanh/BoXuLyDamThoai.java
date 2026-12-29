@@ -36,8 +36,10 @@ public final class BoXuLyDamThoai {
 
     private final Consumer<byte[]> outgoingPacketSender;
     private final AtomicBoolean callActive = new AtomicBoolean(false);
+    private volatile AtomicBoolean activeRunFlag = new AtomicBoolean(false);
     private final AtomicBoolean micMuted = new AtomicBoolean(false);
     private final BlockingQueue<byte[]> playbackQueue = new LinkedBlockingQueue<>(32);
+    private final Object speakerLock = new Object();
     private volatile SpeechFrameListener speechFrameListener;
 
     @FunctionalInterface
@@ -52,6 +54,8 @@ public final class BoXuLyDamThoai {
     private volatile TargetDataLine micLine;
     private volatile SourceDataLine speakerLine;
     private volatile int activeSpeakerRate = 0;
+    private volatile long nextSpeakerRetryNs = 0L;
+    private volatile long lastRemoteVoiceNs = 0L;
     private volatile boolean micHardwareAvailable = false;
     private Thread captureThread;
     private Thread playbackThread;
@@ -87,10 +91,13 @@ public final class BoXuLyDamThoai {
         }
 
         playbackQueue.clear();
+        lastRemoteVoiceNs = 0L;
         micMuted.set(!startMicUnmuted);
+        AtomicBoolean runFlag = new AtomicBoolean(true);
+        this.activeRunFlag = runFlag;
         callActive.set(true);
 
-        playbackThread = new Thread(this::playbackLoop, "DieuKhienTuXa-VoIP-Speaker");
+        playbackThread = new Thread(() -> playbackLoop(runFlag), "DieuKhienTuXa-VoIP-Speaker");
         playbackThread.setDaemon(true);
         playbackThread.setPriority(Thread.MAX_PRIORITY - 1);
         playbackThread.start();
@@ -99,7 +106,7 @@ public final class BoXuLyDamThoai {
         if (captureRate > 0) {
             micHardwareAvailable = true;
             final int rate = captureRate;
-            captureThread = new Thread(() -> captureLoop(rate), "DieuKhienTuXa-VoIP-MicCapture");
+            captureThread = new Thread(() -> captureLoop(rate, runFlag), "DieuKhienTuXa-VoIP-MicCapture");
             captureThread.setDaemon(true);
             captureThread.setPriority(Thread.MAX_PRIORITY - 1);
             captureThread.start();
@@ -111,10 +118,13 @@ public final class BoXuLyDamThoai {
     }
 
     public synchronized void stopCall() {
+        AtomicBoolean prevFlag = this.activeRunFlag;
+        prevFlag.set(false);
         if (!callActive.getAndSet(false)) {
             return;
         }
         playbackQueue.clear();
+        lastRemoteVoiceNs = 0L;
 
         TargetDataLine mic = this.micLine;
         this.micLine = null;
@@ -129,27 +139,49 @@ public final class BoXuLyDamThoai {
             }
         }
 
-        SourceDataLine spk = this.speakerLine;
-        this.speakerLine = null;
-        this.activeSpeakerRate = 0;
-        if (spk != null) {
-            try {
-                spk.stop();
-            } catch (Exception ignored) {
-            }
-            try {
-                spk.close();
-            } catch (Exception ignored) {
+        synchronized (speakerLock) {
+            SourceDataLine spk = this.speakerLine;
+            this.speakerLine = null;
+            this.activeSpeakerRate = 0;
+            this.nextSpeakerRetryNs = 0L;
+            if (spk != null) {
+                try {
+                    spk.flush();
+                } catch (Exception ignored) {
+                }
+                try {
+                    spk.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    spk.close();
+                } catch (Exception ignored) {
+                }
             }
         }
 
-        if (captureThread != null) {
-            captureThread.interrupt();
-            captureThread = null;
+        Thread cap = this.captureThread;
+        this.captureThread = null;
+        if (cap != null) {
+            cap.interrupt();
         }
-        if (playbackThread != null) {
-            playbackThread.interrupt();
-            playbackThread = null;
+        Thread play = this.playbackThread;
+        this.playbackThread = null;
+        if (play != null) {
+            play.interrupt();
+        }
+        joinQuietly(cap, 200);
+        joinQuietly(play, 200);
+    }
+
+    private static void joinQuietly(Thread t, long timeoutMs) {
+        if (t == null || t == Thread.currentThread()) {
+            return;
+        }
+        try {
+            t.join(timeoutMs);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -169,11 +201,12 @@ public final class BoXuLyDamThoai {
 
     private int openMicrophoneLine() {
         for (int rate : new int[]{DEFAULT_SAMPLE_RATE, FALLBACK_SAMPLE_RATE}) {
+            TargetDataLine line = null;
             try {
                 AudioFormat fmt = buildPcmFormat(rate);
                 DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
                 if (AudioSystem.isLineSupported(info)) {
-                    TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info);
+                    line = (TargetDataLine) AudioSystem.getLine(info);
                     int frameBytes = (rate * FRAME_DURATION_MS / 1000) * 2;
                     line.open(fmt, frameBytes * 4);
                     line.start();
@@ -181,63 +214,120 @@ public final class BoXuLyDamThoai {
                     return rate;
                 }
             } catch (Exception ignored) {
+                if (line != null) {
+                    try {
+                        line.close();
+                    } catch (Exception ignoredClose) {
+                    }
+                }
             }
         }
         return -1;
     }
 
-    private SourceDataLine ensureSpeakerLine(int sampleRate) {
-        SourceDataLine existing = this.speakerLine;
-        if (existing != null && existing.isOpen() && this.activeSpeakerRate == sampleRate) {
-            return existing;
-        }
-        if (existing != null) {
+    private SourceDataLine ensureSpeakerLine(int sampleRate, AtomicBoolean runFlag) {
+        synchronized (speakerLock) {
+            if (!runFlag.get() || !callActive.get()) {
+                return null;
+            }
+            SourceDataLine existing = this.speakerLine;
+            if (existing != null && existing.isOpen() && this.activeSpeakerRate == sampleRate) {
+                return existing;
+            }
+            long nowNs = System.nanoTime();
+            if (existing == null && nowNs < this.nextSpeakerRetryNs) {
+                return null;
+            }
+            if (existing != null) {
+                this.speakerLine = null;
+                this.activeSpeakerRate = 0;
+                try {
+                    existing.flush();
+                    existing.stop();
+                    existing.close();
+                } catch (Exception ignored) {
+                }
+            }
+            SourceDataLine line = null;
             try {
-                existing.close();
+                AudioFormat fmt = buildPcmFormat(sampleRate);
+                DataLine.Info info = new DataLine.Info(SourceDataLine.class, fmt);
+                if (AudioSystem.isLineSupported(info)) {
+                    line = (SourceDataLine) AudioSystem.getLine(info);
+                    int frameBytes = (sampleRate * FRAME_DURATION_MS / 1000) * 2;
+                    line.open(fmt, frameBytes * 5);
+                    line.start();
+                    if (!runFlag.get() || !callActive.get()) {
+                        line.stop();
+                        line.close();
+                        return null;
+                    }
+                    this.speakerLine = line;
+                    this.activeSpeakerRate = sampleRate;
+                    this.nextSpeakerRetryNs = 0L;
+                    return line;
+                }
             } catch (Exception ignored) {
+                if (line != null) {
+                    try {
+                        line.close();
+                    } catch (Exception ignoredClose) {
+                    }
+                }
             }
+            this.nextSpeakerRetryNs = nowNs + 3_000_000_000L;
+            return null;
         }
-        try {
-            AudioFormat fmt = buildPcmFormat(sampleRate);
-            DataLine.Info info = new DataLine.Info(SourceDataLine.class, fmt);
-            if (AudioSystem.isLineSupported(info)) {
-                SourceDataLine line = (SourceDataLine) AudioSystem.getLine(info);
-                int frameBytes = (sampleRate * FRAME_DURATION_MS / 1000) * 2;
-                line.open(fmt, frameBytes * 5);
-                line.start();
-                this.speakerLine = line;
-                this.activeSpeakerRate = sampleRate;
-                return line;
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
     }
 
-    private void captureLoop(int sampleRate) {
+    private void captureLoop(int sampleRate, AtomicBoolean runFlag) {
         int samplesPerFrame = (sampleRate * FRAME_DURATION_MS) / 1000; // 320 samples @ 16kHz
         byte[] pcmBytes = new byte[samplesPerFrame * 2];
         byte rateTag = (sampleRate == DEFAULT_SAMPLE_RATE) ? RATE_TAG_16K : RATE_TAG_8K;
         int hangoverRemaining = 0;
+        int consecutiveZeroReads = 0;
+        boolean gateWasOpen = false;
 
-        while (callActive.get()) {
+        while (runFlag.get() && callActive.get()) {
             TargetDataLine line = this.micLine;
             if (line == null || !line.isOpen()) {
                 break;
             }
             int offset = 0;
-            while (offset < pcmBytes.length && callActive.get()) {
+            while (offset < pcmBytes.length && runFlag.get() && callActive.get()) {
                 int r = line.read(pcmBytes, offset, pcmBytes.length - offset);
                 if (r <= 0) {
+                    consecutiveZeroReads++;
+                    try {
+                        Thread.sleep(20L);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (consecutiveZeroReads >= 25) {
+                        // Mic disconnected/stalled (e.g. unplugged USB/Bluetooth headset): avoid busy-spin
+                        try {
+                            line.stop();
+                            line.close();
+                        } catch (Exception ignored) {
+                        }
+                        if (this.micLine == line) {
+                            this.micLine = null;
+                        }
+                        micHardwareAvailable = false;
+                        return;
+                    }
                     break;
                 }
+                consecutiveZeroReads = 0;
                 offset += r;
             }
             if (offset < pcmBytes.length || micMuted.get()) {
+                gateWasOpen = false;
                 continue;
             }
 
-            // Compute RMS energy for Noise Gate
+            // Compute RMS energy for Adaptive Noise Gate + Acoustic Echo Suppression (AES)
             long sumSq = 0L;
             for (int i = 0; i < samplesPerFrame; i++) {
                 int lo = pcmBytes[i * 2] & 0xFF;
@@ -246,12 +336,31 @@ public final class BoXuLyDamThoai {
                 sumSq += (long) sample * sample;
             }
             double rms = Math.sqrt((double) sumSq / samplesPerFrame);
-            if (rms >= NOISE_GATE_RMS_THRESHOLD) {
+            boolean remoteSpeaking = (System.nanoTime() - lastRemoteVoiceNs) < 220_000_000L;
+            double effectiveThreshold = remoteSpeaking
+                    ? (NOISE_GATE_RMS_THRESHOLD * 2.8)
+                    : NOISE_GATE_RMS_THRESHOLD;
+
+            if (rms >= effectiveThreshold) {
                 hangoverRemaining = NOISE_GATE_HANGOVER_FRAMES;
+                if (!gateWasOpen) {
+                    // Làm mượt 48 mẫu đầu (3ms @ 16kHz) khi mở cổng âm để tránh tiếng lách tách
+                    int rampSamples = Math.min(48, samplesPerFrame);
+                    for (int i = 0; i < rampSamples; i++) {
+                        int lo = pcmBytes[i * 2] & 0xFF;
+                        int hi = pcmBytes[i * 2 + 1];
+                        int sample = (hi << 8) | lo;
+                        int scaled = (sample * (i + 1)) / rampSamples;
+                        pcmBytes[i * 2] = (byte) (scaled & 0xFF);
+                        pcmBytes[i * 2 + 1] = (byte) ((scaled >>> 8) & 0xFF);
+                    }
+                    gateWasOpen = true;
+                }
             } else if (hangoverRemaining > 0) {
                 hangoverRemaining--;
             } else {
-                // Background silence/fan hiss below threshold: transmit 0 bytes!
+                // Background silence/fan hiss or speaker echo below threshold: transmit 0 bytes!
+                gateWasOpen = false;
                 continue;
             }
 
@@ -260,27 +369,42 @@ public final class BoXuLyDamThoai {
             if (listener != null) {
                 listener.onPcmFrame("Bạn", pcmBytes.clone(), sampleRate);
             }
-            if (outgoingPacketSender != null) {
+            if (outgoingPacketSender != null && runFlag.get()) {
                 outgoingPacketSender.accept(ulawPacket);
             }
         }
     }
 
-    private void playbackLoop() {
-        while (callActive.get()) {
+    private void playbackLoop(AtomicBoolean runFlag) {
+        while (runFlag.get() && callActive.get()) {
             try {
                 byte[] pkt = playbackQueue.poll(120, TimeUnit.MILLISECONDS);
-                if (pkt == null || pkt.length < 2) {
+                if (pkt == null || pkt.length < 2 || !runFlag.get()) {
                     continue;
                 }
                 int rate = (pkt[0] == RATE_TAG_8K) ? FALLBACK_SAMPLE_RATE : DEFAULT_SAMPLE_RATE;
                 byte[] pcm = decodeMuLawPacket(pkt);
+                // Theo dõi năng lượng giọng đối tác để khử vọng âm loa -> micro trên laptop
+                int spkSamples = pcm.length / 2;
+                if (spkSamples > 0) {
+                    long spkSumSq = 0L;
+                    for (int i = 0; i < spkSamples; i += 2) {
+                        int lo = pcm[i * 2] & 0xFF;
+                        int hi = pcm[i * 2 + 1];
+                        int sample = (hi << 8) | lo;
+                        spkSumSq += (long) sample * sample;
+                    }
+                    double spkRms = Math.sqrt((double) spkSumSq / Math.max(1, spkSamples / 2));
+                    if (spkRms >= 160.0) {
+                        lastRemoteVoiceNs = System.nanoTime();
+                    }
+                }
                 SpeechFrameListener listener = this.speechFrameListener;
                 if (listener != null) {
                     listener.onPcmFrame("Đối tác", pcm, rate);
                 }
-                SourceDataLine spk = ensureSpeakerLine(rate);
-                if (spk != null && spk.isOpen()) {
+                SourceDataLine spk = ensureSpeakerLine(rate, runFlag);
+                if (spk != null && spk.isOpen() && runFlag.get()) {
                     spk.write(pcm, 0, pcm.length);
                 }
             } catch (InterruptedException ex) {

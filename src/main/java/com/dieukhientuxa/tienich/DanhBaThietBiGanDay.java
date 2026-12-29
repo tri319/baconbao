@@ -27,7 +27,8 @@ public final class DanhBaThietBiGanDay {
 
     public record RecentPeer(String hostName, String address, int port, String lastSeen) {
         public String displayLabel() {
-            String endpoint = (port == 443 && !address.isEmpty() && !Character.isDigit(address.charAt(0)))
+            boolean isIpv4 = address != null && address.matches("^\\d+(\\.\\d+){3}$");
+            String endpoint = (port == 443 && address != null && !address.isEmpty() && !isIpv4)
                     ? (address + " • Xuyên mạng")
                     : (address + ":" + port);
             return hostName + "  —  " + endpoint;
@@ -68,10 +69,13 @@ public final class DanhBaThietBiGanDay {
         if (storageFile == null || address == null || address.isBlank()) {
             return;
         }
-        String safeName = (hostName == null || hostName.isBlank()) ? "Máy đối tác" : hostName.replace('\t', ' ').trim();
-        String safeAddr = address.trim();
-        int safePort = port <= 0 ? 9500 : port;
-        String key = safeAddr.toLowerCase() + ":" + safePort;
+        String safeName = sanitizeField(hostName, "Máy đối tác");
+        String safeAddr = sanitizeField(address, "");
+        if (safeAddr.isEmpty()) {
+            return;
+        }
+        int safePort = (port <= 0 || port > 65535) ? 9500 : port;
+        String key = safeAddr.toLowerCase(java.util.Locale.ROOT) + ":" + safePort;
 
         // Re-insert at front (most recent first)
         Map<String, RecentPeer> reordered = new LinkedHashMap<>();
@@ -90,7 +94,7 @@ public final class DanhBaThietBiGanDay {
      * Merges desktop devices from the 3NF SQL Server {@code dbo.ThietBi} table into the address book.
      */
     public synchronized void syncFromSqlDatabase(QuanLyCsdlSql dbManager, String localHostName) {
-        if (dbManager == null || !dbManager.isOnline()) {
+        if (storageFile == null || dbManager == null || !dbManager.isOnline()) {
             return;
         }
         try {
@@ -100,22 +104,24 @@ public final class DanhBaThietBiGanDay {
                 if (!"MAY_TINH".equalsIgnoreCase(r.deviceType()) && !"DESKTOP".equalsIgnoreCase(r.deviceType())) {
                     continue;
                 }
-                if (r.hostname() != null && r.hostname().equalsIgnoreCase(localHostName)) {
+                String hostName = sanitizeField(r.hostname(), "Máy đối tác");
+                if (localHostName != null && hostName.equalsIgnoreCase(localHostName)) {
                     continue;
                 }
-                if (r.hostname() != null && (r.hostname().startsWith("TEST-")
-                        || "Host-PC".equalsIgnoreCase(r.hostname())
-                        || r.hostname().contains("Demo")
-                        || r.hostname().contains("Tunnel Test"))) {
+                if (hostName.startsWith("TEST-")
+                        || "Host-PC".equalsIgnoreCase(hostName)
+                        || hostName.contains("Demo")
+                        || hostName.contains("Tunnel Test")) {
                     continue;
                 }
-                String ip = r.lastIp();
-                if (ip == null || ip.isBlank() || "127.0.0.1".equals(ip) || "Internet".equalsIgnoreCase(ip)) {
+                String ip = sanitizeField(r.lastIp(), "");
+                if (ip.isEmpty() || "127.0.0.1".equals(ip) || "Internet".equalsIgnoreCase(ip)) {
                     continue;
                 }
-                String key = ip.toLowerCase() + ":9500";
+                String key = ip.toLowerCase(java.util.Locale.ROOT) + ":9500";
                 if (!entries.containsKey(key) && entries.size() < MAX_RECENT) {
-                    entries.put(key, new RecentPeer(r.hostname(), ip, 9500, r.lastSeenAt()));
+                    String seen = sanitizeField(r.lastSeenAt(), "");
+                    entries.put(key, new RecentPeer(hostName, ip, 9500, seen));
                     changed = true;
                 }
             }
@@ -137,15 +143,21 @@ public final class DanhBaThietBiGanDay {
         try {
             List<String> lines = Files.readAllLines(storageFile, StandardCharsets.UTF_8);
             for (String line : lines) {
-                String[] parts = line.split("\\t");
-                if (parts.length >= 4 && entries.size() < MAX_RECENT) {
-                    String name = parts[0].trim();
-                    String addr = parts[1].trim();
-                    int port = Integer.parseInt(parts[2].trim());
-                    String seen = parts[3].trim();
-                    if (!addr.isEmpty()) {
-                        entries.put(addr.toLowerCase() + ":" + port, new RecentPeer(name, addr, port, seen));
+                if (entries.size() >= MAX_RECENT) {
+                    break;
+                }
+                try {
+                    String[] parts = line.split("\\t", -1);
+                    if (parts.length >= 4) {
+                        String name = sanitizeField(parts[0], "Máy đối tác");
+                        String addr = sanitizeField(parts[1], "");
+                        int port = Integer.parseInt(parts[2].trim());
+                        String seen = sanitizeField(parts[3], "");
+                        if (!addr.isEmpty() && port >= 1 && port <= 65535) {
+                            entries.put(addr.toLowerCase(java.util.Locale.ROOT) + ":" + port, new RecentPeer(name, addr, port, seen));
+                        }
                     }
+                } catch (Exception ignoredLine) {
                 }
             }
         } catch (Exception ignored) {
@@ -157,14 +169,28 @@ public final class DanhBaThietBiGanDay {
             return;
         }
         try {
-            Files.createDirectories(storageFile.getParent());
+            Path parent = storageFile.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
             List<String> lines = new ArrayList<>();
             for (RecentPeer p : entries.values()) {
-                lines.add(p.hostName() + "\t" + p.address() + "\t" + p.port() + "\t" + p.lastSeen());
+                lines.add(sanitizeField(p.hostName(), "Máy đối tác")
+                        + "\t" + sanitizeField(p.address(), "")
+                        + "\t" + p.port()
+                        + "\t" + sanitizeField(p.lastSeen(), ""));
             }
             Files.write(storageFile, lines, StandardCharsets.UTF_8);
             BaoVeDuLieuCucBo.restrictFileToOwner(storageFile);
         } catch (IOException ignored) {
         }
+    }
+
+    private static String sanitizeField(String raw, String fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String cleaned = raw.replaceAll("[\\t\\r\\n]+", " ").trim();
+        return cleaned.isEmpty() ? fallback : cleaned;
     }
 }

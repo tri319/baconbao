@@ -21,11 +21,7 @@ import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
-import java.lang.foreign.SymbolLookup;
-import java.lang.foreign.ValueLayout;
+import com.dieukhientuxa.tienich.CauNoiNativeFfm;
 import java.lang.invoke.MethodHandle;
 import java.net.Socket;
 import java.net.URI;
@@ -58,7 +54,7 @@ public final class BoQuanLyWebRtc {
 
     private static final boolean WINDOWS =
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-    private static final int DEFAULT_MAX_WIDTH = 1280;
+    private static final int DEFAULT_MAX_WIDTH = 1920;
     private static final int DEFAULT_FPS = 60;
 
     private final BoDieuKhienChuotPhim robotController;
@@ -434,13 +430,11 @@ public final class BoQuanLyWebRtc {
 
                 try {
                     Rectangle bounds = robotController.getCaptureBounds();
-                    int rawW = Math.max(64, bounds.width);
-                    int rawH = Math.max(64, bounds.height);
-                    BufferedImage raw = fastCapture.capture(new Rectangle(bounds.x, bounds.y, rawW, rawH));
+                    BufferedImage raw = fastCapture.captureNative(bounds, maxW);
                     if (raw == null) {
                         continue;
                     }
-                    overlayCursor(raw, bounds.x, bounds.y);
+                    overlayCursor(raw, bounds);
 
                     int srcW = raw.getWidth();
                     int srcH = raw.getHeight();
@@ -470,14 +464,18 @@ public final class BoQuanLyWebRtc {
                         lastOutH = outH;
                     }
 
-                    // Chuyển trực tiếp BGRA/RGB -> NV12 bằng số nguyên + bảng tra scale (bỏ hẳn Graphics2D chậm
-                    // và giảm 2.67x băng thông pipe sang FFmpeg: 1280x720 chỉ còn 1.38 MB/khung thay vì 3.68 MB)
+                    // Chuyển trực tiếp BGRA/RGB -> NV12 bằng số nguyên + lấy trung bình chroma 2x2:
+                    // ưu tiên độ phân giải gốc (tối đa 1920px, không làm mờ chữ) và giữ tốc độ ~60 FPS.
                     int ySize = outW * outH;
                     int neededBytes = ySize + (ySize >>> 1);
                     if (nv12Buf == null || nv12Buf.length != neededBytes) {
                         nv12Buf = new byte[neededBytes];
                     }
-                    packRgbToNv12(srcPixels, srcW, outW, outH, mapX, mapY, nv12Buf);
+                    if (srcW == outW && srcH == outH) {
+                        packRgbToNv12Exact(srcPixels, srcW, outW, outH, nv12Buf);
+                    } else {
+                        packRgbToNv12(srcPixels, srcW, outW, outH, mapX, mapY, nv12Buf);
+                    }
 
                     out.writeInt(outW);
                     out.writeInt(outH);
@@ -520,61 +518,108 @@ public final class BoQuanLyWebRtc {
         }
     }
 
+    /**
+     * Đường đi siêu nhanh khi giữ nguyên độ phân giải gốc (1:1): lấy trung bình chroma 2x2 giúp
+     * chữ màu nhỏ trên nền sáng/tối không bị lem răng cưa.
+     */
+    private static void packRgbToNv12Exact(int[] src, int srcStride, int outW, int outH, byte[] dst) {
+        int yIdx = 0;
+        int uvIdx = outW * outH;
+        for (int y = 0; y < outH; y += 2) {
+            int r0Base = y * srcStride;
+            int r1Base = r0Base + srcStride;
+            int yRow0 = yIdx;
+            int yRow1 = yIdx + outW;
+            for (int x = 0; x < outW; x += 2) {
+                int p00 = src[r0Base + x];
+                int p01 = src[r0Base + x + 1];
+                int p10 = src[r1Base + x];
+                int p11 = src[r1Base + x + 1];
+
+                int r00 = (p00 >> 16) & 0xFF, g00 = (p00 >> 8) & 0xFF, b00 = p00 & 0xFF;
+                int r01 = (p01 >> 16) & 0xFF, g01 = (p01 >> 8) & 0xFF, b01 = p01 & 0xFF;
+                int r10 = (p10 >> 16) & 0xFF, g10 = (p10 >> 8) & 0xFF, b10 = p10 & 0xFF;
+                int r11 = (p11 >> 16) & 0xFF, g11 = (p11 >> 8) & 0xFF, b11 = p11 & 0xFF;
+
+                dst[yRow0 + x]     = (byte) (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                dst[yRow0 + x + 1] = (byte) (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                dst[yRow1 + x]     = (byte) (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                dst[yRow1 + x + 1] = (byte) (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+                int ar = (r00 + r01 + r10 + r11 + 2) >> 2;
+                int ag = (g00 + g01 + g10 + g11 + 2) >> 2;
+                int ab = (b00 + b01 + b10 + b11 + 2) >> 2;
+                dst[uvIdx++] = (byte) (((-38 * ar - 74 * ag + 112 * ab + 128) >> 8) + 128);
+                dst[uvIdx++] = (byte) (((112 * ar - 94 * ag - 18 * ab + 128) >> 8) + 128);
+            }
+            yIdx += outW * 2;
+        }
+    }
+
     private static void packRgbToNv12(
             int[] src, int srcStride, int outW, int outH, int[] mapX, int[] mapY, byte[] dst) {
         int yIdx = 0;
         int uvIdx = outW * outH;
-        for (int y = 0; y < outH; y++) {
-            int rowBase = mapY[y] * srcStride;
-            boolean sampleChroma = (y & 1) == 0;
-            if (sampleChroma) {
-                for (int x = 0; x < outW; x++) {
-                    int rgb = src[rowBase + mapX[x]];
-                    int r = (rgb >> 16) & 0xFF;
-                    int g = (rgb >> 8) & 0xFF;
-                    int b = rgb & 0xFF;
-                    dst[yIdx++] = (byte) (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-                    if ((x & 1) == 0) {
-                        dst[uvIdx++] = (byte) (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                        dst[uvIdx++] = (byte) (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-                    }
-                }
-            } else {
-                for (int x = 0; x < outW; x++) {
-                    int rgb = src[rowBase + mapX[x]];
-                    int r = (rgb >> 16) & 0xFF;
-                    int g = (rgb >> 8) & 0xFF;
-                    int b = rgb & 0xFF;
-                    dst[yIdx++] = (byte) (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-                }
+        for (int y = 0; y < outH; y += 2) {
+            int r0Base = mapY[y] * srcStride;
+            int r1Base = mapY[y + 1] * srcStride;
+            int yRow0 = yIdx;
+            int yRow1 = yIdx + outW;
+            for (int x = 0; x < outW; x += 2) {
+                int x0 = mapX[x];
+                int x1 = mapX[x + 1];
+                int p00 = src[r0Base + x0];
+                int p01 = src[r0Base + x1];
+                int p10 = src[r1Base + x0];
+                int p11 = src[r1Base + x1];
+
+                int r00 = (p00 >> 16) & 0xFF, g00 = (p00 >> 8) & 0xFF, b00 = p00 & 0xFF;
+                int r01 = (p01 >> 16) & 0xFF, g01 = (p01 >> 8) & 0xFF, b01 = p01 & 0xFF;
+                int r10 = (p10 >> 16) & 0xFF, g10 = (p10 >> 8) & 0xFF, b10 = p10 & 0xFF;
+                int r11 = (p11 >> 16) & 0xFF, g11 = (p11 >> 8) & 0xFF, b11 = p11 & 0xFF;
+
+                dst[yRow0 + x]     = (byte) (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                dst[yRow0 + x + 1] = (byte) (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                dst[yRow1 + x]     = (byte) (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                dst[yRow1 + x + 1] = (byte) (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+                int ar = (r00 + r01 + r10 + r11 + 2) >> 2;
+                int ag = (g00 + g01 + g10 + g11 + 2) >> 2;
+                int ab = (b00 + b01 + b10 + b11 + 2) >> 2;
+                dst[uvIdx++] = (byte) (((-38 * ar - 74 * ag + 112 * ab + 128) >> 8) + 128);
+                dst[uvIdx++] = (byte) (((112 * ar - 94 * ag - 18 * ab + 128) >> 8) + 128);
             }
+            yIdx += outW * 2;
         }
     }
 
-    private static void overlayCursor(BufferedImage frame, int originX, int originY) {
+    private static void overlayCursor(BufferedImage frame, Rectangle logicalBounds) {
         try {
             PointerInfo info = MouseInfo.getPointerInfo();
-            if (info == null) {
+            if (info == null || logicalBounds == null || logicalBounds.width <= 0 || logicalBounds.height <= 0) {
                 return;
             }
             Point p = info.getLocation();
-            int px = p.x - originX;
-            int py = p.y - originY;
+            int px = (int) Math.round((p.x - logicalBounds.x) * ((double) frame.getWidth() / logicalBounds.width));
+            int py = (int) Math.round((p.y - logicalBounds.y) * ((double) frame.getHeight() / logicalBounds.height));
             if (px < 0 || py < 0 || px >= frame.getWidth() || py >= frame.getHeight()) {
                 return;
             }
+            double s = Math.max(1.0, frame.getWidth() / 1280.0);
             Graphics2D g2 = frame.createGraphics();
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 Polygon arrow = new Polygon(
-                        new int[]{px, px, px + 4, px + 7, px + 9, px + 6, px + 11},
-                        new int[]{py, py + 15, py + 11, py + 17, py + 16, py + 10, py + 10},
+                        new int[]{px, px, px + (int) Math.round(4 * s), px + (int) Math.round(7 * s),
+                                px + (int) Math.round(9 * s), px + (int) Math.round(6 * s), px + (int) Math.round(11 * s)},
+                        new int[]{py, py + (int) Math.round(15 * s), py + (int) Math.round(11 * s), py + (int) Math.round(17 * s),
+                                py + (int) Math.round(16 * s), py + (int) Math.round(10 * s), py + (int) Math.round(10 * s)},
                         7
                 );
                 g2.setColor(Color.WHITE);
                 g2.fillPolygon(arrow);
                 g2.setColor(new Color(20, 22, 26));
-                g2.setStroke(new BasicStroke(1.2f));
+                g2.setStroke(new BasicStroke((float) (1.2 * s)));
                 g2.drawPolygon(arrow);
             } finally {
                 g2.dispose();
@@ -677,40 +722,32 @@ public final class BoQuanLyWebRtc {
 
     private static final class Timer1MsGuard implements AutoCloseable {
         private static final Timer1MsGuard NOOP = new Timer1MsGuard(null, null);
-        private final Arena arena;
+        private final Object arena;
         private final MethodHandle endPeriod;
 
-        private Timer1MsGuard(Arena arena, MethodHandle endPeriod) {
+        private Timer1MsGuard(Object arena, MethodHandle endPeriod) {
             this.arena = arena;
             this.endPeriod = endPeriod;
         }
 
         static Timer1MsGuard acquire() {
-            if (!WINDOWS) {
+            if (!WINDOWS || !CauNoiNativeFfm.isAvailable()) {
                 return NOOP;
             }
-            Arena a = null;
+            Object a = null;
             try {
-                a = Arena.ofShared();
-                Linker linker = Linker.nativeLinker();
-                SymbolLookup winmm = SymbolLookup.libraryLookup("winmm", a);
-                MethodHandle begin = linker.downcallHandle(
-                        winmm.find("timeBeginPeriod").orElseThrow(),
-                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                MethodHandle end = linker.downcallHandle(
-                        winmm.find("timeEndPeriod").orElseThrow(),
-                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                if ((int) begin.invokeExact(1) == 0) {
+                a = CauNoiNativeFfm.openSharedArena();
+                Object winmm = CauNoiNativeFfm.loadLibrary("winmm", a);
+                MethodHandle begin = CauNoiNativeFfm.downcallFrom(
+                        winmm, "timeBeginPeriod", CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT);
+                MethodHandle end = CauNoiNativeFfm.downcallFrom(
+                        winmm, "timeEndPeriod", CauNoiNativeFfm.JAVA_INT, CauNoiNativeFfm.JAVA_INT);
+                if ((int) begin.invoke(1) == 0) {
                     return new Timer1MsGuard(a, end);
                 }
-                a.close();
+                CauNoiNativeFfm.closeArena(a);
             } catch (Throwable ignored) {
-                if (a != null) {
-                    try {
-                        a.close();
-                    } catch (Throwable ignored2) {
-                    }
-                }
+                CauNoiNativeFfm.closeArena(a);
             }
             return NOOP;
         }
@@ -719,16 +756,11 @@ public final class BoQuanLyWebRtc {
         public void close() {
             if (endPeriod != null) {
                 try {
-                    int ignored = (int) endPeriod.invokeExact(1);
+                    Object ignored = endPeriod.invoke(1);
                 } catch (Throwable ignored) {
                 }
             }
-            if (arena != null) {
-                try {
-                    arena.close();
-                } catch (Throwable ignored) {
-                }
-            }
+            CauNoiNativeFfm.closeArena(arena);
         }
     }
 }

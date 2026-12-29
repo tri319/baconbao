@@ -22,13 +22,14 @@ public final class BoMaHoaMatKhau {
 
     public static final int DEFAULT_ITERATIONS = 600_000;
     public static final int OTP_HASH_ITERATIONS = 120_000;
+    private static final int MAX_ALLOWED_ITERATIONS = 2_000_000;
     private static final int SALT_BYTES = 16;
     private static final int KEY_BITS = 256;
     private static final int SESSION_TOKEN_BYTES = 32;
 
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Pattern EMAIL_PATTERN = Pattern.compile(
-            "^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,24}$"
+            "^[A-Za-z0-9](?:[A-Za-z0-9._%+\\-]{0,62}[A-Za-z0-9])?@(?:[A-Za-z0-9](?:[A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,24}$"
     );
 
     public record PasswordHash(String hashBase64, String saltBase64, int iterations) {
@@ -43,7 +44,10 @@ public final class BoMaHoaMatKhau {
 
     public static boolean isValidEmail(String email) {
         String normalized = normalizeEmail(email);
-        return !normalized.isEmpty() && normalized.length() <= 150 && EMAIL_PATTERN.matcher(normalized).matches();
+        return !normalized.isEmpty()
+                && normalized.length() <= 150
+                && !normalized.contains("..")
+                && EMAIL_PATTERN.matcher(normalized).matches();
     }
 
     public static PasswordHash hashPassword(char[] password) {
@@ -69,7 +73,8 @@ public final class BoMaHoaMatKhau {
     }
 
     public static boolean verifyPassword(char[] password, String expectedHashBase64, String saltBase64, int iterations) {
-        if (password == null || expectedHashBase64 == null || saltBase64 == null || iterations <= 0) {
+        if (password == null || expectedHashBase64 == null || saltBase64 == null
+                || iterations <= 0 || iterations > MAX_ALLOWED_ITERATIONS) {
             return false;
         }
         byte[] expected = null;

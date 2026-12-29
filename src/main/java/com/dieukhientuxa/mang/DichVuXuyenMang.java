@@ -37,7 +37,7 @@ public final class DichVuXuyenMang {
         void onTunnelStopped();
     }
 
-    private final AtomicBoolean active = new AtomicBoolean(false);
+    private volatile AtomicBoolean activeRunFlag = new AtomicBoolean(false);
     private volatile Process sshProcess;
     private volatile String currentDomain = "";
     private volatile String currentHttpsUrl = "";
@@ -47,7 +47,7 @@ public final class DichVuXuyenMang {
     }
 
     public boolean isActive() {
-        return active.get() && sshProcess != null && sshProcess.isAlive();
+        return activeRunFlag.get() && sshProcess != null && sshProcess.isAlive();
     }
 
     public String getCurrentDomain() {
@@ -60,18 +60,19 @@ public final class DichVuXuyenMang {
 
     public synchronized void startAsync(int localPort, TunnelObserver observer) {
         stop();
-        active.set(true);
+        AtomicBoolean runFlag = new AtomicBoolean(true);
+        this.activeRunFlag = runFlag;
         if (observer != null) {
             observer.onTunnelStarting();
         }
 
-        Thread launcher = new Thread(() -> runTunnelWithFallback(localPort, observer), "DieuKhienTuXa-InternetTunnel");
+        Thread launcher = new Thread(() -> runTunnelWithFallback(localPort, runFlag, observer), "DieuKhienTuXa-InternetTunnel");
         launcher.setDaemon(true);
         launcher.start();
     }
 
     public synchronized void stop() {
-        active.set(false);
+        activeRunFlag.set(false);
         currentDomain = "";
         currentHttpsUrl = "";
         Process proc = this.sshProcess;
@@ -81,44 +82,48 @@ public final class DichVuXuyenMang {
         }
     }
 
-    private void runTunnelWithFallback(int localPort, TunnelObserver observer) {
+    private void runTunnelWithFallback(int localPort, AtomicBoolean runFlag, TunnelObserver observer) {
         boolean established = false;
 
         // 1. Primary: High-bandwidth Asia-Pacific tunnel over port 443 (a.pinggy.io)
         Path sshKey = ensureLocalTunnelKey();
-        if (sshKey != null && active.get()) {
-            established = runSingleProvider(localPort, "a.pinggy.io", 443, "-R0:127.0.0.1:" + localPort, sshKey, observer);
+        if (sshKey != null && runFlag.get()) {
+            established = runSingleProvider(localPort, "a.pinggy.io", 443, "-R0:127.0.0.1:" + localPort, sshKey, runFlag, observer);
         }
 
         // 2. Fallback 1: serveo.net
-        if (!established && active.get()) {
-            established = runSingleProvider(localPort, "serveo.net", 22, "80:127.0.0.1:" + localPort, null, observer);
+        if (!established && runFlag.get()) {
+            established = runSingleProvider(localPort, "serveo.net", 22, "80:127.0.0.1:" + localPort, null, runFlag, observer);
         }
 
         // 3. Fallback 2: localhost.run
-        if (!established && active.get()) {
-            established = runSingleProvider(localPort, "nokey@localhost.run", 22, "80:127.0.0.1:" + localPort, null, observer);
+        if (!established && runFlag.get()) {
+            established = runSingleProvider(localPort, "nokey@localhost.run", 22, "80:127.0.0.1:" + localPort, null, runFlag, observer);
         }
 
-        if (!active.get()) {
-            if (observer != null) {
+        if (!runFlag.get()) {
+            // Only notify onTunnelStopped if this run was explicitly stopped (not superseded by a newer startAsync)
+            if (observer != null && this.activeRunFlag == runFlag) {
                 observer.onTunnelStopped();
             }
             return;
         }
 
-        if (active.getAndSet(false)) {
-            this.currentDomain = "";
-            this.currentHttpsUrl = "";
-            if (observer != null) {
-                observer.onTunnelError(established
-                        ? "Kênh xuyên mạng đã ngắt kết nối (kiểm tra mạng Internet)"
-                        : "Không thể mở kênh xuyên mạng (vui lòng kiểm tra kết nối Internet)");
+        if (runFlag.getAndSet(false)) {
+            if (this.activeRunFlag == runFlag) {
+                this.currentDomain = "";
+                this.currentHttpsUrl = "";
+                if (observer != null) {
+                    observer.onTunnelError(established
+                            ? "Kênh xuyên mạng đã ngắt kết nối (kiểm tra mạng Internet)"
+                            : "Không thể mở kênh xuyên mạng (vui lòng kiểm tra kết nối Internet)");
+                }
             }
         }
     }
 
     private static Path ensureLocalTunnelKey() {
+        Process gen = null;
         try {
             Path dir = Path.of(System.getProperty("user.home", "."), ".dieukhientuxa");
             Files.createDirectories(dir);
@@ -126,14 +131,19 @@ public final class DichVuXuyenMang {
             if (Files.isRegularFile(keyFile)) {
                 return keyFile;
             }
-            Process gen = new ProcessBuilder(
+            gen = new ProcessBuilder(
                     "ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyFile.toAbsolutePath().toString(), "-q"
             ).redirectErrorStream(true).start();
-            gen.waitFor(6, TimeUnit.SECONDS);
+            if (!gen.waitFor(6, TimeUnit.SECONDS)) {
+                gen.destroyForcibly();
+            }
             if (Files.isRegularFile(keyFile)) {
                 return keyFile;
             }
         } catch (Exception ignored) {
+            if (gen != null) {
+                gen.destroyForcibly();
+            }
         }
         return null;
     }
@@ -144,8 +154,9 @@ public final class DichVuXuyenMang {
             int sshPort,
             String forwardSpec,
             Path identityKey,
+            AtomicBoolean runFlag,
             TunnelObserver observer) {
-        String nullKnownHosts = System.getProperty("os.name", "").toLowerCase().contains("win")
+        String nullKnownHosts = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")
                 ? "NUL"
                 : "/dev/null";
 
@@ -157,9 +168,9 @@ public final class DichVuXuyenMang {
         if (identityKey != null) {
             cmd.add("-i");
             cmd.add(identityKey.toAbsolutePath().toString());
-            cmd.add("-o");
-            cmd.add("BatchMode=yes");
         }
+        cmd.add("-o");
+        cmd.add("BatchMode=yes");
         cmd.add("-o");
         cmd.add("StrictHostKeyChecking=no");
         cmd.add("-o");
@@ -188,26 +199,49 @@ public final class DichVuXuyenMang {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
 
-        boolean gotDomain = false;
+        AtomicBoolean gotDomain = new AtomicBoolean(false);
+        Process proc = null;
+        Thread watchdog = null;
         try {
-            Process proc = pb.start();
-            this.sshProcess = proc;
+            if (!runFlag.get()) {
+                return false;
+            }
+            proc = pb.start();
+            synchronized (this) {
+                if (!runFlag.get()) {
+                    proc.destroyForcibly();
+                    return false;
+                }
+                this.sshProcess = proc;
+            }
+
+            final Process activeProc = proc;
+            watchdog = new Thread(() -> {
+                try {
+                    Thread.sleep(15_000L);
+                    if (!gotDomain.get() && activeProc.isAlive()) {
+                        activeProc.destroyForcibly();
+                    }
+                } catch (InterruptedException ignoredInt) {
+                }
+            }, "DieuKhienTuXa-Tunnel-Watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
 
             try (InputStream in = proc.getInputStream();
                  BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
                 String rawLine;
-                while (active.get() && (rawLine = reader.readLine()) != null) {
+                while (runFlag.get() && (rawLine = reader.readLine()) != null) {
                     String cleanLine = ANSI_ESCAPE.matcher(rawLine).replaceAll("");
                     Matcher m = PUBLIC_URL_PATTERN.matcher(cleanLine);
                     if (m.find()) {
                         String domain = m.group(1);
                         String url = "https://" + domain;
                         // Keep the first announced HTTPS domain for this tunnel session so QR does not flicker
-                        if (!gotDomain) {
-                            gotDomain = true;
+                        if (gotDomain.compareAndSet(false, true)) {
                             this.currentDomain = domain;
                             this.currentHttpsUrl = url;
-                            if (observer != null) {
+                            if (observer != null && runFlag.get()) {
                                 observer.onTunnelActive(domain, url);
                             }
                         }
@@ -215,7 +249,19 @@ public final class DichVuXuyenMang {
                 }
             }
         } catch (IOException ignored) {
+        } finally {
+            if (watchdog != null) {
+                watchdog.interrupt();
+            }
+            if (proc != null) {
+                proc.destroyForcibly();
+                synchronized (this) {
+                    if (this.sshProcess == proc) {
+                        this.sshProcess = null;
+                    }
+                }
+            }
         }
-        return gotDomain;
+        return gotDomain.get();
     }
 }

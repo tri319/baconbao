@@ -23,6 +23,8 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Thread-safe wrapper around {@link Robot} on the Host machine.
@@ -43,9 +45,13 @@ public final class BoDieuKhienChuotPhim {
     private final ExecutorService worker;
     private final Set<Integer> heldKeys = new HashSet<>();
     private final Set<Integer> heldMouseMasks = new HashSet<>();
+    private final AtomicReference<int[]> pendingMouseMove = new AtomicReference<>();
+    private final AtomicBoolean mouseMoveScheduled = new AtomicBoolean(false);
 
     private volatile CheDoQuyen permissionMode = CheDoQuyen.FULL_CONTROL;
     private volatile int selectedMonitorIndex = 0;
+    private volatile List<MonitorDescriptor> cachedMonitors = List.of();
+    private volatile long cachedMonitorsAtMs = 0L;
 
     public BoDieuKhienChuotPhim() throws AWTException {
         this.robot = new Robot();
@@ -77,6 +83,11 @@ public final class BoDieuKhienChuotPhim {
     }
 
     public List<MonitorDescriptor> listMonitors() {
+        long now = System.currentTimeMillis();
+        List<MonitorDescriptor> cached = this.cachedMonitors;
+        if (!cached.isEmpty() && (now - cachedMonitorsAtMs) < 1200L) {
+            return cached;
+        }
         List<MonitorDescriptor> result = new ArrayList<>();
         try {
             GraphicsDevice[] devices = GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices();
@@ -100,7 +111,10 @@ public final class BoDieuKhienChuotPhim {
             result.add(new MonitorDescriptor(0, "Màn hình 1 (" + d.width + "x" + d.height + ")",
                     new Rectangle(0, 0, Math.max(64, d.width), Math.max(64, d.height))));
         }
-        return result;
+        List<MonitorDescriptor> snapshot = List.copyOf(result);
+        this.cachedMonitors = snapshot;
+        this.cachedMonitorsAtMs = now;
+        return snapshot;
     }
 
     public int getPhysicalMonitorCount() {
@@ -117,6 +131,7 @@ public final class BoDieuKhienChuotPhim {
     }
 
     public MonitorDescriptor selectMonitor(int requestedIndex) {
+        this.cachedMonitorsAtMs = 0L;
         List<MonitorDescriptor> monitors = listMonitors();
         for (MonitorDescriptor m : monitors) {
             if (m.index() == requestedIndex) {
@@ -130,6 +145,7 @@ public final class BoDieuKhienChuotPhim {
     }
 
     public MonitorDescriptor cycleNextMonitor() {
+        this.cachedMonitorsAtMs = 0L;
         List<MonitorDescriptor> monitors = listMonitors();
         int curPos = 0;
         for (int i = 0; i < monitors.size(); i++) {
@@ -163,15 +179,17 @@ public final class BoDieuKhienChuotPhim {
         if (!permissionMode.canControlInput()) {
             return;
         }
-        enqueue(() -> {
-            if (!permissionMode.canControlInput()) {
-                return;
-            }
-            Rectangle b = getCaptureBounds();
-            int x = b.x + AnhXaToaDo.fromNormalized(normX, b.width);
-            int y = b.y + AnhXaToaDo.fromNormalized(normY, b.height);
-            robot.mouseMove(x, y);
-        });
+        pendingMouseMove.set(new int[]{normX, normY});
+        if (mouseMoveScheduled.compareAndSet(false, true)) {
+            enqueue(() -> {
+                mouseMoveScheduled.set(false);
+                int[] coords = pendingMouseMove.getAndSet(null);
+                if (coords != null && permissionMode.canControlInput()) {
+                    Point p = mapNormalizedToLogicalPoint(coords[0], coords[1]);
+                    robot.mouseMove(p.x, p.y);
+                }
+            });
+        }
     }
 
     public void mouseButton(byte button, boolean pressed, int normX, int normY) {
@@ -187,10 +205,12 @@ public final class BoDieuKhienChuotPhim {
                 return;
             }
             try {
-                Rectangle b = getCaptureBounds();
-                int x = b.x + AnhXaToaDo.fromNormalized(normX, b.width);
-                int y = b.y + AnhXaToaDo.fromNormalized(normY, b.height);
-                robot.mouseMove(x, y);
+                // Hủy tọa độ rê chuột cũ trước khi bấm tại đúng vị trí normX/normY mới nhất
+                pendingMouseMove.set(null);
+                if (normX >= 0 && normY >= 0) {
+                    Point p = mapNormalizedToLogicalPoint(normX, normY);
+                    robot.mouseMove(p.x, p.y);
+                }
                 if (pressed) {
                     robot.mousePress(mask);
                     heldMouseMasks.add(mask);
@@ -216,7 +236,7 @@ public final class BoDieuKhienChuotPhim {
     }
 
     public void keyEvent(int keyCode, boolean pressed) {
-        if (!permissionMode.canControlInput()) {
+        if (!permissionMode.canControlInput() || keyCode == KeyEvent.VK_UNDEFINED) {
             return;
         }
         enqueue(() -> {
@@ -253,6 +273,15 @@ public final class BoDieuKhienChuotPhim {
                             pressChord(KeyEvent.VK_CONTROL, KeyEvent.VK_SHIFT, KeyEvent.VK_ESCAPE);
                     case KhungGoiTcp.SHORTCUT_COPY -> pressChord(KeyEvent.VK_CONTROL, KeyEvent.VK_C);
                     case KhungGoiTcp.SHORTCUT_PASTE -> pressChord(KeyEvent.VK_CONTROL, KeyEvent.VK_V);
+                    case KhungGoiTcp.SHORTCUT_LOCK_WORKSTATION -> {
+                        releaseHeldModifiers();
+                        if (!com.dieukhientuxa.tienich.BaoVeChupCuaSo.lockWorkstation()) {
+                            try {
+                                new ProcessBuilder("rundll32.exe", "user32.dll,LockWorkStation").start();
+                            } catch (Exception ignoredLock) {
+                            }
+                        }
+                    }
                     default -> {
                     }
                 }
@@ -291,16 +320,17 @@ public final class BoDieuKhienChuotPhim {
                 return;
             }
             if (normX >= 0 && normY >= 0) {
-                Rectangle b = getCaptureBounds();
-                int x = b.x + AnhXaToaDo.fromNormalized(normX, b.width);
-                int y = b.y + AnhXaToaDo.fromNormalized(normY, b.height);
-                robot.mouseMove(x, y);
+                Point p = mapNormalizedToLogicalPoint(normX, normY);
+                robot.mouseMove(p.x, p.y);
             }
             int taps = doubleClick ? 2 : 1;
             for (int i = 0; i < taps; i++) {
                 robot.mousePress(mask);
-                robot.delay(18);
-                robot.mouseRelease(mask);
+                try {
+                    robot.delay(18);
+                } finally {
+                    robot.mouseRelease(mask);
+                }
                 if (i + 1 < taps) {
                     robot.delay(45);
                 }
@@ -309,7 +339,7 @@ public final class BoDieuKhienChuotPhim {
     }
 
     public void tapKey(int keyCode) {
-        if (!permissionMode.canControlInput()) {
+        if (!permissionMode.canControlInput() || keyCode == KeyEvent.VK_UNDEFINED) {
             return;
         }
         enqueue(() -> {
@@ -318,8 +348,11 @@ public final class BoDieuKhienChuotPhim {
             }
             try {
                 robot.keyPress(keyCode);
-                robot.delay(15);
-                robot.keyRelease(keyCode);
+                try {
+                    robot.delay(15);
+                } finally {
+                    robot.keyRelease(keyCode);
+                }
             } catch (IllegalArgumentException ignored) {
             }
         });
@@ -333,6 +366,9 @@ public final class BoDieuKhienChuotPhim {
             if (!permissionMode.canControlInput()) {
                 return;
             }
+            if (com.dieukhientuxa.tienich.BaoVeChupCuaSo.sendUnicodeText(text)) {
+                return;
+            }
             try {
                 Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
                 robot.delay(20);
@@ -342,13 +378,101 @@ public final class BoDieuKhienChuotPhim {
         });
     }
 
-    private void pressChord(int... keys) {
-        for (int k : keys) {
-            robot.keyPress(k);
+    public void typeUnicodeText(String text) {
+        pasteUnicodeText(text);
+    }
+
+    private Point mapNormalizedToLogicalPoint(int normX, int normY) {
+        if (this.selectedMonitorIndex == ALL_MONITORS_INDEX) {
+            try {
+                GraphicsDevice[] devices = GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices();
+                if (devices != null && devices.length > 1) {
+                    int minX = Integer.MAX_VALUE;
+                    int minY = Integer.MAX_VALUE;
+                    int maxX = Integer.MIN_VALUE;
+                    int maxY = Integer.MIN_VALUE;
+                    Rectangle[] logRects = new Rectangle[devices.length];
+                    Rectangle[] physRects = new Rectangle[devices.length];
+                    double[] sx = new double[devices.length];
+                    double[] sy = new double[devices.length];
+                    for (int i = 0; i < devices.length; i++) {
+                        var gc = devices[i].getDefaultConfiguration();
+                        Rectangle lb = gc.getBounds();
+                        var tx = gc.getDefaultTransform();
+                        sx[i] = Math.max(0.5, tx.getScaleX());
+                        sy[i] = Math.max(0.5, tx.getScaleY());
+                        int pw = Math.max(1, (int) Math.round(lb.width * sx[i]));
+                        int ph = Math.max(1, (int) Math.round(lb.height * sy[i]));
+                        logRects[i] = lb;
+                        physRects[i] = new Rectangle(lb.x, lb.y, pw, ph);
+                        minX = Math.min(minX, lb.x);
+                        minY = Math.min(minY, lb.y);
+                        maxX = Math.max(maxX, lb.x + pw);
+                        maxY = Math.max(maxY, lb.y + ph);
+                    }
+                    int physX = minX + AnhXaToaDo.fromNormalized(normX, Math.max(1, maxX - minX));
+                    int physY = minY + AnhXaToaDo.fromNormalized(normY, Math.max(1, maxY - minY));
+                    int bestIdx = 0;
+                    long bestDistSq = Long.MAX_VALUE;
+                    for (int i = 0; i < devices.length; i++) {
+                        Rectangle pr = physRects[i];
+                        if (pr.contains(physX, physY)) {
+                            bestIdx = i;
+                            break;
+                        }
+                        int cx = Math.max(pr.x, Math.min(pr.x + pr.width - 1, physX));
+                        int cy = Math.max(pr.y, Math.min(pr.y + pr.height - 1, physY));
+                        long dx = (long) physX - cx;
+                        long dy = (long) physY - cy;
+                        long d2 = dx * dx + dy * dy;
+                        if (d2 < bestDistSq) {
+                            bestDistSq = d2;
+                            bestIdx = i;
+                        }
+                    }
+                    Rectangle lb = logRects[bestIdx];
+                    int lx = lb.x + (int) Math.round((physX - lb.x) / sx[bestIdx]);
+                    int ly = lb.y + (int) Math.round((physY - lb.y) / sy[bestIdx]);
+                    lx = Math.max(lb.x, Math.min(lb.x + lb.width - 1, lx));
+                    ly = Math.max(lb.y, Math.min(lb.y + lb.height - 1, ly));
+                    return new Point(lx, ly);
+                }
+            } catch (Exception ignored) {
+            }
         }
-        robot.delay(25);
-        for (int i = keys.length - 1; i >= 0; i--) {
-            robot.keyRelease(keys[i]);
+        Rectangle b = getCaptureBounds();
+        int x = b.x + AnhXaToaDo.fromNormalized(normX, b.width);
+        int y = b.y + AnhXaToaDo.fromNormalized(normY, b.height);
+        return new Point(x, y);
+    }
+
+    private void releaseHeldModifiers() {
+        for (int mod : new int[]{KeyEvent.VK_CONTROL, KeyEvent.VK_ALT, KeyEvent.VK_SHIFT, KeyEvent.VK_WINDOWS}) {
+            if (heldKeys.remove(mod)) {
+                try {
+                    robot.keyRelease(mod);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void pressChord(int... keys) {
+        releaseHeldModifiers();
+        int pressedCount = 0;
+        try {
+            for (int k : keys) {
+                robot.keyPress(k);
+                pressedCount++;
+            }
+            robot.delay(25);
+        } finally {
+            for (int i = pressedCount - 1; i >= 0; i--) {
+                try {
+                    robot.keyRelease(keys[i]);
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
@@ -387,7 +511,10 @@ public final class BoDieuKhienChuotPhim {
 
     private void enqueue(Runnable action) {
         if (!worker.isShutdown()) {
-            worker.execute(action);
+            try {
+                worker.execute(action);
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            }
         }
     }
 

@@ -14,12 +14,27 @@ SET XACT_ABORT ON;
 BEGIN TRY
     BEGIN TRANSACTION;
 
-    -- 1. Chuyển dữ liệu PermissionModes -> CheDoPhanQuyen (nếu bảng cũ tồn tại)
-    IF OBJECT_ID(N'dbo.PermissionModes', N'U') IS NOT NULL
+    -- 1. Đảm bảo bảng danh mục CheDoPhanQuyen có đủ 2 chế độ chuẩn tiếng Việt (MERGE an toàn)
+    IF OBJECT_ID(N'dbo.CheDoPhanQuyen', N'U') IS NOT NULL
     BEGIN
-        -- Đảm bảo 2 mã chế độ được chuẩn hóa khóa tiếng Việt
-        UPDATE dbo.CheDoPhanQuyen SET KhoaCheDo = 'TOAN_QUYEN', TenCheDo = N'Toàn quyền điều khiển', ChoPhepDieuKhien = 1 WHERE MaCheDo = 1;
-        UPDATE dbo.CheDoPhanQuyen SET KhoaCheDo = 'CHI_XEM',    TenCheDo = N'Chỉ xem màn hình',      ChoPhepDieuKhien = 0 WHERE MaCheDo = 2;
+        MERGE dbo.CheDoPhanQuyen AS dich
+        USING (VALUES
+            (CAST(1 AS TINYINT), 'TOAN_QUYEN', N'Toàn quyền điều khiển', CAST(1 AS BIT)),
+            (CAST(2 AS TINYINT), 'CHI_XEM',    N'Chỉ xem màn hình',      CAST(0 AS BIT))
+        ) AS nguon (MaCheDo, KhoaCheDo, TenCheDo, ChoPhepDieuKhien)
+        ON dich.MaCheDo = nguon.MaCheDo
+        WHEN MATCHED THEN
+            UPDATE SET KhoaCheDo = nguon.KhoaCheDo, TenCheDo = nguon.TenCheDo, ChoPhepDieuKhien = nguon.ChoPhepDieuKhien
+        WHEN NOT MATCHED THEN
+            INSERT (MaCheDo, KhoaCheDo, TenCheDo, ChoPhepDieuKhien)
+            VALUES (nguon.MaCheDo, nguon.KhoaCheDo, nguon.TenCheDo, nguon.ChoPhepDieuKhien);
+    END
+
+    -- Bảo vệ chống mất dữ liệu: không tự động xóa bảng cũ nếu bảng mới đã có dữ liệu trước đó
+    IF (OBJECT_ID(N'dbo.Devices', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.ThietBi))
+       OR (OBJECT_ID(N'dbo.RemoteSessions', N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.PhienDieuKhien))
+    BEGIN
+        THROW 50002, N'Các bảng tiếng Việt mới đã chứa dữ liệu trong khi bảng tiếng Anh cũ vẫn tồn tại. Hủy chuyển đổi tự động để tránh mất dữ liệu.', 1;
     END
 
     -- 2. Chuyển dữ liệu Devices -> ThietBi
@@ -155,6 +170,11 @@ BEGIN TRY
     PRINT N'Chuyển đổi cơ sở dữ liệu DieuKhienTuXaDB sang tiếng Việt (3NF) thành công!';
 END TRY
 BEGIN CATCH
+    IF OBJECT_ID(N'dbo.ThietBi', N'U') IS NOT NULL SET IDENTITY_INSERT dbo.ThietBi OFF;
+    IF OBJECT_ID(N'dbo.PhienDieuKhien', N'U') IS NOT NULL SET IDENTITY_INSERT dbo.PhienDieuKhien OFF;
+    IF OBJECT_ID(N'dbo.TinNhanPhien', N'U') IS NOT NULL SET IDENTITY_INSERT dbo.TinNhanPhien OFF;
+    IF OBJECT_ID(N'dbo.LichSuTruyenTep', N'U') IS NOT NULL SET IDENTITY_INSERT dbo.LichSuTruyenTep OFF;
+    IF OBJECT_ID(N'dbo.NhatKyHeThong', N'U') IS NOT NULL SET IDENTITY_INSERT dbo.NhatKyHeThong OFF;
     IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
     THROW;
 END CATCH;

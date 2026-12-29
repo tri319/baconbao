@@ -327,8 +327,6 @@ public final class ChuDeGiaoDien {
     public static class ModernButton extends JButton {
         private ButtonVariant variant;
         private boolean darkTheme = false;
-        private boolean hovered;
-        private boolean pressed;
 
         public ModernButton(String text, Icon icon, ButtonVariant variant) {
             super(text);
@@ -342,38 +340,23 @@ public final class ChuDeGiaoDien {
             setBorderPainted(false);
             setContentAreaFilled(false);
             setOpaque(false);
+            setRolloverEnabled(true);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             setBorder(BorderFactory.createEmptyBorder(9, 14, 9, 14));
             applyForeground();
 
-            addMouseListener(new MouseAdapter() {
+            addFocusListener(new FocusAdapter() {
                 @Override
-                public void mouseEntered(MouseEvent e) {
-                    hovered = true;
+                public void focusGained(FocusEvent e) {
                     repaint();
                 }
 
                 @Override
-                public void mouseExited(MouseEvent e) {
-                    hovered = false;
-                    pressed = false;
-                    repaint();
-                }
-
-                @Override
-                public void mousePressed(MouseEvent e) {
-                    if (isEnabled()) {
-                        pressed = true;
-                        repaint();
-                    }
-                }
-
-                @Override
-                public void mouseReleased(MouseEvent e) {
-                    pressed = false;
+                public void focusLost(FocusEvent e) {
                     repaint();
                 }
             });
+            addChangeListener(e -> repaint());
         }
 
         public void setDarkTheme(boolean darkTheme) {
@@ -427,7 +410,9 @@ public final class ChuDeGiaoDien {
         @Override
         public void setEnabled(boolean b) {
             super.setEnabled(b);
+            setCursor(Cursor.getPredefinedCursor(b ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
             applyForeground();
+            repaint();
         }
 
         @Override
@@ -438,6 +423,8 @@ public final class ChuDeGiaoDien {
                 int w = getWidth();
                 int h = getHeight();
                 int r = 9;
+                boolean hovered = isEnabled() && getModel().isRollover();
+                boolean pressed = isEnabled() && getModel().isPressed() && getModel().isArmed();
 
                 if (darkTheme) {
                     Color bg;
@@ -476,7 +463,6 @@ public final class ChuDeGiaoDien {
                     } else {
                         switch (variant) {
                             case PRIMARY -> {
-                                // Subtle blue button drop shadow + rich cobalt fill
                                 g2.setColor(new Color(37, 99, 235, 36));
                                 g2.fillRoundRect(1, 2, w - 2, h - 2, r, r);
                                 Color topC = pressed ? new Color(29, 78, 216) : (hovered ? new Color(47, 112, 245) : new Color(43, 106, 240));
@@ -485,7 +471,6 @@ public final class ChuDeGiaoDien {
                                 g2.fillRoundRect(0, 0, w - 1, h - 2, r, r);
                             }
                             case ACCENT -> {
-                                // Soft Tinted Blue surface (#EFF6FF) — friendly, cohesive, never harsh!
                                 Color bg = pressed ? new Color(219, 234, 254)
                                         : (hovered ? new Color(228, 240, 255) : ACCENT_SURFACE);
                                 g2.setColor(bg);
@@ -502,7 +487,6 @@ public final class ChuDeGiaoDien {
                                 g2.drawRoundRect(0, 0, w - 1, h - 1, r, r);
                             }
                             default -> {
-                                // Crisp white tactile button with subtle bottom rim
                                 g2.setColor(new Color(15, 23, 42, 10));
                                 g2.fillRoundRect(0, 1, w - 1, h - 1, r, r);
                                 Color bg = pressed ? new Color(226, 232, 240)
@@ -514,6 +498,11 @@ public final class ChuDeGiaoDien {
                             }
                         }
                     }
+                }
+                if (isEnabled() && hasFocus()) {
+                    g2.setColor(darkTheme ? new Color(96, 165, 250, 200) : new Color(37, 99, 235, 170));
+                    g2.setStroke(new BasicStroke(1.8f));
+                    g2.drawRoundRect(1, 1, w - 3, h - 3, r, r);
                 }
             } finally {
                 g2.dispose();
@@ -664,7 +653,7 @@ public final class ChuDeGiaoDien {
             }
             super.paintComponent(g);
 
-            if (getPassword().length == 0 && placeholder != null && !placeholder.isEmpty()) {
+            if (getDocument().getLength() == 0 && placeholder != null && !placeholder.isEmpty()) {
                 Graphics2D gp = (Graphics2D) g.create();
                 try {
                     enableAntialiasing(gp);
@@ -692,9 +681,25 @@ public final class ChuDeGiaoDien {
         combo.setForeground(TEXT_PRIMARY);
         combo.setBackground(Color.WHITE);
         combo.setOpaque(false);
-        combo.setFocusable(false);
-        combo.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        combo.setFocusable(true);
+        combo.setCursor(Cursor.getPredefinedCursor(combo.isEnabled() ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
         combo.setBorder(BorderFactory.createEmptyBorder(5, 12, 5, 6));
+        combo.addPropertyChangeListener("enabled", evt -> {
+            boolean en = Boolean.TRUE.equals(evt.getNewValue());
+            combo.setCursor(Cursor.getPredefinedCursor(en ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+            combo.repaint();
+        });
+        combo.addFocusListener(new FocusAdapter() {
+            @Override
+            public void focusGained(FocusEvent e) {
+                combo.repaint();
+            }
+
+            @Override
+            public void focusLost(FocusEvent e) {
+                combo.repaint();
+            }
+        });
 
         combo.setRenderer(new DefaultListCellRenderer() {
             @Override
@@ -726,7 +731,7 @@ public final class ChuDeGiaoDien {
                             enableAntialiasing(g2);
                             int cx = getWidth() / 2;
                             int cy = getHeight() / 2;
-                            g2.setColor(TEXT_SECONDARY);
+                            g2.setColor(combo.isEnabled() ? TEXT_SECONDARY : TEXT_MUTED);
                             g2.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
                             Path2D chevron = new Path2D.Float();
                             chevron.moveTo(cx - 4f, cy - 1.5f);
@@ -770,23 +775,49 @@ public final class ChuDeGiaoDien {
                     enableAntialiasing(g2);
                     int w = c.getWidth();
                     int h = c.getHeight();
-                    g2.setColor(Color.WHITE);
+                    boolean enabled = comboBox.isEnabled();
+                    boolean focused = enabled && (comboBox.hasFocus()
+                            || (comboBox.isEditable() && comboBox.getEditor() != null
+                            && comboBox.getEditor().getEditorComponent() != null
+                            && comboBox.getEditor().getEditorComponent().hasFocus()));
+                    g2.setColor(enabled ? Color.WHITE : BG_ELEVATED);
                     g2.fillRoundRect(1, 1, w - 3, h - 3, 9, 9);
-                    boolean open = isPopupVisible(comboBox);
-                    g2.setColor(open ? ACCENT : BORDER_HAIRLINE);
+                    boolean open = enabled && isPopupVisible(comboBox);
+                    g2.setColor((open || focused) ? ACCENT : (enabled ? BORDER_HAIRLINE : BORDER_SUBTLE));
+                    g2.setStroke(new BasicStroke((open || focused) ? 1.5f : 1f));
                     g2.drawRoundRect(1, 1, w - 3, h - 3, 9, 9);
                 } finally {
                     g2.dispose();
                 }
                 hasFocus = comboBox.hasFocus();
-                Rectangle r = rectangleForCurrentValue();
-                paintCurrentValue(g, r, false);
+                if (!comboBox.isEditable()) {
+                    Rectangle r = rectangleForCurrentValue();
+                    paintCurrentValue(g, r, false);
+                }
             }
 
             @Override
             public void paintCurrentValueBackground(Graphics g, Rectangle bounds, boolean hasFocus) {
             }
         });
+
+        if (combo.getEditor() != null && combo.getEditor().getEditorComponent() instanceof JTextField ed) {
+            ed.setFont(effectiveFont);
+            ed.setForeground(TEXT_PRIMARY);
+            ed.setOpaque(false);
+            ed.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+            ed.addFocusListener(new FocusAdapter() {
+                @Override
+                public void focusGained(FocusEvent e) {
+                    combo.repaint();
+                }
+
+                @Override
+                public void focusLost(FocusEvent e) {
+                    combo.repaint();
+                }
+            });
+        }
     }
 
     /**
@@ -852,6 +883,10 @@ public final class ChuDeGiaoDien {
      * Styles a JTable with spacious 40px rows, soft slate header, and tinted selection row.
      */
     public static void styleTable(JTable table) {
+        styleTable(table, new int[0]);
+    }
+
+    public static void styleTable(JTable table, int... monoColumns) {
         table.setRowHeight(40);
         table.setShowVerticalLines(false);
         table.setIntercellSpacing(new Dimension(0, 1));
@@ -881,13 +916,20 @@ public final class ChuDeGiaoDien {
             }
         });
 
+        final int[] monoCols = (monoColumns == null) ? new int[0] : monoColumns.clone();
         table.setDefaultRenderer(Object.class, new DefaultTableCellRenderer() {
             @Override
             public Component getTableCellRendererComponent(
                     JTable tbl, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
                 JLabel lbl = (JLabel) super.getTableCellRendererComponent(tbl, value, isSelected, hasFocus, row, column);
                 lbl.setOpaque(true);
-                boolean monoCol = (column == 1 || column == 4);
+                boolean monoCol = false;
+                for (int mc : monoCols) {
+                    if (mc == column) {
+                        monoCol = true;
+                        break;
+                    }
+                }
                 lbl.setFont(monoCol ? FONT_MONO : FONT_BODY);
                 lbl.setBackground(isSelected ? ACCENT_SURFACE : Color.WHITE);
                 lbl.setForeground(isSelected ? ACCENT_TEXT : (monoCol ? TEXT_SECONDARY : TEXT_PRIMARY));
@@ -910,10 +952,10 @@ public final class ChuDeGiaoDien {
             this.dotColor = dotColor;
             this.label = new JLabel(text);
             this.label.setFont(FONT_SMALL);
-            this.label.setForeground(TEXT_PRIMARY);
             setBorder(BorderFactory.createEmptyBorder(5, 23, 5, 12));
             setLayout(new java.awt.BorderLayout());
             add(label, java.awt.BorderLayout.CENTER);
+            applyLabelColor();
         }
 
         public void setDarkTheme(boolean dark) {
@@ -932,11 +974,13 @@ public final class ChuDeGiaoDien {
 
         private void applyLabelColor() {
             if (darkTheme) {
-                label.setForeground(SIDEBAR_TEXT);
+                label.setForeground(STUDIO_TEXT_PRIMARY);
             } else if (dotColor.equals(STATUS_LIVE)) {
                 label.setForeground(new Color(6, 95, 70));
             } else if (dotColor.equals(STATUS_STANDBY)) {
                 label.setForeground(new Color(146, 64, 14));
+            } else if (dotColor.equals(STATUS_DANGER)) {
+                label.setForeground(new Color(185, 28, 28));
             } else {
                 label.setForeground(TEXT_SECONDARY);
             }
@@ -961,6 +1005,9 @@ public final class ChuDeGiaoDien {
                 } else if (dotColor.equals(STATUS_STANDBY)) {
                     bg = new Color(255, 251, 235);
                     border = new Color(253, 230, 138);
+                } else if (dotColor.equals(STATUS_DANGER)) {
+                    bg = DANGER_SURFACE;
+                    border = new Color(252, 165, 165);
                 } else {
                     bg = BG_ELEVATED;
                     border = BORDER_SUBTLE;

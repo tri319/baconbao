@@ -2,7 +2,6 @@ package com.dieukhientuxa.giaodien;
 
 import com.dieukhientuxa.baomat.LuuPhienDangNhap;
 import com.dieukhientuxa.baomat.LuuPhienDangNhap.SavedSession;
-import com.dieukhientuxa.csdl.CauHinhCsdl;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql.AccountInfo;
 import com.dieukhientuxa.csdl.QuanLyCsdlSql.ActionResult;
@@ -14,8 +13,8 @@ import com.dieukhientuxa.giaodien.ChuDeGiaoDien.IconBadge;
 import com.dieukhientuxa.giaodien.ChuDeGiaoDien.ModernButton;
 import com.dieukhientuxa.giaodien.ChuDeGiaoDien.ModernPasswordField;
 import com.dieukhientuxa.giaodien.ChuDeGiaoDien.ModernTextField;
-import com.dieukhientuxa.giaodien.ChuDeGiaoDien.StatusBadge;
 import com.dieukhientuxa.giaodien.ChuDeGiaoDien.SurfaceCard;
+import com.dieukhientuxa.maykhach.PhienMayKhach;
 import com.dieukhientuxa.tienich.KhoNhatKyHeThong;
 import com.dieukhientuxa.tienich.TienIchMang;
 import java.awt.BorderLayout;
@@ -90,10 +89,6 @@ public final class BangDangNhapDanhBa extends JPanel {
     private final CardLayout cardLayout = new CardLayout();
     private final JPanel cardsContainer = new JPanel(cardLayout);
 
-    private final StatusBadge dbStatusBadge = new StatusBadge("Đang kiểm tra SQL...", ChuDeGiaoDien.STATUS_STANDBY);
-    private final ModernButton dbConfigBtn = new ModernButton(
-            "Cấu hình SQL", BieuTuongVector.of(BieuTuongVector.Kind.DATABASE), ButtonVariant.SECONDARY);
-
     // State
     private volatile AccountInfo currentAccount;
     private volatile String currentSessionToken;
@@ -109,7 +104,7 @@ public final class BangDangNhapDanhBa extends JPanel {
     private final JCheckBox keepSignedInCheck = new JCheckBox("Giữ cho tôi đăng nhập", true);
     private final ModernButton loginSubmitBtn = new ModernButton(
             "Đăng nhập", BieuTuongVector.of(BieuTuongVector.Kind.LOCK), ButtonVariant.PRIMARY);
-    private final JLabel loginMessageLabel = createFeedbackLabel();
+    private final JTextArea loginMessageLabel = createFeedbackArea();
     private boolean loginPwdVisible = false;
 
     // Register controls
@@ -120,7 +115,7 @@ public final class BangDangNhapDanhBa extends JPanel {
     private final JCheckBox regKeepSignedInCheck = new JCheckBox("Giữ cho tôi đăng nhập sau khi tạo tài khoản", true);
     private final ModernButton regSubmitBtn = new ModernButton(
             "Tạo tài khoản", BieuTuongVector.of(BieuTuongVector.Kind.USER), ButtonVariant.PRIMARY);
-    private final JLabel regMessageLabel = createFeedbackLabel();
+    private final JTextArea regMessageLabel = createFeedbackArea();
 
     // Forgot password controls
     private final ModernTextField forgotEmailField = new ModernTextField("", "Nhập email đã đăng ký", 22, ChuDeGiaoDien.FONT_BODY);
@@ -131,7 +126,7 @@ public final class BangDangNhapDanhBa extends JPanel {
     private final ModernPasswordField resetConfirmPwdField = new ModernPasswordField("Nhập lại mật khẩu mới", 22);
     private final ModernButton resetSubmitBtn = new ModernButton(
             "Đặt lại mật khẩu", BieuTuongVector.of(BieuTuongVector.Kind.LOCK), ButtonVariant.PRIMARY);
-    private final JLabel forgotNoticeLabel = createFeedbackLabel();
+    private final JTextArea forgotNoticeLabel = createFeedbackArea();
 
     // Online Contacts controls
     private final JLabel userGreetingLabel = new JLabel("Xin chào");
@@ -161,7 +156,6 @@ public final class BangDangNhapDanhBa extends JPanel {
         setOpaque(false);
 
         buildUi();
-        refreshDbStatusUi();
     }
 
     private void buildUi() {
@@ -176,7 +170,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         h1.setFont(ChuDeGiaoDien.FONT_TITLE);
         h1.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
         h1.setAlignmentX(LEFT_ALIGNMENT);
-        JLabel sub = new JLabel("Đăng nhập tài khoản để lưu danh sách máy tính và kết nối nhanh từ SQL Server");
+        JLabel sub = new JLabel("Đăng nhập tài khoản để lưu danh sách máy tính và đồng bộ lịch sử kết nối");
         sub.setFont(ChuDeGiaoDien.FONT_BODY);
         sub.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
         sub.setAlignmentX(LEFT_ALIGNMENT);
@@ -185,23 +179,27 @@ public final class BangDangNhapDanhBa extends JPanel {
         titles.add(sub);
         header.add(titles, BorderLayout.CENTER);
 
-        JPanel headerRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        headerRight.setOpaque(false);
-        headerRight.add(dbStatusBadge);
-        dbConfigBtn.addActionListener(e -> showSqlConfigDialog());
-        headerRight.add(dbConfigBtn);
-        header.add(headerRight, BorderLayout.EAST);
-
         add(header, BorderLayout.NORTH);
 
         cardsContainer.setOpaque(false);
-        cardsContainer.add(buildLoginCard(), CARD_LOGIN);
-        cardsContainer.add(buildRegisterCard(), CARD_REGISTER);
-        cardsContainer.add(buildForgotPasswordCard(), CARD_FORGOT);
+        cardsContainer.add(wrapInBorderlessScroll(buildLoginCard()), CARD_LOGIN);
+        cardsContainer.add(wrapInBorderlessScroll(buildRegisterCard()), CARD_REGISTER);
+        cardsContainer.add(wrapInBorderlessScroll(buildForgotPasswordCard()), CARD_FORGOT);
         cardsContainer.add(buildContactsDashboard(), CARD_CONTACTS);
         add(cardsContainer, BorderLayout.CENTER);
 
         cardLayout.show(cardsContainer, CARD_LOGIN);
+    }
+
+    private static JScrollPane wrapInBorderlessScroll(JPanel panel) {
+        JScrollPane sp = new JScrollPane(panel);
+        sp.setOpaque(false);
+        sp.getViewport().setOpaque(false);
+        sp.setBorder(BorderFactory.createEmptyBorder());
+        sp.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        sp.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
+        sp.getVerticalScrollBar().setUnitIncrement(16);
+        return sp;
     }
 
     private JPanel buildLoginCard() {
@@ -216,7 +214,6 @@ public final class BangDangNhapDanhBa extends JPanel {
         // ===== Cột trái: Form đăng nhập (Email, Mật khẩu, Đăng nhập, Giữ cho tôi đăng nhập, Quên mật khẩu, Đăng ký) =====
         JPanel formCol = new JPanel(new GridBagLayout());
         formCol.setOpaque(false);
-        formCol.setPreferredSize(new Dimension(380, 390));
         GridBagConstraints fc = new GridBagConstraints();
         fc.gridx = 0;
         fc.weightx = 1.0;
@@ -336,7 +333,6 @@ public final class BangDangNhapDanhBa extends JPanel {
         JPanel infoCol = new JPanel();
         infoCol.setOpaque(false);
         infoCol.setLayout(new BoxLayout(infoCol, BoxLayout.Y_AXIS));
-        infoCol.setPreferredSize(new Dimension(410, 360));
 
         JTextArea promoTitle = createWrapTextArea(
                 "Bạn không cần nhớ địa chỉ IP và mật khẩu PIN của máy cần điều khiển",
@@ -372,8 +368,8 @@ public final class BangDangNhapDanhBa extends JPanel {
         infoCol.add(Box.createVerticalStrut(16));
         infoCol.add(createBenefitRow(
                 BieuTuongVector.Kind.SHIELD,
-                "Lưu trữ an toàn trên SQL Server",
-                "Mật khẩu được băm bằng PBKDF2-HMAC-SHA256 kèm muối ngẫu nhiên riêng biệt."
+                "Bảo mật tài khoản an toàn",
+                "Mật khẩu được mã hóa mạnh PBKDF2-HMAC-SHA256 kèm muối ngẫu nhiên riêng biệt."
         ));
         infoCol.add(Box.createVerticalGlue());
 
@@ -400,7 +396,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         wrapper.setOpaque(false);
 
         SurfaceCard card = new SurfaceCard(new GridBagLayout(), 16, 28);
-        card.setPreferredSize(new Dimension(520, 480));
+        card.setMinimumSize(new Dimension(460, 0));
         GridBagConstraints gc = new GridBagConstraints();
         gc.gridx = 0;
         gc.weightx = 1.0;
@@ -410,7 +406,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         JLabel title = new JLabel("Đăng ký tài khoản mới");
         title.setFont(new Font("Segoe UI", Font.BOLD, 18));
         title.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
-        JLabel hint = new JLabel("Tài khoản được lưu an toàn vào bảng TaiKhoanNguoiDung (SQL Server 3NF)");
+        JLabel hint = new JLabel("Tạo tài khoản để lưu danh bạ máy tính và đồng bộ lịch sử hỗ trợ");
         hint.setFont(ChuDeGiaoDien.FONT_SMALL);
         hint.setForeground(ChuDeGiaoDien.TEXT_MUTED);
 
@@ -462,7 +458,10 @@ public final class BangDangNhapDanhBa extends JPanel {
         JPanel btnRow = new JPanel(new GridLayout(1, 2, 12, 0));
         btnRow.setOpaque(false);
         ModernButton backBtn = new ModernButton("Quay lại đăng nhập", null, ButtonVariant.SECONDARY);
-        backBtn.addActionListener(e -> cardLayout.show(cardsContainer, CARD_LOGIN));
+        backBtn.addActionListener(e -> {
+            clearFeedback(loginMessageLabel);
+            cardLayout.show(cardsContainer, CARD_LOGIN);
+        });
         regSubmitBtn.addActionListener(e -> submitRegister());
         btnRow.add(backBtn);
         btnRow.add(regSubmitBtn);
@@ -473,7 +472,9 @@ public final class BangDangNhapDanhBa extends JPanel {
 
         GridBagConstraints wc = new GridBagConstraints();
         wc.anchor = GridBagConstraints.NORTH;
-        wc.insets = new Insets(8, 0, 0, 0);
+        wc.weightx = 1.0;
+        wc.weighty = 1.0;
+        wc.insets = new Insets(8, 0, 12, 0);
         wrapper.add(card, wc);
         return wrapper;
     }
@@ -483,7 +484,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         wrapper.setOpaque(false);
 
         SurfaceCard card = new SurfaceCard(new GridBagLayout(), 16, 28);
-        card.setPreferredSize(new Dimension(540, 470));
+        card.setMinimumSize(new Dimension(480, 0));
         GridBagConstraints gc = new GridBagConstraints();
         gc.gridx = 0;
         gc.weightx = 1.0;
@@ -549,7 +550,10 @@ public final class BangDangNhapDanhBa extends JPanel {
         JPanel btnRow = new JPanel(new GridLayout(1, 2, 12, 0));
         btnRow.setOpaque(false);
         ModernButton backBtn = new ModernButton("Quay lại đăng nhập", null, ButtonVariant.SECONDARY);
-        backBtn.addActionListener(e -> cardLayout.show(cardsContainer, CARD_LOGIN));
+        backBtn.addActionListener(e -> {
+            clearFeedback(loginMessageLabel);
+            cardLayout.show(cardsContainer, CARD_LOGIN);
+        });
         resetSubmitBtn.addActionListener(e -> submitResetPassword());
         btnRow.add(backBtn);
         btnRow.add(resetSubmitBtn);
@@ -560,7 +564,9 @@ public final class BangDangNhapDanhBa extends JPanel {
 
         GridBagConstraints wc = new GridBagConstraints();
         wc.anchor = GridBagConstraints.NORTH;
-        wc.insets = new Insets(8, 0, 0, 0);
+        wc.weightx = 1.0;
+        wc.weighty = 1.0;
+        wc.insets = new Insets(8, 0, 12, 0);
         wrapper.add(card, wc);
         return wrapper;
     }
@@ -651,7 +657,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         toolbar.add(filterRight, BorderLayout.EAST);
         listCard.add(toolbar, BorderLayout.NORTH);
 
-        ChuDeGiaoDien.styleTable(contactsTable);
+        ChuDeGiaoDien.styleTable(contactsTable, 2, 3, 5);
         contactsTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         contactsTable.setDefaultRenderer(Object.class, new javax.swing.table.DefaultTableCellRenderer() {
             @Override
@@ -728,17 +734,23 @@ public final class BangDangNhapDanhBa extends JPanel {
         this.onContactsChanged = onContactsChanged;
     }
 
+    public void setOnSqlReconnected(Runnable onSqlReconnected) {
+        // Kết nối dữ liệu chạy hoàn toàn tự động ở nền
+    }
+
     public List<ContactRow> getCurrentContacts() {
         return new ArrayList<>(allContacts);
     }
 
     public void onSqlReadyAndTryAutoLogin() {
-        SwingUtilities.invokeLater(this::refreshDbStatusUi);
-        SavedSession saved = sessionStore.load();
-        if (saved == null || !dbManager.isOnline()) {
+        if (!dbManager.isOnline()) {
             return;
         }
         authExecutor.execute(() -> {
+            SavedSession saved = sessionStore.load();
+            if (saved == null || !dbManager.isOnline()) {
+                return;
+            }
             AuthResult res = dbManager.resumeSessionByToken(saved.token());
             if (res.success() && res.account() != null) {
                 SwingUtilities.invokeLater(() -> {
@@ -759,24 +771,26 @@ public final class BangDangNhapDanhBa extends JPanel {
         });
     }
 
-    public void refreshDbStatusUi() {
-        boolean online = dbManager.isOnline();
-        if (online) {
-            dbStatusBadge.updateStatus(
-                    "SQL Server: " + dbManager.getConfig().getDatabaseName() + " (3NF tiếng Việt)",
-                    ChuDeGiaoDien.STATUS_LIVE
-            );
-        } else {
-            dbStatusBadge.updateStatus("Chưa kết nối SQL Server", ChuDeGiaoDien.STATUS_STANDBY);
-        }
-    }
-
     public void notifyConnectionSucceeded(String address, int port) {
         AccountInfo acc = this.currentAccount;
-        if (acc != null && address != null && !address.isBlank()) {
-            dbManager.markContactConnectedAsync(acc.accountId(), address, port);
-            SwingUtilities.invokeLater(this::reloadContactsAsync);
+        if (acc == null || address == null || address.isBlank() || !dbManager.isOnline()) {
+            return;
         }
+        authExecutor.execute(() -> {
+            dbManager.markContactConnectedSync(acc.accountId(), address, port);
+            List<ContactRow> loaded = dbManager.queryOnlineContacts(acc.accountId());
+            SwingUtilities.invokeLater(() -> {
+                if (this.currentAccount != null && this.currentAccount.accountId() == acc.accountId()) {
+                    allContacts.clear();
+                    allContacts.addAll(loaded);
+                    rebuildGroupFilterOptions();
+                    applyContactsFilter();
+                    if (onContactsChanged != null) {
+                        onContactsChanged.run();
+                    }
+                }
+            });
+        });
     }
 
     public void shutdown() {
@@ -797,7 +811,6 @@ public final class BangDangNhapDanhBa extends JPanel {
         allContacts.add(new ContactRow(3, 1, "Máy khách hỗ trợ 01", "Khách hàng", "abc123.run.pinggy-free.link", 443, "Hỗ trợ cài đặt phần mềm", "2026-12-23 14:20:55"));
         rebuildGroupFilterOptions();
         applyContactsFilter();
-        dbStatusBadge.updateStatus("SQL Server: DieuKhienTuXaDB (3NF tiếng Việt)", ChuDeGiaoDien.STATUS_LIVE);
         cardLayout.show(cardsContainer, CARD_CONTACTS);
     }
 
@@ -813,15 +826,13 @@ public final class BangDangNhapDanhBa extends JPanel {
     }
 
     private void submitLogin() {
+        if (!loginSubmitBtn.isEnabled()) {
+            return;
+        }
         String email = loginEmailField.getText().trim();
         char[] password = loginPasswordField.getPassword();
         boolean keep = keepSignedInCheck.isSelected();
 
-        if (!dbManager.isOnline()) {
-            showFeedback(loginMessageLabel, "Chưa kết nối SQL Server. Hãy bấm \"Cấu hình SQL\" ở góc trên phải.", true);
-            Arrays.fill(password, '\0');
-            return;
-        }
         if (email.isEmpty()) {
             showFeedback(loginMessageLabel, "Vui lòng nhập địa chỉ Email.", true);
             Arrays.fill(password, '\0');
@@ -843,20 +854,29 @@ public final class BangDangNhapDanhBa extends JPanel {
         authExecutor.execute(() -> {
             AuthResult res;
             try {
-                res = dbManager.loginAccount(email, password, keep, deviceName, ip);
+                if (!dbManager.isOnline()) {
+                    dbManager.connectAndInitializeSchema(null);
+                }
+                if (!dbManager.isOnline()) {
+                    res = new AuthResult(false, "Dịch vụ lưu trữ tài khoản chưa sẵn sàng, vui lòng thử lại sau.", null, null);
+                } else {
+                    res = dbManager.loginAccount(email, password, keep, deviceName, ip);
+                }
             } finally {
                 Arrays.fill(password, '\0');
+            }
+            if (res.success() && res.account() != null) {
+                if (keep) {
+                    sessionStore.save(res.account().email(), res.sessionToken());
+                } else {
+                    sessionStore.clear();
+                }
             }
             SwingUtilities.invokeLater(() -> {
                 loginSubmitBtn.setEnabled(true);
                 loginSubmitBtn.setText("Đăng nhập");
                 if (res.success() && res.account() != null) {
                     loginPasswordField.setText("");
-                    if (keep) {
-                        sessionStore.save(res.account().email(), res.sessionToken());
-                    } else {
-                        sessionStore.clear();
-                    }
                     applySignedInState(res.account(), res.sessionToken());
                     if (auditLog != null) {
                         auditLog.log("Đăng nhập", res.account().email(), "Đăng nhập tài khoản thành công");
@@ -869,17 +889,15 @@ public final class BangDangNhapDanhBa extends JPanel {
     }
 
     private void submitRegister() {
+        if (!regSubmitBtn.isEnabled()) {
+            return;
+        }
         String name = regNameField.getText().trim();
         String email = regEmailField.getText().trim();
         char[] pwd = regPasswordField.getPassword();
         char[] confirm = regConfirmField.getPassword();
         boolean keep = regKeepSignedInCheck.isSelected();
 
-        if (!dbManager.isOnline()) {
-            showFeedback(regMessageLabel, "Chưa kết nối SQL Server. Hãy bấm \"Cấu hình SQL\" ở góc trên phải.", true);
-            clearChars(pwd, confirm);
-            return;
-        }
         if (!Arrays.equals(pwd, confirm)) {
             showFeedback(regMessageLabel, "Mật khẩu xác nhận không khớp.", true);
             clearChars(pwd, confirm);
@@ -895,9 +913,23 @@ public final class BangDangNhapDanhBa extends JPanel {
         authExecutor.execute(() -> {
             AuthResult res;
             try {
-                res = dbManager.registerAccount(email, name, pwd, keep, deviceName, ip);
+                if (!dbManager.isOnline()) {
+                    dbManager.connectAndInitializeSchema(null);
+                }
+                if (!dbManager.isOnline()) {
+                    res = new AuthResult(false, "Dịch vụ lưu trữ tài khoản chưa sẵn sàng, vui lòng thử lại sau.", null, null);
+                } else {
+                    res = dbManager.registerAccount(email, name, pwd, keep, deviceName, ip);
+                }
             } finally {
                 clearChars(pwd, confirm);
+            }
+            if (res.success() && res.account() != null) {
+                if (keep) {
+                    sessionStore.save(res.account().email(), res.sessionToken());
+                } else {
+                    sessionStore.clear();
+                }
             }
             SwingUtilities.invokeLater(() -> {
                 regSubmitBtn.setEnabled(true);
@@ -905,11 +937,6 @@ public final class BangDangNhapDanhBa extends JPanel {
                 if (res.success() && res.account() != null) {
                     regPasswordField.setText("");
                     regConfirmField.setText("");
-                    if (keep) {
-                        sessionStore.save(res.account().email(), res.sessionToken());
-                    } else {
-                        sessionStore.clear();
-                    }
                     applySignedInState(res.account(), res.sessionToken());
                     if (auditLog != null) {
                         auditLog.log("Đăng ký", res.account().email(), "Tạo tài khoản & danh sách thiết bị thành công");
@@ -922,14 +949,18 @@ public final class BangDangNhapDanhBa extends JPanel {
     }
 
     private void submitCreateResetCode() {
-        String email = forgotEmailField.getText().trim();
-        if (!dbManager.isOnline()) {
-            showFeedback(forgotNoticeLabel, "Chưa kết nối SQL Server.", true);
+        if (!sendResetCodeBtn.isEnabled()) {
             return;
         }
+        String email = forgotEmailField.getText().trim();
         sendResetCodeBtn.setEnabled(false);
         authExecutor.execute(() -> {
-            ResetCodeResult res = dbManager.createPasswordResetCode(email);
+            if (!dbManager.isOnline()) {
+                dbManager.connectAndInitializeSchema(null);
+            }
+            ResetCodeResult res = dbManager.isOnline()
+                    ? dbManager.createPasswordResetCode(email)
+                    : new ResetCodeResult(false, "Dịch vụ lưu trữ tài khoản chưa sẵn sàng, vui lòng thử lại sau.", "");
             SwingUtilities.invokeLater(() -> {
                 sendResetCodeBtn.setEnabled(true);
                 if (res.success()) {
@@ -948,6 +979,9 @@ public final class BangDangNhapDanhBa extends JPanel {
     }
 
     private void submitResetPassword() {
+        if (!resetSubmitBtn.isEnabled()) {
+            return;
+        }
         String email = forgotEmailField.getText().trim();
         String otp = resetOtpField.getText().trim();
         char[] newPwd = resetNewPwdField.getPassword();
@@ -1002,15 +1036,30 @@ public final class BangDangNhapDanhBa extends JPanel {
         String token = this.currentSessionToken;
         this.currentAccount = null;
         this.currentSessionToken = null;
-        sessionStore.clear();
         allContacts.clear();
         filteredContacts.clear();
         contactsTableModel.setRowCount(0);
         contactsCountLabel.setText("Tổng cộng: 0 máy");
 
-        if (token != null) {
-            authExecutor.execute(() -> dbManager.revokeSessionToken(token));
+        loginPwdVisible = false;
+        loginPasswordField.setEchoChar('•');
+        toggleLoginPwdBtn.setIcon(BieuTuongVector.of(BieuTuongVector.Kind.EYE));
+        searchField.setText("");
+        updatingGroupFilter = true;
+        try {
+            groupFilterCombo.removeAllItems();
+            groupFilterCombo.addItem(GROUP_ALL);
+            groupFilterCombo.setSelectedIndex(0);
+        } finally {
+            updatingGroupFilter = false;
         }
+
+        authExecutor.execute(() -> {
+            sessionStore.clear();
+            if (token != null) {
+                dbManager.revokeSessionToken(token);
+            }
+        });
         if (auditLog != null && prev != null) {
             auditLog.log("Đăng xuất", prev.email(), "Đã đăng xuất khỏi tài khoản");
         }
@@ -1029,6 +1078,9 @@ public final class BangDangNhapDanhBa extends JPanel {
         authExecutor.execute(() -> {
             List<ContactRow> loaded = dbManager.queryOnlineContacts(acc.accountId());
             SwingUtilities.invokeLater(() -> {
+                if (this.currentAccount == null || this.currentAccount.accountId() != acc.accountId()) {
+                    return;
+                }
                 allContacts.clear();
                 allContacts.addAll(loaded);
                 rebuildGroupFilterOptions();
@@ -1172,40 +1224,64 @@ public final class BangDangNhapDanhBa extends JPanel {
         form.add(createFieldLabel("Ghi chú"));
         form.add(noteField);
 
-        int opt = JOptionPane.showConfirmDialog(
-                this,
-                form,
-                existing == null ? "Thêm máy tính vào thiết bị đã lưu" : "Chỉnh sửa thông tin máy tính",
-                JOptionPane.OK_CANCEL_OPTION,
-                JOptionPane.PLAIN_MESSAGE
-        );
-        if (opt != JOptionPane.OK_OPTION) {
-            return;
-        }
-        int port;
-        try {
-            port = Integer.parseInt(portField.getText().trim());
-        } catch (NumberFormatException ex) {
-            JOptionPane.showMessageDialog(this, "Cổng kết nối phải là con số (ví dụ: 9500).", "Dữ liệu không hợp lệ", JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        String alias = aliasField.getText().trim();
-        String group = groupBox.getSelectedItem() == null ? "Cá nhân" : groupBox.getSelectedItem().toString().trim();
-        String addr = addrField.getText().trim();
-        String note = noteField.getText().trim();
-
-        authExecutor.execute(() -> {
-            ActionResult res = (existing == null)
-                    ? dbManager.addOnlineContact(acc.accountId(), alias, group, addr, port, note)
-                    : dbManager.updateOnlineContact(acc.accountId(), existing.contactId(), alias, group, addr, port, note);
-            SwingUtilities.invokeLater(() -> {
-                if (res.success()) {
-                    reloadContactsAsync();
-                } else {
-                    JOptionPane.showMessageDialog(this, res.message(), "Không thể lưu", JOptionPane.WARNING_MESSAGE);
+        while (true) {
+            int opt = JOptionPane.showConfirmDialog(
+                    this,
+                    form,
+                    existing == null ? "Thêm máy tính vào thiết bị đã lưu" : "Chỉnh sửa thông tin máy tính",
+                    JOptionPane.OK_CANCEL_OPTION,
+                    JOptionPane.PLAIN_MESSAGE
+            );
+            if (opt != JOptionPane.OK_OPTION) {
+                return;
+            }
+            String alias = aliasField.getText().trim();
+            if (alias.isEmpty()) {
+                JOptionPane.showMessageDialog(this, "Vui lòng nhập tên gợi nhớ cho máy tính.", "Thiếu thông tin", JOptionPane.WARNING_MESSAGE);
+                continue;
+            }
+            int extractedPort = extractPortFromAddress(addrField.getText());
+            String addr = normalizeContactAddress(addrField.getText());
+            if (addr.isEmpty()) {
+                JOptionPane.showMessageDialog(this, "Vui lòng nhập địa chỉ IP hoặc mã xuyên mạng.", "Thiếu thông tin", JOptionPane.WARNING_MESSAGE);
+                continue;
+            }
+            int port;
+            try {
+                port = Integer.parseInt(portField.getText().trim());
+                if (port < 1 || port > 65535) {
+                    JOptionPane.showMessageDialog(this, "Cổng kết nối phải nằm trong khoảng 1 - 65535.", "Dữ liệu không hợp lệ", JOptionPane.WARNING_MESSAGE);
+                    continue;
                 }
+            } catch (NumberFormatException ex) {
+                JOptionPane.showMessageDialog(this, "Cổng kết nối phải là con số (ví dụ: 9500).", "Dữ liệu không hợp lệ", JOptionPane.WARNING_MESSAGE);
+                continue;
+            }
+            if (extractedPort > 0 && port == 9500 && !PhienMayKhach.isInternetTunnelAddress(addr)) {
+                port = extractedPort;
+            }
+            if (PhienMayKhach.isInternetTunnelAddress(addr) && port == 9500) {
+                port = 443;
+            }
+            Object rawGroup = groupBox.isEditable() ? groupBox.getEditor().getItem() : groupBox.getSelectedItem();
+            String group = (rawGroup == null || rawGroup.toString().trim().isEmpty()) ? "Cá nhân" : rawGroup.toString().trim();
+            final int finalPort = port;
+            String note = noteField.getText().trim();
+
+            authExecutor.execute(() -> {
+                ActionResult res = (existing == null)
+                        ? dbManager.addOnlineContact(acc.accountId(), alias, group, addr, finalPort, note)
+                        : dbManager.updateOnlineContact(acc.accountId(), existing.contactId(), alias, group, addr, finalPort, note);
+                SwingUtilities.invokeLater(() -> {
+                    if (res.success()) {
+                        reloadContactsAsync();
+                    } else {
+                        JOptionPane.showMessageDialog(this, res.message(), "Không thể lưu", JOptionPane.WARNING_MESSAGE);
+                    }
+                });
             });
-        });
+            return;
+        }
     }
 
     private void showChangePasswordDialog() {
@@ -1254,67 +1330,6 @@ public final class BangDangNhapDanhBa extends JPanel {
         });
     }
 
-    private void showSqlConfigDialog() {
-        CauHinhCsdl cfg = dbManager.getConfig();
-        ModernTextField hostF = new ModernTextField(cfg.getHost(), "localhost", 18, ChuDeGiaoDien.FONT_MONO);
-        ModernTextField portF = new ModernTextField(String.valueOf(cfg.getPort()), "1433", 8, ChuDeGiaoDien.FONT_MONO);
-        ModernTextField dbF = new ModernTextField(cfg.getDatabaseName(), "DieuKhienTuXaDB", 18, ChuDeGiaoDien.FONT_MONO);
-        ModernTextField userF = new ModernTextField(cfg.getUsername(), "dieukhientuxa_app", 18, ChuDeGiaoDien.FONT_MONO);
-        ModernPasswordField passF = new ModernPasswordField("Mật khẩu SQL Server", 18);
-        passF.setText(cfg.getPassword());
-        JCheckBox enabledCheck = new JCheckBox("Bật kết nối cơ sở dữ liệu SQL Server", cfg.isEnabled());
-        ChuDeGiaoDien.styleCheckBox(enabledCheck);
-
-        JPanel form = new JPanel(new GridLayout(0, 1, 0, 5));
-        form.add(enabledCheck);
-        form.add(createFieldLabel("Máy chủ SQL (Host)"));
-        form.add(hostF);
-        form.add(createFieldLabel("Cổng SQL"));
-        form.add(portF);
-        form.add(createFieldLabel("Tên cơ sở dữ liệu"));
-        form.add(dbF);
-        form.add(createFieldLabel("Tài khoản SQL"));
-        form.add(userF);
-        form.add(createFieldLabel("Mật khẩu SQL"));
-        form.add(passF);
-
-        int opt = JOptionPane.showConfirmDialog(
-                this, form, "Cấu hình kết nối SQL Server (3NF tiếng Việt)",
-                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
-        if (opt != JOptionPane.OK_OPTION) {
-            return;
-        }
-        try {
-            CauHinhCsdl next = new CauHinhCsdl();
-            next.setEnabled(enabledCheck.isSelected());
-            next.setHost(hostF.getText().trim());
-            next.setPort(Integer.parseInt(portF.getText().trim()));
-            next.setDatabaseName(dbF.getText().trim());
-            next.setUsername(userF.getText().trim());
-            next.setPassword(new String(passF.getPassword()));
-
-            authExecutor.execute(() -> {
-                boolean ok = dbManager.connectAndInitializeSchema(next);
-                SwingUtilities.invokeLater(() -> {
-                    refreshDbStatusUi();
-                    JOptionPane.showMessageDialog(
-                            this,
-                            dbManager.getLastStatusMessage(),
-                            ok ? "Kết nối thành công" : "Kết nối thất bại",
-                            ok ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.ERROR_MESSAGE
-                    );
-                    if (ok && currentAccount == null) {
-                        onSqlReadyAndTryAutoLogin();
-                    } else if (ok) {
-                        reloadContactsAsync();
-                    }
-                });
-            });
-        } catch (NumberFormatException ex) {
-            JOptionPane.showMessageDialog(this, "Cổng SQL phải là số nguyên (mặc định 1433).", "Lỗi nhập liệu", JOptionPane.WARNING_MESSAGE);
-        }
-    }
-
     // =========================================================================================
     // TIỆN ÍCH HIỂN THỊ
     // =========================================================================================
@@ -1326,27 +1341,26 @@ public final class BangDangNhapDanhBa extends JPanel {
         return lbl;
     }
 
-    private static JLabel createFeedbackLabel() {
-        JLabel lbl = new JLabel(" ");
-        lbl.setFont(ChuDeGiaoDien.FONT_SMALL);
-        lbl.setForeground(ChuDeGiaoDien.STATUS_DANGER);
-        return lbl;
+    private static JTextArea createFeedbackArea() {
+        JTextArea area = new JTextArea(" ");
+        area.setFont(ChuDeGiaoDien.FONT_SMALL);
+        area.setForeground(ChuDeGiaoDien.STATUS_DANGER);
+        area.setOpaque(false);
+        area.setEditable(false);
+        area.setFocusable(false);
+        area.setLineWrap(true);
+        area.setWrapStyleWord(true);
+        area.setBorder(BorderFactory.createEmptyBorder());
+        return area;
     }
 
-    private static void clearFeedback(JLabel lbl) {
-        lbl.setText(" ");
+    private static void clearFeedback(JTextArea area) {
+        area.setText(" ");
     }
 
-    private static void showFeedback(JLabel lbl, String text, boolean isError) {
-        lbl.setForeground(isError ? ChuDeGiaoDien.STATUS_DANGER : new Color(6, 95, 70));
-        lbl.setText("<html><body style='width:340px'>" + escapeHtml(text) + "</body></html>");
-    }
-
-    private static String escapeHtml(String s) {
-        if (s == null) {
-            return "";
-        }
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    private static void showFeedback(JTextArea area, String text, boolean isError) {
+        area.setForeground(isError ? ChuDeGiaoDien.STATUS_DANGER : new Color(6, 95, 70));
+        area.setText(text == null || text.isBlank() ? " " : text);
     }
 
     @SuppressWarnings("unchecked")
@@ -1395,7 +1409,6 @@ public final class BangDangNhapDanhBa extends JPanel {
         JPanel row = new JPanel(new BorderLayout(12, 0));
         row.setOpaque(false);
         row.setAlignmentX(LEFT_ALIGNMENT);
-        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 72));
 
         JPanel badgeTopWrap = new JPanel(new BorderLayout());
         badgeTopWrap.setOpaque(false);
@@ -1412,14 +1425,66 @@ public final class BangDangNhapDanhBa extends JPanel {
         JLabel t = new JLabel(title);
         t.setFont(ChuDeGiaoDien.FONT_BODY_MEDIUM);
         t.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
-        JLabel d = new JLabel("<html><body style='width:295px'>" + escapeHtml(desc) + "</body></html>");
-        d.setFont(ChuDeGiaoDien.FONT_SMALL);
-        d.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
-        d.setVerticalAlignment(SwingConstants.TOP);
+        JTextArea d = createWrapTextArea(desc, ChuDeGiaoDien.FONT_SMALL, ChuDeGiaoDien.TEXT_SECONDARY);
         col.add(t, BorderLayout.NORTH);
         col.add(d, BorderLayout.CENTER);
         row.add(col, BorderLayout.CENTER);
         return row;
+    }
+
+    private static int extractPortFromAddress(String raw) {
+        if (raw == null) {
+            return -1;
+        }
+        String s = stripSchemeAndPath(raw);
+        int colon = s.lastIndexOf(':');
+        if (colon > 0 && s.indexOf(':') == colon) {
+            try {
+                int p = Integer.parseInt(s.substring(colon + 1).trim());
+                if (p >= 1 && p <= 65535) {
+                    return p;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return -1;
+    }
+
+    private static String normalizeContactAddress(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String s = stripSchemeAndPath(raw);
+        int colon = s.lastIndexOf(':');
+        if (colon > 0 && s.indexOf(':') == colon) {
+            String maybePort = s.substring(colon + 1).trim();
+            if (maybePort.matches("\\d{1,5}")) {
+                s = s.substring(0, colon);
+            }
+        }
+        return s.trim();
+    }
+
+    private static String stripSchemeAndPath(String raw) {
+        String s = raw.trim();
+        int q = s.indexOf('?');
+        if (q > 0) {
+            s = s.substring(0, q);
+        }
+        if (s.regionMatches(true, 0, "https://", 0, 8)) {
+            s = s.substring(8);
+        } else if (s.regionMatches(true, 0, "http://", 0, 7)) {
+            s = s.substring(7);
+        } else if (s.regionMatches(true, 0, "wss://", 0, 6)) {
+            s = s.substring(6);
+        } else if (s.regionMatches(true, 0, "ws://", 0, 5)) {
+            s = s.substring(5);
+        }
+        int slash = s.indexOf('/');
+        if (slash > 0) {
+            s = s.substring(0, slash);
+        }
+        return s.trim();
     }
 
     private static void clearChars(char[]... arrays) {

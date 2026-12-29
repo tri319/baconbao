@@ -31,10 +31,12 @@ public final class KhoNhatKyHeThong {
     ) {
     }
 
+    private static final int MAX_ENTRIES = 2000;
+    private final Object entriesLock = new Object();
     private final List<LogEntry> entries = new ArrayList<>();
     private final List<Consumer<LogEntry>> listeners = new CopyOnWriteArrayList<>();
 
-    public synchronized void log(String category, String peer, String message) {
+    public void log(String category, String peer, String message) {
         LocalDateTime now = LocalDateTime.now();
         LogEntry entry = new LogEntry(
                 now.format(DISPLAY_TIME),
@@ -43,18 +45,30 @@ public final class KhoNhatKyHeThong {
                 (peer == null || peer.isBlank()) ? "-" : peer,
                 message == null ? "" : message
         );
-        entries.add(entry);
+        synchronized (entriesLock) {
+            entries.add(entry);
+            while (entries.size() > MAX_ENTRIES) {
+                entries.remove(0);
+            }
+        }
         for (Consumer<LogEntry> listener : listeners) {
-            listener.accept(entry);
+            try {
+                listener.accept(entry);
+            } catch (Exception ignored) {
+            }
         }
     }
 
-    public synchronized List<LogEntry> snapshot() {
-        return new ArrayList<>(entries);
+    public List<LogEntry> snapshot() {
+        synchronized (entriesLock) {
+            return new ArrayList<>(entries);
+        }
     }
 
-    public synchronized void clear() {
-        entries.clear();
+    public void clear() {
+        synchronized (entriesLock) {
+            entries.clear();
+        }
     }
 
     public void addListener(Consumer<LogEntry> listener) {
@@ -63,19 +77,25 @@ public final class KhoNhatKyHeThong {
         }
     }
 
-    public synchronized void exportCsv(Path targetFile) throws IOException {
-        try (PrintWriter out = new PrintWriter(new BufferedWriter(
-                new OutputStreamWriter(Files.newOutputStream(targetFile), StandardCharsets.UTF_8)))) {
+    public void exportCsv(Path targetFile) throws IOException {
+        List<LogEntry> copy = snapshot();
+        try (BufferedWriter out = new BufferedWriter(
+                new OutputStreamWriter(Files.newOutputStream(targetFile), StandardCharsets.UTF_8))) {
             // Write UTF-8 BOM so Microsoft Excel renders Vietnamese characters accurately
             out.write('\uFEFF');
-            out.println("ThoiGian,PhanLoai,DoiTac,NoiDung");
-            for (LogEntry e : entries) {
-                out.printf("%s,%s,%s,%s%n",
-                        escapeCsv(e.fullTimestamp()),
-                        escapeCsv(e.category()),
-                        escapeCsv(e.peer()),
-                        escapeCsv(e.message()));
+            out.write("ThoiGian,PhanLoai,DoiTac,NoiDung");
+            out.newLine();
+            for (LogEntry e : copy) {
+                out.write(escapeCsv(e.fullTimestamp()));
+                out.write(',');
+                out.write(escapeCsv(e.category()));
+                out.write(',');
+                out.write(escapeCsv(e.peer()));
+                out.write(',');
+                out.write(escapeCsv(e.message()));
+                out.newLine();
             }
+            out.flush();
         }
     }
 

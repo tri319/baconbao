@@ -56,59 +56,71 @@ public final class TienIchMang {
     }
 
     public static List<String> discoverLocalIpv4Addresses() {
-        List<String> preferred = new ArrayList<>();
-        List<String> fallback = new ArrayList<>();
+        Set<String> hotspot = new LinkedHashSet<>();
+        Set<String> wifiOr192 = new LinkedHashSet<>();
+        Set<String> otherPrivate = new LinkedHashSet<>();
+        Set<String> linkLocal = new LinkedHashSet<>();
+        Set<String> fallback = new LinkedHashSet<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             if (interfaces != null) {
                 for (NetworkInterface nif : Collections.list(interfaces)) {
-                    if (!nif.isUp() || nif.isLoopback()) {
-                        continue;
-                    }
-                    String display = (nif.getDisplayName() + " " + nif.getName()).toLowerCase(Locale.ROOT);
-                    boolean virtualAdapter = display.contains("virtual")
-                            || display.contains("vethernet")
-                            || display.contains("default switch")
-                            || display.contains("vmware")
-                            || display.contains("vbox")
-                            || display.contains("wsl")
-                            || display.contains("hyper-v")
-                            || display.contains("docker")
-                            || display.contains("loopback");
-                    boolean isWifi = display.contains("wi-fi") || display.contains("wireless") || display.contains("wlan");
+                    try {
+                        if (!nif.isUp() || nif.isLoopback()) {
+                            continue;
+                        }
+                        String display = (nif.getDisplayName() + " " + nif.getName()).toLowerCase(Locale.ROOT);
+                        boolean virtualAdapter = display.contains("virtual")
+                                || display.contains("vethernet")
+                                || display.contains("default switch")
+                                || display.contains("vmware")
+                                || display.contains("vbox")
+                                || display.contains("wsl")
+                                || display.contains("hyper-v")
+                                || display.contains("docker")
+                                || display.contains("loopback")
+                                || display.contains("tailscale")
+                                || display.contains("zerotier")
+                                || display.contains("wintun")
+                                || display.contains("wireguard")
+                                || display.contains("cloudflare");
+                        boolean isWifi = display.contains("wi-fi") || display.contains("wireless") || display.contains("wlan");
 
-                    for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
-                        if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
-                            String ip = addr.getHostAddress();
-                            if (!virtualAdapter && (isPrivateLanIp(ip) || isDirectCableLinkLocal(ip))) {
-                                if (ip.startsWith("192.168.137.")) {
-                                    // Windows Mobile Hotspot direct peer network gets top priority
-                                    preferred.add(0, ip);
-                                } else if (isWifi || ip.startsWith("192.168.")) {
-                                    preferred.add(ip);
+                        for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                            if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                                String ip = addr.getHostAddress();
+                                if (!virtualAdapter && isPrivateLanIp(addr)) {
+                                    if (ip.startsWith("192.168.137.")) {
+                                        hotspot.add(ip);
+                                    } else if (isWifi || ip.startsWith("192.168.")) {
+                                        wifiOr192.add(ip);
+                                    } else {
+                                        otherPrivate.add(ip);
+                                    }
+                                } else if (!virtualAdapter && isDirectCableLinkLocal(ip)) {
+                                    linkLocal.add(ip);
                                 } else {
-                                    preferred.add(ip);
+                                    fallback.add(ip);
                                 }
-                            } else {
-                                fallback.add(ip);
                             }
                         }
+                    } catch (Exception ignoredNif) {
                     }
                 }
             }
         } catch (Exception ignored) {
         }
 
-        List<String> result = new ArrayList<>(preferred);
-        for (String ip : fallback) {
-            if (!result.contains(ip)) {
-                result.add(ip);
-            }
+        Set<String> ordered = new LinkedHashSet<>();
+        ordered.addAll(hotspot);
+        ordered.addAll(wifiOr192);
+        ordered.addAll(otherPrivate);
+        ordered.addAll(linkLocal);
+        ordered.addAll(fallback);
+        if (ordered.isEmpty()) {
+            ordered.add("127.0.0.1");
         }
-        if (result.isEmpty()) {
-            result.add("127.0.0.1");
-        }
-        return result;
+        return new ArrayList<>(ordered);
     }
 
     public static Set<InetAddress> discoverBroadcastAddresses() {
@@ -119,14 +131,17 @@ public final class TienIchMang {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             if (interfaces != null) {
                 for (NetworkInterface nif : Collections.list(interfaces)) {
-                    if (!nif.isUp() || nif.isLoopback()) {
-                        continue;
-                    }
-                    for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
-                        InetAddress broadcast = ia.getBroadcast();
-                        if (broadcast != null) {
-                            targets.add(broadcast);
+                    try {
+                        if (!nif.isUp() || nif.isLoopback()) {
+                            continue;
                         }
+                        for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                            InetAddress broadcast = ia.getBroadcast();
+                            if (broadcast != null) {
+                                targets.add(broadcast);
+                            }
+                        }
+                    } catch (Exception ignoredNif) {
                     }
                 }
             }
@@ -135,8 +150,8 @@ public final class TienIchMang {
         return targets;
     }
 
-    private static boolean isPrivateLanIp(String ip) {
-        return ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.");
+    private static boolean isPrivateLanIp(InetAddress addr) {
+        return addr != null && addr.isSiteLocalAddress();
     }
 
     private static boolean isDirectCableLinkLocal(String ip) {

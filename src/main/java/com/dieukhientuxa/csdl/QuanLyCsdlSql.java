@@ -37,6 +37,8 @@ public final class QuanLyCsdlSql {
     private static final int REMEMBER_ME_DAYS = 30;
     private static final int NORMAL_SESSION_HOURS = 12;
     private static final int OTP_EXPIRY_MINUTES = 15;
+    private static final String DUMMY_PASSWORD_HASH = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    private static final String DUMMY_PASSWORD_SALT = "AAAAAAAAAAAAAAAAAAAAAA==";
 
     public record DbSummary(
             boolean connected,
@@ -201,12 +203,21 @@ public final class QuanLyCsdlSql {
         }
 
         try (Connection conn = openConnection(config.getDatabaseName())) {
-            ensureTablesAndViews3NF(conn);
+            try {
+                ensureTablesAndViews3NF(conn);
+            } catch (SQLException ddlEx) {
+                // Nếu tài khoản SQL chỉ có quyền đọc/ghi (không có quyền DDL) nhưng các bảng đã tồn tại, vẫn cho kết nối hoạt động
+                try (Statement verify = conn.createStatement()) {
+                    verify.executeQuery("SELECT TOP 1 MaCheDo FROM dbo.CheDoPhanQuyen").close();
+                } catch (SQLException missingSchema) {
+                    throw ddlEx;
+                }
+            }
             this.online = true;
             this.lastStatusMessage = "Đã kết nối SQL Server (" + config.getHost() + ":" + config.getPort()
                     + " / " + config.getDatabaseName() + " — 3NF tiếng Việt)";
             return true;
-        } catch (SQLException ex) {
+        } catch (SQLException | IllegalArgumentException ex) {
             this.online = false;
             this.lastStatusMessage = "Không thể kết nối SQL Server: " + ex.getMessage();
             return false;
@@ -243,7 +254,7 @@ public final class QuanLyCsdlSql {
                     BEGIN
                         CREATE TABLE dbo.ThietBi (
                             MaThietBi         INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ThietBi PRIMARY KEY,
-                            MaDinhDanhThietBi VARCHAR(96)       NOT NULL CONSTRAINT UQ_ThietBi_MaDinhDanh UNIQUE,
+                            MaDinhDanhThietBi NVARCHAR(96)      NOT NULL CONSTRAINT UQ_ThietBi_MaDinhDanh UNIQUE,
                             TenMay            NVARCHAR(128)     NOT NULL,
                             LoaiThietBi       VARCHAR(20)       NOT NULL CONSTRAINT CK_ThietBi_Loai CHECK (LoaiThietBi IN ('MAY_TINH', 'DI_DONG_WEB')),
                             HeDieuHanh        NVARCHAR(64)      NOT NULL,
@@ -319,11 +330,20 @@ public final class QuanLyCsdlSql {
                             MaNhatKy          BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_NhatKyHeThong PRIMARY KEY,
                             MaPhien           BIGINT               NULL,
                             LoaiSuKien        NVARCHAR(32)         NOT NULL,
-                            DiemDauCuoiDoiTac VARCHAR(128)         NOT NULL,
+                            DiemDauCuoiDoiTac NVARCHAR(128)        NOT NULL,
                             ChiTietSuKien     NVARCHAR(512)        NOT NULL,
                             TaoLuc            DATETIME2(0)         NOT NULL CONSTRAINT DF_NhatKyHeThong_TaoLuc DEFAULT SYSDATETIME(),
                             CONSTRAINT FK_NhatKyHeThong_Phien FOREIGN KEY (MaPhien) REFERENCES dbo.PhienDieuKhien(MaPhien) ON DELETE SET NULL
                         );
+                    END
+                    ELSE
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+                            WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'NhatKyHeThong'
+                              AND COLUMN_NAME = N'DiemDauCuoiDoiTac' AND DATA_TYPE = N'varchar'
+                        )
+                            ALTER TABLE dbo.NhatKyHeThong ALTER COLUMN DiemDauCuoiDoiTac NVARCHAR(128) NOT NULL;
                     END
                     """);
 
@@ -386,7 +406,12 @@ public final class QuanLyCsdlSql {
                             ALTER TABLE dbo.MaKhoiPhucMatKhau ADD MuoiMaXacNhan VARCHAR(64) NULL;
                         IF COL_LENGTH(N'dbo.MaKhoiPhucMatKhau', N'SoLanThuSai') IS NULL
                             ALTER TABLE dbo.MaKhoiPhucMatKhau ADD SoLanThuSai INT NOT NULL CONSTRAINT DF_MaKhoiPhuc_ThuSai DEFAULT 0;
-                        ALTER TABLE dbo.MaKhoiPhucMatKhau ALTER COLUMN MaXacNhanBam VARCHAR(128) NOT NULL;
+                        IF EXISTS (
+                            SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+                            WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'MaKhoiPhucMatKhau'
+                              AND COLUMN_NAME = N'MaXacNhanBam' AND CHARACTER_MAXIMUM_LENGTH < 128
+                        )
+                            ALTER TABLE dbo.MaKhoiPhucMatKhau ALTER COLUMN MaXacNhanBam VARCHAR(128) NOT NULL;
                     END
                     """);
 
@@ -460,13 +485,22 @@ public final class QuanLyCsdlSql {
                                            CONSTRAINT CK_CanhBaoAi_MucDo CHECK (MucDoRuiRo IN ('THAP', 'TRUNG_BINH', 'CAO', 'NGHIEM_TRONG')),
                             DiemRuiRo      INT                  NOT NULL
                                            CONSTRAINT CK_CanhBaoAi_Diem CHECK (DiemRuiRo BETWEEN 0 AND 100),
-                            NguonPhatHien  VARCHAR(128)         NOT NULL,
+                            NguonPhatHien  NVARCHAR(128)        NOT NULL,
                             MoTa           NVARCHAR(512)        NOT NULL,
                             HanhDongTuDong NVARCHAR(255)        NULL,
                             DaXuLy         BIT                  NOT NULL CONSTRAINT DF_CanhBaoAi_DaXuLy DEFAULT 0,
                             TaoLuc         DATETIME2(0)         NOT NULL CONSTRAINT DF_CanhBaoAi_TaoLuc DEFAULT SYSDATETIME(),
                             CONSTRAINT FK_CanhBaoAi_Phien FOREIGN KEY (MaPhien) REFERENCES dbo.PhienDieuKhien(MaPhien) ON DELETE SET NULL
                         );
+                    END
+                    ELSE
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+                            WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'CanhBaoBatThuongAi'
+                              AND COLUMN_NAME = N'NguonPhatHien' AND DATA_TYPE = N'varchar'
+                        )
+                            ALTER TABLE dbo.CanhBaoBatThuongAi ALTER COLUMN NguonPhatHien NVARCHAR(128) NOT NULL;
                     END
                     """);
 
@@ -495,6 +529,32 @@ public final class QuanLyCsdlSql {
                         cb.DaXuLy, cb.TaoLuc
                     FROM dbo.CanhBaoBatThuongAi cb
                     """);
+
+            // Đảm bảo đầy đủ các chỉ mục hiệu năng cho các bảng 3NF khi khởi tạo từ Java
+            st.execute("""
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ThietBi_Loai_LanHoatDong' AND object_id = OBJECT_ID(N'dbo.ThietBi'))
+                        CREATE INDEX IX_ThietBi_Loai_LanHoatDong ON dbo.ThietBi(LoaiThietBi, LanHoatDongCuoi DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_PhienDieuKhien_BatDauLuc' AND object_id = OBJECT_ID(N'dbo.PhienDieuKhien'))
+                        CREATE INDEX IX_PhienDieuKhien_BatDauLuc ON dbo.PhienDieuKhien(BatDauLuc DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_PhienDieuKhien_ThietBiChu' AND object_id = OBJECT_ID(N'dbo.PhienDieuKhien'))
+                        CREATE INDEX IX_PhienDieuKhien_ThietBiChu ON dbo.PhienDieuKhien(MaThietBiChu, BatDauLuc DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_TinNhanPhien_MaPhien' AND object_id = OBJECT_ID(N'dbo.TinNhanPhien'))
+                        CREATE INDEX IX_TinNhanPhien_MaPhien ON dbo.TinNhanPhien(MaPhien, GuiLuc ASC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_LichSuTruyenTep_HoanTatLuc' AND object_id = OBJECT_ID(N'dbo.LichSuTruyenTep'))
+                        CREATE INDEX IX_LichSuTruyenTep_HoanTatLuc ON dbo.LichSuTruyenTep(HoanTatLuc DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_NhatKyHeThong_TaoLuc' AND object_id = OBJECT_ID(N'dbo.NhatKyHeThong'))
+                        CREATE INDEX IX_NhatKyHeThong_TaoLuc ON dbo.NhatKyHeThong(TaoLuc DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_PhienDangNhap_TaiKhoan' AND object_id = OBJECT_ID(N'dbo.PhienDangNhap'))
+                        CREATE INDEX IX_PhienDangNhap_TaiKhoan ON dbo.PhienDangNhap(MaTaiKhoan, DaThuHoi, HetHanLuc DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_MaKhoiPhuc_TaiKhoan' AND object_id = OBJECT_ID(N'dbo.MaKhoiPhucMatKhau'))
+                        CREATE INDEX IX_MaKhoiPhuc_TaiKhoan ON dbo.MaKhoiPhucMatKhau(MaTaiKhoan, DaSuDung, HetHanLuc DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_DanhBaOnline_TaiKhoan_Nhom' AND object_id = OBJECT_ID(N'dbo.DanhBaOnline'))
+                        CREATE INDEX IX_DanhBaOnline_TaiKhoan_Nhom ON dbo.DanhBaOnline(MaTaiKhoan, NhomLienHe, TenGoiNho);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_CanhBaoAi_TaoLuc' AND object_id = OBJECT_ID(N'dbo.CanhBaoBatThuongAi'))
+                        CREATE INDEX IX_CanhBaoAi_TaoLuc ON dbo.CanhBaoBatThuongAi(DaXuLy, TaoLuc DESC);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_TomTatAi_TaoLuc' AND object_id = OBJECT_ID(N'dbo.TomTatPhienAi'))
+                        CREATE INDEX IX_TomTatAi_TaoLuc ON dbo.TomTatPhienAi(TaoLuc DESC);
+                    """);
         }
     }
 
@@ -514,7 +574,7 @@ public final class QuanLyCsdlSql {
             return -1;
         }
         String sql = """
-                MERGE dbo.ThietBi AS dich
+                MERGE dbo.ThietBi WITH (HOLDLOCK) AS dich
                 USING (SELECT ? AS MaDinhDanh) AS nguon
                 ON dich.MaDinhDanhThietBi = nguon.MaDinhDanh
                 WHEN MATCHED THEN
@@ -738,8 +798,8 @@ public final class QuanLyCsdlSql {
                 );
             }
         } catch (SQLException ex) {
-            this.online = false;
-            this.lastStatusMessage = "Mất kết nối SQL Server: " + ex.getMessage();
+            // Không khóa chết trạng thái online = false vĩnh viễn khi gặp 1 lỗi mạng tạm thời
+            this.lastStatusMessage = "Lỗi truy vấn SQL tạm thời: " + ex.getMessage();
         }
         return new DbSummary(false, lastStatusMessage, 0, 0, 0, 0);
     }
@@ -938,7 +998,9 @@ public final class QuanLyCsdlSql {
 
         String selectSql = """
                 SELECT MaTaiKhoan, Email, HoTen, MatKhauBam, MuoiMatKhau, SoVongBam,
-                       TrangThai, SoLanDangNhapSai, KhoaDenLuc, NgayTao, LanDangNhapCuoi
+                       TrangThai, SoLanDangNhapSai, KhoaDenLuc, NgayTao, LanDangNhapCuoi,
+                       CASE WHEN KhoaDenLuc IS NOT NULL AND KhoaDenLuc > SYSDATETIME()
+                            THEN DATEDIFF(SECOND, SYSDATETIME(), KhoaDenLuc) ELSE 0 END AS ConLaiGiay
                 FROM dbo.TaiKhoanNguoiDung
                 WHERE Email = ?
                 """;
@@ -947,6 +1009,8 @@ public final class QuanLyCsdlSql {
             ps.setString(1, email);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
+                    // Cân bằng thời gian xử lý PBKDF2 để chống dò tài khoản qua timing attack
+                    BoMaHoaMatKhau.verifyPassword(password, DUMMY_PASSWORD_HASH, DUMMY_PASSWORD_SALT, BoMaHoaMatKhau.DEFAULT_ITERATIONS);
                     return new AuthResult(false, "Email hoặc mật khẩu không đúng.", null, null);
                 }
 
@@ -956,40 +1020,50 @@ public final class QuanLyCsdlSql {
                 String salt = rs.getString("MuoiMatKhau");
                 int iterations = rs.getInt("SoVongBam");
                 String status = rs.getString("TrangThai");
-                int failedCount = rs.getInt("SoLanDangNhapSai");
-                Timestamp lockedUntilTs = rs.getTimestamp("KhoaDenLuc");
+                long remainingLockSec = rs.getLong("ConLaiGiay");
                 Timestamp createdTs = rs.getTimestamp("NgayTao");
 
                 if ("TAM_KHOA".equalsIgnoreCase(status)) {
                     return new AuthResult(false, "Tài khoản đang bị tạm khóa.", null, null);
                 }
-                if (lockedUntilTs != null && lockedUntilTs.toLocalDateTime().isAfter(LocalDateTime.now())) {
-                    long mins = Math.max(1, Duration.between(LocalDateTime.now(), lockedUntilTs.toLocalDateTime()).toMinutes() + 1);
+                if (remainingLockSec > 0) {
+                    long mins = Math.max(1L, (remainingLockSec + 59L) / 60L);
                     return new AuthResult(false, "Tài khoản tạm khóa do nhập sai nhiều lần. Vui lòng thử lại sau khoảng " + mins + " phút.", null, null);
                 }
 
                 boolean matched = BoMaHoaMatKhau.verifyPassword(password, hash, salt, iterations);
                 if (!matched) {
-                    int nextFails = failedCount + 1;
-                    boolean shouldLock = nextFails >= MAX_FAILED_LOGIN_ATTEMPTS;
-                    String failSql = shouldLock
-                            ? "UPDATE dbo.TaiKhoanNguoiDung SET SoLanDangNhapSai = ?, KhoaDenLuc = DATEADD(MINUTE, ?, SYSDATETIME()) WHERE MaTaiKhoan = ?"
-                            : "UPDATE dbo.TaiKhoanNguoiDung SET SoLanDangNhapSai = ? WHERE MaTaiKhoan = ?";
-                    try (PreparedStatement upd = conn.prepareStatement(failSql)) {
-                        upd.setInt(1, nextFails);
-                        if (shouldLock) {
-                            upd.setInt(2, LOCKOUT_MINUTES);
-                            upd.setInt(3, accountId);
-                        } else {
-                            upd.setInt(2, accountId);
+                    // Tăng nguyên tử bằng giờ SQL Server; nếu khóa cũ đã hết hạn thì reset chu kỳ về 1
+                    String atomicFailSql = """
+                            UPDATE dbo.TaiKhoanNguoiDung
+                            SET SoLanDangNhapSai = CASE
+                                    WHEN KhoaDenLuc IS NOT NULL AND KhoaDenLuc <= SYSDATETIME() THEN 1
+                                    ELSE SoLanDangNhapSai + 1
+                                END,
+                                KhoaDenLuc = CASE
+                                    WHEN (CASE WHEN KhoaDenLuc IS NOT NULL AND KhoaDenLuc <= SYSDATETIME() THEN 1 ELSE SoLanDangNhapSai + 1 END) >= ?
+                                    THEN DATEADD(MINUTE, ?, SYSDATETIME())
+                                    ELSE NULL
+                                END
+                            OUTPUT inserted.SoLanDangNhapSai
+                            WHERE MaTaiKhoan = ?
+                            """;
+                    int nextFails = 1;
+                    try (PreparedStatement upd = conn.prepareStatement(atomicFailSql)) {
+                        upd.setInt(1, MAX_FAILED_LOGIN_ATTEMPTS);
+                        upd.setInt(2, LOCKOUT_MINUTES);
+                        upd.setInt(3, accountId);
+                        try (ResultSet updRs = upd.executeQuery()) {
+                            if (updRs.next()) {
+                                nextFails = updRs.getInt(1);
+                            }
                         }
-                        upd.executeUpdate();
                     }
-                    if (shouldLock) {
+                    if (nextFails >= MAX_FAILED_LOGIN_ATTEMPTS) {
                         recordAuditLogAsync(null, "Bảo mật", email, "Tạm khóa đăng nhập " + LOCKOUT_MINUTES + " phút do sai mật khẩu " + nextFails + " lần");
                         return new AuthResult(false, "Bạn đã nhập sai " + MAX_FAILED_LOGIN_ATTEMPTS + " lần. Tài khoản tạm khóa " + LOCKOUT_MINUTES + " phút.", null, null);
                     }
-                    return new AuthResult(false, "Email hoặc mật khẩu không đúng. Còn " + (MAX_FAILED_LOGIN_ATTEMPTS - nextFails) + " lần thử.", null, null);
+                    return new AuthResult(false, "Email hoặc mật khẩu không đúng.", null, null);
                 }
 
                 if (iterations < BoMaHoaMatKhau.DEFAULT_ITERATIONS) {
@@ -1089,44 +1163,54 @@ public final class QuanLyCsdlSql {
             return new ResetCodeResult(false, "Vui lòng nhập địa chỉ Email hợp lệ.", null);
         }
         try (Connection conn = openConnection(config.getDatabaseName())) {
-            int accountId = -1;
-            try (PreparedStatement ps = conn.prepareStatement("SELECT MaTaiKhoan FROM dbo.TaiKhoanNguoiDung WHERE Email = ?")) {
-                ps.setString(1, email);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) {
-                        accountId = rs.getInt(1);
+            conn.setAutoCommit(false);
+            try {
+                int accountId = -1;
+                try (PreparedStatement ps = conn.prepareStatement("SELECT MaTaiKhoan FROM dbo.TaiKhoanNguoiDung WHERE Email = ?")) {
+                    ps.setString(1, email);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            accountId = rs.getInt(1);
+                        }
                     }
                 }
-            }
-            if (accountId <= 0) {
-                return new ResetCodeResult(false, "Không tìm thấy tài khoản với địa chỉ Email này.", null);
-            }
+                if (accountId <= 0) {
+                    conn.rollback();
+                    return new ResetCodeResult(false, "Không tìm thấy tài khoản với địa chỉ Email này.", null);
+                }
 
-            // Vô hiệu hóa các mã khôi phục cũ chưa sử dụng
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE dbo.MaKhoiPhucMatKhau SET DaSuDung = 1 WHERE MaTaiKhoan = ? AND DaSuDung = 0")) {
-                ps.setInt(1, accountId);
-                ps.executeUpdate();
-            }
+                // Vô hiệu hóa các mã khôi phục cũ chưa sử dụng và tạo mã mới trong cùng 1 giao dịch nguyên tử
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE dbo.MaKhoiPhucMatKhau SET DaSuDung = 1 WHERE MaTaiKhoan = ? AND DaSuDung = 0")) {
+                    ps.setInt(1, accountId);
+                    ps.executeUpdate();
+                }
 
-            String otp = BoMaHoaMatKhau.generateSixDigitOtp();
-            PasswordHash otpHashed = BoMaHoaMatKhau.hashOtp(otp);
-            try (PreparedStatement ps = conn.prepareStatement("""
-                    INSERT INTO dbo.MaKhoiPhucMatKhau (MaTaiKhoan, MaXacNhanBam, MuoiMaXacNhan, SoLanThuSai, HetHanLuc)
-                    VALUES (?, ?, ?, 0, DATEADD(MINUTE, ?, SYSDATETIME()))
-                    """)) {
-                ps.setInt(1, accountId);
-                ps.setString(2, otpHashed.hashBase64());
-                ps.setString(3, otpHashed.saltBase64());
-                ps.setInt(4, OTP_EXPIRY_MINUTES);
-                ps.executeUpdate();
+                String otp = BoMaHoaMatKhau.generateSixDigitOtp();
+                PasswordHash otpHashed = BoMaHoaMatKhau.hashOtp(otp);
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        INSERT INTO dbo.MaKhoiPhucMatKhau (MaTaiKhoan, MaXacNhanBam, MuoiMaXacNhan, SoLanThuSai, HetHanLuc)
+                        VALUES (?, ?, ?, 0, DATEADD(MINUTE, ?, SYSDATETIME()))
+                        """)) {
+                    ps.setInt(1, accountId);
+                    ps.setString(2, otpHashed.hashBase64());
+                    ps.setString(3, otpHashed.saltBase64());
+                    ps.setInt(4, OTP_EXPIRY_MINUTES);
+                    ps.executeUpdate();
+                }
+                conn.commit();
+                recordAuditLogAsync(null, "Bảo mật", email, "Đã tạo mã khôi phục mật khẩu (hết hạn sau " + OTP_EXPIRY_MINUTES + " phút)");
+                return new ResetCodeResult(
+                        true,
+                        "Đã tạo mã khôi phục có hiệu lực " + OTP_EXPIRY_MINUTES + " phút.",
+                        otp
+                );
+            } catch (SQLException ex) {
+                conn.rollback();
+                throw ex;
+            } finally {
+                conn.setAutoCommit(true);
             }
-            recordAuditLogAsync(null, "Bảo mật", email, "Đã tạo mã khôi phục mật khẩu (hết hạn sau " + OTP_EXPIRY_MINUTES + " phút)");
-            return new ResetCodeResult(
-                    true,
-                    "Đã tạo mã khôi phục có hiệu lực " + OTP_EXPIRY_MINUTES + " phút.",
-                    otp
-            );
         } catch (SQLException ex) {
             return new ResetCodeResult(false, "Lỗi SQL Server: " + ex.getMessage(), null);
         }
@@ -1159,11 +1243,12 @@ public final class QuanLyCsdlSql {
                 try (PreparedStatement ps = conn.prepareStatement("""
                         SELECT TOP (1) tk.MaTaiKhoan, mk.MaKhoiPhuc, mk.MaXacNhanBam, mk.MuoiMaXacNhan, mk.SoLanThuSai
                         FROM dbo.TaiKhoanNguoiDung tk
-                        INNER JOIN dbo.MaKhoiPhucMatKhau mk ON tk.MaTaiKhoan = mk.MaTaiKhoan
-                        WHERE tk.Email = ? AND mk.DaSuDung = 0 AND mk.HetHanLuc > SYSDATETIME()
+                        INNER JOIN dbo.MaKhoiPhucMatKhau mk WITH (UPDLOCK, ROWLOCK, HOLDLOCK) ON tk.MaTaiKhoan = mk.MaTaiKhoan
+                        WHERE tk.Email = ? AND mk.DaSuDung = 0 AND mk.SoLanThuSai < ? AND mk.HetHanLuc > SYSDATETIME()
                         ORDER BY mk.MaKhoiPhuc DESC
                         """)) {
                     ps.setString(1, email);
+                    ps.setInt(2, MAX_FAILED_OTP_ATTEMPTS);
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) {
                             accountId = rs.getInt(1);
@@ -1259,13 +1344,28 @@ public final class QuanLyCsdlSql {
                 return new ActionResult(false, "Mật khẩu hiện tại không đúng.");
             }
             PasswordHash next = BoMaHoaMatKhau.hashPassword(newPassword);
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE dbo.TaiKhoanNguoiDung SET MatKhauBam = ?, MuoiMatKhau = ?, SoVongBam = ? WHERE MaTaiKhoan = ?")) {
-                ps.setString(1, next.hashBase64());
-                ps.setString(2, next.saltBase64());
-                ps.setInt(3, next.iterations());
-                ps.setInt(4, accountId);
-                ps.executeUpdate();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE dbo.TaiKhoanNguoiDung SET MatKhauBam = ?, MuoiMatKhau = ?, SoVongBam = ?, SoLanDangNhapSai = 0, KhoaDenLuc = NULL WHERE MaTaiKhoan = ?")) {
+                    ps.setString(1, next.hashBase64());
+                    ps.setString(2, next.saltBase64());
+                    ps.setInt(3, next.iterations());
+                    ps.setInt(4, accountId);
+                    ps.executeUpdate();
+                }
+                // Thu hồi các phiên đăng nhập cũ sau khi đổi mật khẩu
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE dbo.PhienDangNhap SET DaThuHoi = 1 WHERE MaTaiKhoan = ?")) {
+                    ps.setInt(1, accountId);
+                    ps.executeUpdate();
+                }
+                conn.commit();
+            } catch (SQLException ex) {
+                conn.rollback();
+                throw ex;
+            } finally {
+                conn.setAutoCommit(true);
             }
             recordAuditLogAsync(null, "Bảo mật", email, "Đã thay đổi mật khẩu tài khoản");
             return new ActionResult(true, "Đổi mật khẩu thành công!");
@@ -1403,25 +1503,30 @@ public final class QuanLyCsdlSql {
         }
     }
 
+    public void markContactConnectedSync(int accountId, String address, int port) {
+        if (!isOnline() || accountId <= 0 || address == null || address.isBlank()) {
+            return;
+        }
+        String sql = """
+                UPDATE dbo.DanhBaOnline
+                SET LanKetNoiCuoi = SYSDATETIME()
+                WHERE MaTaiKhoan = ? AND DiaChiKetNoi = ? AND CongKetNoi = ?
+                """;
+        try (Connection conn = openConnection(config.getDatabaseName());
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, accountId);
+            ps.setString(2, truncate(address.trim(), 150));
+            ps.setInt(3, port);
+            ps.executeUpdate();
+        } catch (SQLException ignored) {
+        }
+    }
+
     public void markContactConnectedAsync(int accountId, String address, int port) {
         if (!isOnline() || accountId <= 0 || address == null || address.isBlank()) {
             return;
         }
-        submitDbTask(() -> {
-            String sql = """
-                    UPDATE dbo.DanhBaOnline
-                    SET LanKetNoiCuoi = SYSDATETIME()
-                    WHERE MaTaiKhoan = ? AND DiaChiKetNoi = ? AND CongKetNoi = ?
-                    """;
-            try (Connection conn = openConnection(config.getDatabaseName());
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setInt(1, accountId);
-                ps.setString(2, truncate(address.trim(), 150));
-                ps.setInt(3, port);
-                ps.executeUpdate();
-            } catch (SQLException ignored) {
-            }
-        });
+        submitDbTask(() -> markContactConnectedSync(accountId, address, port));
     }
 
     public boolean deleteAccountForTest(String emailRaw) {
@@ -1452,8 +1557,9 @@ public final class QuanLyCsdlSql {
         if (!isOnline()) {
             return -1L;
         }
-        String safeSeverity = switch (severity == null ? "" : severity.toUpperCase()) {
-            case "NGHIEM_TRONG", "CAO", "TRUNG_BINH", "THAP" -> severity.toUpperCase();
+        String normSev = severity == null ? "" : severity.toUpperCase(java.util.Locale.ROOT);
+        String safeSeverity = switch (normSev) {
+            case "NGHIEM_TRONG", "CAO", "TRUNG_BINH", "THAP" -> normSev;
             default -> "THAP";
         };
         int clampedScore = Math.max(0, Math.min(100, riskScore));

@@ -16,6 +16,7 @@ public enum LoaiGoiTin {
     SYSTEM_SHORTCUT((byte) 0x14),
     MONITOR_SELECT((byte) 0x16),
     ANNOTATION_EVENT((byte) 0x17),
+    TEXT_INPUT((byte) 0x18),
 
     // Stream & permission negotiation (+ TCP/WebSocket dirty-tile fallback for cross-network Internet sessions)
     STREAM_CONFIG((byte) 0x20),

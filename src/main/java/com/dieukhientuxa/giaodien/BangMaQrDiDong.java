@@ -53,7 +53,7 @@ public final class BangMaQrDiDong extends JPanel {
     private final StatusBadge mobileStatusBadge = new StatusBadge("Đang tạm tắt", ChuDeGiaoDien.TEXT_MUTED);
     private final JComboBox<String> lanIpCombo = new JComboBox<>();
     private final ModernTextField webPortField = new ModernTextField("8080", "8080", 5, ChuDeGiaoDien.FONT_MONO);
-    private final JCheckBox embedPinCheck = new JCheckBox("Tự động kèm mã PIN bảo mật trong mã QR", true);
+    private final JCheckBox embedPinCheck = new JCheckBox("Tự động kèm mã PIN trong mã QR", true);
     private final JLabel qrImageHolder = new JLabel("", SwingConstants.CENTER);
     private final ModernTextField urlReadoutField = new ModernTextField("", "", 22, ChuDeGiaoDien.FONT_MONO);
 
@@ -64,6 +64,10 @@ public final class BangMaQrDiDong extends JPanel {
             "Bật QR 4G / Khác mạng", BieuTuongVector.of(BieuTuongVector.Kind.GLOBE), ButtonVariant.PRIMARY);
     private final ModernButton kickMobileBtn = new ModernButton(
             "Ngắt ĐT", BieuTuongVector.of(BieuTuongVector.Kind.DISCONNECT), ButtonVariant.DANGER);
+    private int lastSyncedWebPort = -1;
+    private boolean tunnelStarting = false;
+    private boolean updatingLanCombo = false;
+    private Timer copyFeedbackTimer;
 
     public BangMaQrDiDong(MayChuDieuKhien hostServer, Runnable onStartServerRequested, Runnable onToggleInternetTunnel) {
         super(new BorderLayout(0, 20));
@@ -105,12 +109,12 @@ public final class BangMaQrDiDong extends JPanel {
         header.add(mobileStatusBadge, BorderLayout.EAST);
         add(header, BorderLayout.NORTH);
 
-        // Asymmetric split: 368px QR Passcard on left + Fluid configuration & guide card on right
-        JPanel split = new JPanel(new BorderLayout(20, 0));
+        // Asymmetric split: 326px QR Passcard on left + Fluid configuration & guide card on right
+        JPanel split = new JPanel(new BorderLayout(18, 0));
         split.setOpaque(false);
 
         SurfaceCard qrCard = buildQrPasscard();
-        qrCard.setPreferredSize(new Dimension(368, 0));
+        qrCard.setPreferredSize(new Dimension(326, 0));
         split.add(qrCard, BorderLayout.WEST);
         split.add(buildControlAndGuideCard(), BorderLayout.CENTER);
 
@@ -187,8 +191,8 @@ public final class BangMaQrDiDong extends JPanel {
             }
         };
         viewfinderFrame.setOpaque(false);
-        viewfinderFrame.setBorder(BorderFactory.createEmptyBorder(16, 16, 16, 16));
-        qrImageHolder.setPreferredSize(new Dimension(216, 216));
+        viewfinderFrame.setBorder(BorderFactory.createEmptyBorder(14, 14, 14, 14));
+        qrImageHolder.setPreferredSize(new Dimension(196, 196));
         viewfinderFrame.add(qrImageHolder, BorderLayout.CENTER);
         stageWrap.add(viewfinderFrame);
         qrCard.add(stageWrap, BorderLayout.CENTER);
@@ -211,18 +215,24 @@ public final class BangMaQrDiDong extends JPanel {
         linkBtns.setOpaque(false);
         linkBtns.setAlignmentX(LEFT_ALIGNMENT);
 
-        ModernButton copyUrlBtn = new ModernButton("Sao chép link", BieuTuongVector.of(BieuTuongVector.Kind.COPY), ButtonVariant.SECONDARY);
+        ModernButton copyUrlBtn = new ModernButton("Chép link", BieuTuongVector.of(BieuTuongVector.Kind.COPY), ButtonVariant.SECONDARY);
+        copyUrlBtn.setBorder(BorderFactory.createEmptyBorder(7, 8, 7, 8));
         copyUrlBtn.addActionListener(e -> {
             Toolkit.getDefaultToolkit().getSystemClipboard()
                     .setContents(new StringSelection(urlReadoutField.getText()), null);
-            copyUrlBtn.setText("Đã chép link");
-            Timer t = new Timer(1600, ev -> copyUrlBtn.setText("Sao chép link"));
-            t.setRepeats(false);
-            t.start();
+            copyUrlBtn.setText("Đã chép");
+            if (copyFeedbackTimer != null) {
+                copyFeedbackTimer.stop();
+            }
+            copyFeedbackTimer = new Timer(1600, ev -> copyUrlBtn.setText("Chép link"));
+            copyFeedbackTimer.setRepeats(false);
+            copyFeedbackTimer.start();
         });
         linkBtns.add(copyUrlBtn);
 
-        ModernButton testBrowserBtn = new ModernButton("Mở thử trên PC", BieuTuongVector.of(BieuTuongVector.Kind.CONNECT), ButtonVariant.SECONDARY);
+        ModernButton testBrowserBtn = new ModernButton("Mở trên PC", BieuTuongVector.of(BieuTuongVector.Kind.CONNECT), ButtonVariant.SECONDARY);
+        testBrowserBtn.setBorder(BorderFactory.createEmptyBorder(7, 8, 7, 8));
+        testBrowserBtn.setToolTipText("Mở thử giao diện điều khiển di động trên trình duyệt máy tính");
         testBrowserBtn.addActionListener(e -> openInLocalBrowser());
         linkBtns.add(testBrowserBtn);
 
@@ -280,6 +290,8 @@ public final class BangMaQrDiDong extends JPanel {
         phoneTitle.setAlignmentX(LEFT_ALIGNMENT);
         activePhoneLabel.setFont(ChuDeGiaoDien.FONT_BODY_MEDIUM);
         activePhoneLabel.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
+        activePhoneLabel.setMinimumSize(new Dimension(0, 18));
+        activePhoneLabel.setToolTipText(activePhoneLabel.getText());
         activePhoneLabel.setAlignmentX(LEFT_ALIGNMENT);
         phoneTextCol.add(phoneTitle);
         phoneTextCol.add(Box.createVerticalStrut(4));
@@ -329,19 +341,25 @@ public final class BangMaQrDiDong extends JPanel {
 
         nc.gridy = 1;
         nc.gridx = 0;
-        nc.insets = new Insets(0, 0, 0, 12);
-        lanIpCombo.setPreferredSize(new Dimension(180, 36));
-        lanIpCombo.addActionListener(e -> refreshQrAndState());
+        nc.insets = new Insets(0, 0, 0, 10);
+        lanIpCombo.setMinimumSize(new Dimension(110, 36));
+        lanIpCombo.setPreferredSize(new Dimension(150, 36));
+        lanIpCombo.addActionListener(e -> {
+            if (!updatingLanCombo) {
+                refreshQrAndState();
+            }
+        });
         netGrid.add(lanIpCombo, nc);
 
         nc.gridx = 1;
-        nc.insets = new Insets(0, 0, 0, 12);
-        webPortField.setPreferredSize(new Dimension(76, 36));
+        nc.insets = new Insets(0, 0, 0, 10);
+        webPortField.setPreferredSize(new Dimension(68, 36));
         netGrid.add(webPortField, nc);
 
         nc.gridx = 2;
         nc.insets = new Insets(0, 0, 0, 0);
-        ModernButton refreshIpBtn = new ModernButton("Làm mới IP", BieuTuongVector.of(BieuTuongVector.Kind.REFRESH), ButtonVariant.SECONDARY);
+        ModernButton refreshIpBtn = new ModernButton("Làm mới", BieuTuongVector.of(BieuTuongVector.Kind.REFRESH), ButtonVariant.SECONDARY);
+        refreshIpBtn.setToolTipText("Làm mới danh sách địa chỉ IP Wi-Fi / LAN");
         refreshIpBtn.addActionListener(e -> reloadLanIps());
         netGrid.add(refreshIpBtn, nc);
 
@@ -385,11 +403,45 @@ public final class BangMaQrDiDong extends JPanel {
             if (hostServer != null) {
                 try {
                     int wp = Integer.parseInt(webPortField.getText().trim());
-                    hostServer.setMobileWebPort(wp);
-                } catch (NumberFormatException ignored) {
+                    if (wp < 1024 || wp > 65535) {
+                        JOptionPane.showMessageDialog(this, "Cổng Web phải nằm trong khoảng 1024 - 65535.", "Cổng không hợp lệ", JOptionPane.WARNING_MESSAGE);
+                        return;
+                    }
+                    if (hostServer.isRunning()) {
+                        int oldPort = hostServer.getMobileGateway().getListenPort();
+                        boolean needRestart = !hostServer.getMobileGateway().isRunning() || oldPort != wp;
+                        if (needRestart) {
+                            boolean hadTunnel = hostServer.getInternetTunnel().isActive()
+                                    || !hostServer.getInternetTunnel().getCurrentDomain().isBlank();
+                            hostServer.restartMobileGateway(wp);
+                            lastSyncedWebPort = wp;
+                            if (hadTunnel && oldPort != wp && onToggleInternetTunnel != null) {
+                                onToggleInternetTunnel.run();
+                                JOptionPane.showMessageDialog(this,
+                                        "Đã đổi cổng Web sang :" + wp + " và tự tắt kênh 4G cũ.\n"
+                                                + "Hãy bấm \"Bật QR 4G / Khác mạng\" lại nếu bạn cần tạo mã QR 4G cho cổng mới.",
+                                        "Đã cập nhật cổng Web", JOptionPane.INFORMATION_MESSAGE);
+                            }
+                        }
+                    } else {
+                        hostServer.setMobileWebPort(wp);
+                        if (onStartServerRequested != null) {
+                            onStartServerRequested.run();
+                        }
+                        if (hostServer.isRunning() && !hostServer.getMobileGateway().isRunning()) {
+                            JOptionPane.showMessageDialog(this,
+                                    "Máy chủ TCP đã mở nhưng cổng Web :" + wp + " đang bận.\nHãy nhập cổng Web khác (ví dụ 8081) rồi bấm Bật cổng Web.",
+                                    "Cổng Web đang bận", JOptionPane.ERROR_MESSAGE);
+                        }
+                    }
+                } catch (NumberFormatException ex) {
+                    JOptionPane.showMessageDialog(this, "Cổng Web phải là con số (ví dụ: 8080).", "Sai định dạng cổng", JOptionPane.WARNING_MESSAGE);
+                    return;
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(this, "Không thể mở cổng Web: " + ex.getMessage(), "Cổng đang bận", JOptionPane.ERROR_MESSAGE);
+                    return;
                 }
-            }
-            if (onStartServerRequested != null) {
+            } else if (onStartServerRequested != null) {
                 onStartServerRequested.run();
             }
             refreshQrAndState();
@@ -431,11 +483,37 @@ public final class BangMaQrDiDong extends JPanel {
     }
 
     private void reloadLanIps() {
-        lanIpCombo.removeAllItems();
-        for (String ip : TienIchMang.discoverLocalIpv4Addresses()) {
-            lanIpCombo.addItem(ip);
-        }
+        reloadLanIpsQuietly();
         refreshQrAndState();
+    }
+
+    public void reloadLanIpsQuietly() {
+        String current = (String) lanIpCombo.getSelectedItem();
+        List<String> ips = TienIchMang.discoverLocalIpv4Addresses();
+        updatingLanCombo = true;
+        try {
+            lanIpCombo.removeAllItems();
+            for (String ip : ips) {
+                lanIpCombo.addItem(ip);
+            }
+            if (current != null && ips.contains(current)) {
+                lanIpCombo.setSelectedItem(current);
+            }
+        } finally {
+            updatingLanCombo = false;
+        }
+    }
+
+    public void setTunnelStartingUi(boolean starting) {
+        this.tunnelStarting = starting;
+        if (starting) {
+            internet4gBtn.setEnabled(false);
+            internet4gBtn.setText("Đang mở kênh 4G...");
+            internet4gBtn.setVariant(ButtonVariant.SECONDARY);
+        } else {
+            internet4gBtn.setEnabled(true);
+            refreshQrAndState();
+        }
     }
 
     public void refreshQrAndState() {
@@ -444,7 +522,10 @@ public final class BangMaQrDiDong extends JPanel {
             ip = "127.0.0.1";
         }
         int port = hostServer != null ? hostServer.getMobileGateway().getListenPort() : 8080;
-        webPortField.setText(String.valueOf(port));
+        if (port != lastSyncedWebPort && !webPortField.hasFocus()) {
+            webPortField.setText(String.valueOf(port));
+            lastSyncedWebPort = port;
+        }
 
         String publicHttps = (hostServer != null) ? hostServer.getInternetTunnel().getCurrentHttpsUrl() : "";
         boolean tunnelActive = publicHttps != null && !publicHttps.isBlank();
@@ -452,38 +533,51 @@ public final class BangMaQrDiDong extends JPanel {
         String url;
         if (tunnelActive) {
             url = publicHttps;
-            internet4gBtn.setText("Tắt chế độ QR 4G / Khác mạng");
-            internet4gBtn.setVariant(ButtonVariant.DANGER);
+            if (!tunnelStarting) {
+                internet4gBtn.setEnabled(true);
+                internet4gBtn.setText("Tắt QR 4G / Internet");
+                internet4gBtn.setVariant(ButtonVariant.DANGER);
+            }
         } else {
             url = "http://" + ip + ":" + port;
-            internet4gBtn.setText("Bật QR 4G / Khác mạng");
-            internet4gBtn.setVariant(ButtonVariant.PRIMARY);
+            if (!tunnelStarting) {
+                internet4gBtn.setEnabled(true);
+                internet4gBtn.setText("Bật QR 4G / Khác mạng");
+                internet4gBtn.setVariant(ButtonVariant.PRIMARY);
+            }
         }
         if (embedPinCheck.isSelected() && hostServer != null) {
             url += "/?pin=" + hostServer.getSecurityPin();
         }
         urlReadoutField.setText(url);
 
-        BufferedImage qr = BoTaoMaQr.generateQrImage(url, 216);
+        BufferedImage qr = BoTaoMaQr.generateQrImage(url, 196);
         qrImageHolder.setIcon(new ImageIcon(qr));
 
         if (hostServer != null && hostServer.getMobileGateway().isRunning()) {
-            startGatewayBtn.setText("Cổng :" + port + " đang mở");
+            startGatewayBtn.setText("Áp dụng :" + port);
             startGatewayBtn.setVariant(ButtonVariant.SECONDARY);
+            startGatewayBtn.setToolTipText("Bấm sau khi đổi số cổng Web để áp dụng cổng mới");
             if (hostServer.getMobileGateway().hasActiveMobileClient()) {
                 String phone = hostServer.getMobileGateway().getActiveMobileName();
                 mobileStatusBadge.updateStatus("Đang kết nối: " + phone, ChuDeGiaoDien.STATUS_LIVE);
-                activePhoneLabel.setText(phone + " • " + hostServer.getPermissionMode().getDisplayName());
+                String statusText = phone + " • " + hostServer.getPermissionMode().getDisplayName();
+                activePhoneLabel.setText(statusText);
+                activePhoneLabel.setToolTipText(statusText);
                 activePhoneLabel.setForeground(ChuDeGiaoDien.STATUS_LIVE);
                 kickMobileBtn.setEnabled(true);
             } else if (tunnelActive) {
                 mobileStatusBadge.updateStatus("Sẵn sàng qua 4G / Internet", ChuDeGiaoDien.STATUS_LIVE);
-                activePhoneLabel.setText("Đường truyền 4G đang mở — Điện thoại khác mạng quét QR được ngay");
+                String statusText = "Đường truyền 4G đang mở — Điện thoại khác mạng quét QR được ngay";
+                activePhoneLabel.setText(statusText);
+                activePhoneLabel.setToolTipText(statusText);
                 activePhoneLabel.setForeground(ChuDeGiaoDien.ACCENT);
                 kickMobileBtn.setEnabled(false);
             } else {
                 mobileStatusBadge.updateStatus("Sẵn sàng (Wi-Fi nội bộ)", ChuDeGiaoDien.STATUS_LIVE);
-                activePhoneLabel.setText("Đang chờ quét QR trong cùng mạng Wi-Fi (cổng " + port + ")");
+                String statusText = "Đang chờ quét QR trong cùng mạng Wi-Fi (cổng " + port + ")";
+                activePhoneLabel.setText(statusText);
+                activePhoneLabel.setToolTipText(statusText);
                 activePhoneLabel.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
                 kickMobileBtn.setEnabled(false);
             }
@@ -491,7 +585,9 @@ public final class BangMaQrDiDong extends JPanel {
             mobileStatusBadge.updateStatus("Đang tạm tắt", ChuDeGiaoDien.TEXT_MUTED);
             startGatewayBtn.setText("Bật cổng Web");
             startGatewayBtn.setVariant(ButtonVariant.ACCENT);
-            activePhoneLabel.setText("Đang tạm tắt — Bấm Bật cổng Web bên dưới");
+            String statusText = "Đang tạm tắt — Bấm Bật cổng Web bên dưới";
+            activePhoneLabel.setText(statusText);
+            activePhoneLabel.setToolTipText(statusText);
             activePhoneLabel.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
             kickMobileBtn.setEnabled(false);
         }
@@ -502,6 +598,13 @@ public final class BangMaQrDiDong extends JPanel {
             if (hostServer != null && !hostServer.isRunning() && onStartServerRequested != null) {
                 onStartServerRequested.run();
                 refreshQrAndState();
+            }
+            if (hostServer != null && !hostServer.getMobileGateway().isRunning()) {
+                JOptionPane.showMessageDialog(this,
+                        "Cổng Web di động chưa mở (cổng " + webPortField.getText().trim() + " có thể đang bận).\n"
+                                + "Hãy bấm \"Bật cổng Web\" hoặc đổi sang cổng khác trước khi mở trình duyệt.",
+                        "Cổng Web chưa sẵn sàng", JOptionPane.WARNING_MESSAGE);
+                return;
             }
             Desktop.getDesktop().browse(URI.create(urlReadoutField.getText()));
         } catch (Exception ex) {
