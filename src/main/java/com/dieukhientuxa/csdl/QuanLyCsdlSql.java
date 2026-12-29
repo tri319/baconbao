@@ -127,8 +127,21 @@ public final class QuanLyCsdlSql {
             String address,
             int port,
             String note,
-            String lastConnectedAt
+            String lastConnectedAt,
+            boolean shared,
+            String ownerName
     ) {
+        public ContactRow(
+                int contactId,
+                int accountId,
+                String alias,
+                String groupName,
+                String address,
+                int port,
+                String note,
+                String lastConnectedAt) {
+            this(contactId, accountId, alias, groupName, address, port, note, lastConnectedAt, false, "");
+        }
     }
 
     public record AnomalyAlertRow(
@@ -194,12 +207,14 @@ public final class QuanLyCsdlSql {
             return false;
         }
 
-        // Thử tạo CSDL nếu chưa tồn tại (bỏ qua nếu tài khoản không có quyền trên master)
-        try (Connection masterConn = openConnection("master");
-             Statement st = masterConn.createStatement()) {
-            String dbName = sanitizeIdentifier(config.getDatabaseName());
-            st.execute("IF DB_ID(N'" + dbName + "') IS NULL CREATE DATABASE [" + dbName + "]");
-        } catch (SQLException ignored) {
+        // Chỉ thử tạo CSDL trên máy cục bộ (tránh kết nối "master" lỗi trên hosting SQL Server online như MonsterASP.NET)
+        if (config.isLocalHost()) {
+            try (Connection masterConn = openConnection("master");
+                 Statement st = masterConn.createStatement()) {
+                String dbName = sanitizeIdentifier(config.getDatabaseName());
+                st.execute("IF DB_ID(N'" + dbName + "') IS NULL CREATE DATABASE [" + dbName + "]");
+            } catch (SQLException ignored) {
+            }
         }
 
         try (Connection conn = openConnection(config.getDatabaseName())) {
@@ -427,11 +442,17 @@ public final class QuanLyCsdlSql {
                             CongKetNoi    INT               NOT NULL CONSTRAINT DF_DanhBaOnline_Cong DEFAULT 9500
                                           CONSTRAINT CK_DanhBaOnline_Cong CHECK (CongKetNoi BETWEEN 1 AND 65535),
                             GhiChu        NVARCHAR(255)     NULL,
+                            LaDungChung   BIT               NOT NULL CONSTRAINT DF_DanhBaOnline_LaDungChung DEFAULT 0,
                             LanKetNoiCuoi DATETIME2(0)      NULL,
                             NgayTao       DATETIME2(0)      NOT NULL CONSTRAINT DF_DanhBaOnline_NgayTao DEFAULT SYSDATETIME(),
                             CONSTRAINT FK_DanhBaOnline_TaiKhoan FOREIGN KEY (MaTaiKhoan) REFERENCES dbo.TaiKhoanNguoiDung(MaTaiKhoan) ON DELETE CASCADE,
                             CONSTRAINT UQ_DanhBaOnline_TaiKhoan_DiaChi UNIQUE (MaTaiKhoan, DiaChiKetNoi, CongKetNoi)
                         );
+                    END
+                    ELSE
+                    BEGIN
+                        IF COL_LENGTH(N'dbo.DanhBaOnline', N'LaDungChung') IS NULL
+                            ALTER TABLE dbo.DanhBaOnline ADD LaDungChung BIT NOT NULL CONSTRAINT DF_DanhBaOnline_LaDungChung DEFAULT 0;
                     END
                     """);
 
@@ -468,6 +489,7 @@ public final class QuanLyCsdlSql {
                         db.DiaChiKetNoi,
                         db.CongKetNoi,
                         db.GhiChu,
+                        db.LaDungChung,
                         db.LanKetNoiCuoi,
                         db.NgayTao
                     FROM dbo.DanhBaOnline db
@@ -550,6 +572,8 @@ public final class QuanLyCsdlSql {
                         CREATE INDEX IX_MaKhoiPhuc_TaiKhoan ON dbo.MaKhoiPhucMatKhau(MaTaiKhoan, DaSuDung, HetHanLuc DESC);
                     IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_DanhBaOnline_TaiKhoan_Nhom' AND object_id = OBJECT_ID(N'dbo.DanhBaOnline'))
                         CREATE INDEX IX_DanhBaOnline_TaiKhoan_Nhom ON dbo.DanhBaOnline(MaTaiKhoan, NhomLienHe, TenGoiNho);
+                    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_DanhBaOnline_DungChung' AND object_id = OBJECT_ID(N'dbo.DanhBaOnline'))
+                        CREATE INDEX IX_DanhBaOnline_DungChung ON dbo.DanhBaOnline(LaDungChung, NhomLienHe, TenGoiNho);
                     IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_CanhBaoAi_TaoLuc' AND object_id = OBJECT_ID(N'dbo.CanhBaoBatThuongAi'))
                         CREATE INDEX IX_CanhBaoAi_TaoLuc ON dbo.CanhBaoBatThuongAi(DaXuLy, TaoLuc DESC);
                     IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_TomTatAi_TaoLuc' AND object_id = OBJECT_ID(N'dbo.TomTatPhienAi'))
@@ -1158,6 +1182,14 @@ public final class QuanLyCsdlSql {
         if (!isOnline()) {
             return new ResetCodeResult(false, "Chưa kết nối SQL Server.", null);
         }
+        // Không trả mã OTP trực tiếp lên giao diện khi dùng CSDL online chung để tránh đặt lại mật khẩu hộ tài khoản khác
+        if (!config.isLocalHost()) {
+            return new ResetCodeResult(
+                    false,
+                    "Đang dùng CSDL online chung (chưa cấu hình máy chủ gửi email SMTP) nên tạm khóa chức năng tạo mã OTP trực tiếp để bảo vệ tài khoản. Vui lòng liên hệ quản trị viên.",
+                    null
+            );
+        }
         String email = BoMaHoaMatKhau.normalizeEmail(emailRaw);
         if (!BoMaHoaMatKhau.isValidEmail(email)) {
             return new ResetCodeResult(false, "Vui lòng nhập địa chỉ Email hợp lệ.", null);
@@ -1380,10 +1412,10 @@ public final class QuanLyCsdlSql {
             return rows;
         }
         String sql = """
-                SELECT MaLienHe, MaTaiKhoan, TenGoiNho, NhomLienHe, DiaChiKetNoi, CongKetNoi, GhiChu, LanKetNoiCuoi
+                SELECT MaLienHe, MaTaiKhoan, TenChuTaiKhoan, TenGoiNho, NhomLienHe, DiaChiKetNoi, CongKetNoi, GhiChu, LaDungChung, LanKetNoiCuoi
                 FROM dbo.vw_DanhBaOnlineChiTiet
-                WHERE MaTaiKhoan = ?
-                ORDER BY NhomLienHe ASC, TenGoiNho ASC
+                WHERE MaTaiKhoan = ? OR LaDungChung = 1
+                ORDER BY LaDungChung DESC, NhomLienHe ASC, TenGoiNho ASC
                 """;
         try (Connection conn = openConnection(config.getDatabaseName());
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -1391,6 +1423,7 @@ public final class QuanLyCsdlSql {
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     Timestamp last = rs.getTimestamp("LanKetNoiCuoi");
+                    String owner = rs.getString("TenChuTaiKhoan");
                     rows.add(new ContactRow(
                             rs.getInt("MaLienHe"),
                             rs.getInt("MaTaiKhoan"),
@@ -1399,7 +1432,9 @@ public final class QuanLyCsdlSql {
                             rs.getString("DiaChiKetNoi"),
                             rs.getInt("CongKetNoi"),
                             rs.getString("GhiChu") == null ? "" : rs.getString("GhiChu"),
-                            last != null ? last.toLocalDateTime().format(TS_FMT) : "Chưa kết nối"
+                            last != null ? last.toLocalDateTime().format(TS_FMT) : "Chưa kết nối",
+                            rs.getBoolean("LaDungChung"),
+                            owner == null ? "" : owner
                     ));
                 }
             }
@@ -1409,6 +1444,10 @@ public final class QuanLyCsdlSql {
     }
 
     public ActionResult addOnlineContact(int accountId, String alias, String groupName, String address, int port, String note) {
+        return addOnlineContact(accountId, alias, groupName, address, port, note, false);
+    }
+
+    public ActionResult addOnlineContact(int accountId, String alias, String groupName, String address, int port, String note, boolean shared) {
         if (!isOnline() || accountId <= 0) {
             return new ActionResult(false, "Chưa đăng nhập hoặc mất kết nối SQL Server.");
         }
@@ -1425,8 +1464,8 @@ public final class QuanLyCsdlSql {
             return new ActionResult(false, "Cổng kết nối phải nằm trong khoảng 1 - 65535.");
         }
         String sql = """
-                INSERT INTO dbo.DanhBaOnline (MaTaiKhoan, TenGoiNho, NhomLienHe, DiaChiKetNoi, CongKetNoi, GhiChu)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO dbo.DanhBaOnline (MaTaiKhoan, TenGoiNho, NhomLienHe, DiaChiKetNoi, CongKetNoi, GhiChu, LaDungChung)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """;
         try (Connection conn = openConnection(config.getDatabaseName());
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -1436,8 +1475,11 @@ public final class QuanLyCsdlSql {
             ps.setString(4, truncate(safeAddr, 150));
             ps.setInt(5, port);
             ps.setString(6, note == null || note.isBlank() ? null : truncate(note.trim(), 255));
+            ps.setBoolean(7, shared);
             ps.executeUpdate();
-            return new ActionResult(true, "Đã thêm máy \"" + safeAlias + "\" vào danh sách thiết bị.");
+            return new ActionResult(true, shared
+                    ? "Đã thêm máy \"" + safeAlias + "\" vào danh bạ dùng chung cho nhóm."
+                    : "Đã thêm máy \"" + safeAlias + "\" vào danh bạ cá nhân.");
         } catch (SQLException ex) {
             if (ex.getErrorCode() == 2627 || ex.getErrorCode() == 2601) {
                 return new ActionResult(false, "Địa chỉ và cổng này đã tồn tại trong danh bạ của bạn.");
@@ -1447,6 +1489,10 @@ public final class QuanLyCsdlSql {
     }
 
     public ActionResult updateOnlineContact(int accountId, int contactId, String alias, String groupName, String address, int port, String note) {
+        return updateOnlineContact(accountId, contactId, alias, groupName, address, port, note, false);
+    }
+
+    public ActionResult updateOnlineContact(int accountId, int contactId, String alias, String groupName, String address, int port, String note, boolean shared) {
         if (!isOnline() || accountId <= 0 || contactId <= 0) {
             return new ActionResult(false, "Không hợp lệ hoặc mất kết nối SQL Server.");
         }
@@ -1461,7 +1507,7 @@ public final class QuanLyCsdlSql {
         }
         String sql = """
                 UPDATE dbo.DanhBaOnline
-                SET TenGoiNho = ?, NhomLienHe = ?, DiaChiKetNoi = ?, CongKetNoi = ?, GhiChu = ?
+                SET TenGoiNho = ?, NhomLienHe = ?, DiaChiKetNoi = ?, CongKetNoi = ?, GhiChu = ?, LaDungChung = ?
                 WHERE MaLienHe = ? AND MaTaiKhoan = ?
                 """;
         try (Connection conn = openConnection(config.getDatabaseName());
@@ -1471,12 +1517,13 @@ public final class QuanLyCsdlSql {
             ps.setString(3, truncate(safeAddr, 150));
             ps.setInt(4, port);
             ps.setString(5, note == null || note.isBlank() ? null : truncate(note.trim(), 255));
-            ps.setInt(6, contactId);
-            ps.setInt(7, accountId);
+            ps.setBoolean(6, shared);
+            ps.setInt(7, contactId);
+            ps.setInt(8, accountId);
             int affected = ps.executeUpdate();
             return affected > 0
                     ? new ActionResult(true, "Đã cập nhật thông tin máy trong danh bạ.")
-                    : new ActionResult(false, "Không tìm thấy liên hệ cần sửa.");
+                    : new ActionResult(false, "Chỉ người tạo liên hệ này mới có quyền chỉnh sửa.");
         } catch (SQLException ex) {
             if (ex.getErrorCode() == 2627 || ex.getErrorCode() == 2601) {
                 return new ActionResult(false, "Địa chỉ và cổng này đã trùng với một máy khác trong danh bạ.");
@@ -1497,7 +1544,7 @@ public final class QuanLyCsdlSql {
             int affected = ps.executeUpdate();
             return affected > 0
                     ? new ActionResult(true, "Đã xóa máy khỏi danh sách thiết bị.")
-                    : new ActionResult(false, "Không tìm thấy liên hệ cần xóa.");
+                    : new ActionResult(false, "Chỉ người tạo liên hệ này mới có quyền xóa.");
         } catch (SQLException ex) {
             return new ActionResult(false, "Lỗi SQL Server: " + ex.getMessage());
         }
@@ -1510,7 +1557,7 @@ public final class QuanLyCsdlSql {
         String sql = """
                 UPDATE dbo.DanhBaOnline
                 SET LanKetNoiCuoi = SYSDATETIME()
-                WHERE MaTaiKhoan = ? AND DiaChiKetNoi = ? AND CongKetNoi = ?
+                WHERE (MaTaiKhoan = ? OR LaDungChung = 1) AND DiaChiKetNoi = ? AND CongKetNoi = ?
                 """;
         try (Connection conn = openConnection(config.getDatabaseName());
              PreparedStatement ps = conn.prepareStatement(sql)) {

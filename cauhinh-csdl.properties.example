@@ -1,0 +1,17 @@
+# Mau cau hinh CSDL SQL Server dung chung online (vi du MonsterASP.NET).
+# Chep tep nay thanh "cauhinh-csdl.properties" va dien thong tin cua ban.
+# Khuyen nghi: KHONG day tep "cauhinh-csdl.properties" chua mat khau len Git.
+# Co the ghi de bang bien moi truong: DKTX_DB_HOST, DKTX_DB_PORT, DKTX_DB_NAME,
+# DKTX_DB_USER, DKTX_DB_PASSWORD, DKTX_DB_TRUST_CERT, DKTX_DB_ENABLED.
+
+db.enabled=true
+db.host=dbXXXX.public.databaseasp.net
+db.port=1433
+db.name=dbXXXX
+db.user=dbXXXX
+db.password=
+db.trustServerCertificate=true
+
+# Dia chi May chu Trung gian Relay tu host (ASP.NET Core 9 tren MonsterASP.NET).
+# Bo trong neu muon quay ve Pinggy/Serveo/localhost.run. Co the ghi de bang DKTX_RELAY_URL.
+# relay.url=https://ten-site.runasp.net

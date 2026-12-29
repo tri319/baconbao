@@ -6,6 +6,7 @@ import com.dieukhientuxa.didong.CongWebDiDong;
 import com.dieukhientuxa.mohinh.CheDoQuyen;
 import com.dieukhientuxa.mohinh.ThongKeLuong;
 import com.dieukhientuxa.mang.BoTruyenTepTin;
+import com.dieukhientuxa.mang.DichVuRelayTuHost;
 import com.dieukhientuxa.mang.DichVuXuyenMang;
 import com.dieukhientuxa.mang.DichVuQuetMangLan;
 import com.dieukhientuxa.giaothuc.LoaiGoiTin;
@@ -96,6 +97,7 @@ public final class MayChuDieuKhien {
     private final AtomicLong receivedAudioFrames = new AtomicLong(0);
     private final DichVuQuetMangLan discoveryService = new DichVuQuetMangLan();
     private final DichVuXuyenMang internetTunnel = new DichVuXuyenMang();
+    private final DichVuRelayTuHost relayClient = new DichVuRelayTuHost();
     private final BoGioiHanThuSai pinRateLimiter = new BoGioiHanThuSai();
     private final CongWebDiDong mobileGateway;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -275,6 +277,25 @@ public final class MayChuDieuKhien {
 
     public DichVuXuyenMang getInternetTunnel() {
         return internetTunnel;
+    }
+
+    public DichVuRelayTuHost getRelayClient() {
+        return relayClient;
+    }
+
+    public String getConfiguredRelayUrl() {
+        if (dbManager != null && dbManager.getConfig() != null) {
+            return dbManager.getConfig().getRelayUrl();
+        }
+        return "";
+    }
+
+    public void acceptRelayDesktopClient(
+            Closeable transportClose,
+            String remoteIp,
+            DataInputStream in,
+            DataOutputStream out) {
+        handleTunneledDesktopClient(transportClose, remoteIp, in, out);
     }
 
     public boolean hasAnyRemoteController() {
@@ -584,6 +605,7 @@ public final class MayChuDieuKhien {
         }
         discoveryService.stopResponder();
         internetTunnel.stop();
+        relayClient.stop();
         mobileGateway.stop();
         hostVoiceEngine.stopCall();
         privacyCurtain.setPrivacyActive(false, "");

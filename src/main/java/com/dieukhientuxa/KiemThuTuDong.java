@@ -415,7 +415,9 @@ public final class KiemThuTuDong {
 
     private static void testAccountLoginAndOnlineContacts(QuanLyCsdlSql db) {
         String testEmail = "kiemthu_danhba_3nf@dieukhientuxa.local";
+        String friendEmail = "kiemthu_banbe_3nf@dieukhientuxa.local";
         db.deleteAccountForTest(testEmail);
+        db.deleteAccountForTest(friendEmail);
         try {
             // 1. Register
             QuanLyCsdlSql.AuthResult reg = db.registerAccount(
@@ -452,18 +454,55 @@ public final class KiemThuTuDong {
             // 7. Online Contacts CRUD
             assertCondition(db.addOnlineContact(accountId, "Máy văn phòng", "Công ty", "192.168.1.99", 9500, "Tầng 2").success(),
                     "Add contact failed");
-            List<QuanLyCsdlSql.ContactRow> contacts = db.queryOnlineContacts(accountId);
+            List<QuanLyCsdlSql.ContactRow> contacts = db.queryOnlineContacts(accountId).stream()
+                    .filter(c -> c.accountId() == accountId)
+                    .toList();
             assertCondition(contacts.size() == 1 && "Máy văn phòng".equals(contacts.get(0).alias()),
                     "Query contacts mismatch");
             int contactId = contacts.get(0).contactId();
             assertCondition(db.updateOnlineContact(accountId, contactId, "Máy phòng họp", "Công ty", "192.168.1.100", 9500, "Đã sửa").success(),
                     "Update contact failed");
-            assertCondition("Máy phòng họp".equals(db.queryOnlineContacts(accountId).get(0).alias()),
+            List<QuanLyCsdlSql.ContactRow> afterUpdate = db.queryOnlineContacts(accountId).stream()
+                    .filter(c -> c.contactId() == contactId)
+                    .toList();
+            assertCondition(afterUpdate.size() == 1 && "Máy phòng họp".equals(afterUpdate.get(0).alias()),
                     "Updated contact alias mismatch");
             assertCondition(db.deleteOnlineContact(accountId, contactId).success(),
                     "Delete contact failed");
-            assertCondition(db.queryOnlineContacts(accountId).isEmpty(),
+            assertCondition(db.queryOnlineContacts(accountId).stream().noneMatch(c -> c.contactId() == contactId),
                     "Contact should be deleted");
+
+            // 7b. Shared group contacts visible across accounts, writable only by owner
+            QuanLyCsdlSql.AuthResult friendReg = db.registerAccount(
+                    friendEmail, "Bạn Bè Kiểm Thử", "MatKhau@123".toCharArray(), false, "FRIEND-PC", "127.0.0.1");
+            assertCondition(friendReg.success() && friendReg.account() != null,
+                    "Register friend account failed: " + friendReg.message());
+            int friendAccountId = friendReg.account().accountId();
+            assertCondition(db.addOnlineContact(accountId, "Máy riêng tư A", "Cá nhân", "192.168.1.150", 9500, "Riêng tư", false).success(),
+                    "Add private contact failed");
+            assertCondition(db.addOnlineContact(accountId, "Máy nhóm bạn A", "Nhóm bạn", "nhomban.run.pinggy-free.link", 443, "Chung", true).success(),
+                    "Add shared contact failed");
+            List<QuanLyCsdlSql.ContactRow> friendVisible = db.queryOnlineContacts(friendAccountId).stream()
+                    .filter(c -> c.accountId() == accountId)
+                    .toList();
+            assertCondition(friendVisible.size() == 1
+                            && friendVisible.get(0).shared()
+                            && "Máy nhóm bạn A".equals(friendVisible.get(0).alias())
+                            && "Người Dùng Kiểm Thử".equals(friendVisible.get(0).ownerName()),
+                    "Friend should see only shared contact with owner name");
+            int sharedId = friendVisible.get(0).contactId();
+            assertCondition(!db.updateOnlineContact(friendAccountId, sharedId, "Sửa trộm", "Nhóm bạn", "hack.local", 443, "", true).success(),
+                    "Friend must not update owner's shared contact");
+            assertCondition(!db.deleteOnlineContact(friendAccountId, sharedId).success(),
+                    "Friend must not delete owner's shared contact");
+            // Shared contact connection timestamp update works for friend too
+            db.markContactConnectedSync(friendAccountId, "nhomban.run.pinggy-free.link", 443);
+            for (QuanLyCsdlSql.ContactRow c : db.queryOnlineContacts(accountId)) {
+                if (c.accountId() == accountId) {
+                    assertCondition(db.deleteOnlineContact(accountId, c.contactId()).success(),
+                            "Cleanup owner contact failed");
+                }
+            }
 
             // 8. Change password
             assertCondition(db.changePassword(accountId, "MatKhau@123".toCharArray(), "MatKhauMoi@456".toCharArray()).success(),
@@ -490,6 +529,7 @@ public final class KiemThuTuDong {
                     "Login after OTP reset failed");
         } finally {
             db.deleteAccountForTest(testEmail);
+            db.deleteAccountForTest(friendEmail);
         }
     }
 

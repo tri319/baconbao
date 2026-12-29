@@ -16,6 +16,12 @@ nbproject/private/
 # OS metadata
 .DS_Store
 Thumbs.db
+*.bak
+
+# .NET RelayServer build/publish outputs
+DieuKhienTuXa.RelayServer/bin/
+DieuKhienTuXa.RelayServer/obj/
+DieuKhienTuXa.RelayServer/publish/
 
 # External large FFmpeg binary (>100MB GitHub limit; auto-detected via PATH / WinGet)
 sidecar-webrtc/ffmpeg.exe

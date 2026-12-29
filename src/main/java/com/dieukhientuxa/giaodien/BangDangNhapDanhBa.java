@@ -71,7 +71,10 @@ public final class BangDangNhapDanhBa extends JPanel {
     private static final String CARD_CONTACTS = "CONTACTS";
 
     private static final String GROUP_ALL = "Tất cả nhóm";
-    private static final String[] DEFAULT_GROUPS = {"Cá nhân", "Công ty", "Khách hàng", "Phòng máy"};
+    private static final String SCOPE_ALL = "Tất cả phạm vi";
+    private static final String SCOPE_PRIVATE = "Danh bạ cá nhân";
+    private static final String SCOPE_SHARED = "Dùng chung nhóm";
+    private static final String[] DEFAULT_GROUPS = {"Cá nhân", "Nhóm bạn", "Công ty", "Khách hàng", "Phòng máy"};
 
     private final QuanLyCsdlSql dbManager;
     private final KhoNhatKyHeThong auditLog;
@@ -131,11 +134,16 @@ public final class BangDangNhapDanhBa extends JPanel {
     // Online Contacts controls
     private final JLabel userGreetingLabel = new JLabel("Xin chào");
     private final JLabel userEmailLabel = new JLabel("");
-    private final ModernTextField searchField = new ModernTextField("", "Tìm tên gợi nhớ, địa chỉ IP hoặc ghi chú...", 22, ChuDeGiaoDien.FONT_BODY);
+    private final ModernTextField searchField = new ModernTextField("", "Tìm tên gợi nhớ, IP, người tạo hoặc ghi chú...", 20, ChuDeGiaoDien.FONT_BODY);
+    private final JComboBox<String> scopeFilterCombo = new JComboBox<>(new String[]{SCOPE_ALL, SCOPE_PRIVATE, SCOPE_SHARED});
     private final JComboBox<String> groupFilterCombo = new JComboBox<>(new String[]{GROUP_ALL});
     private final JLabel contactsCountLabel = new JLabel("Tổng cộng: 0 máy");
+    private final ModernButton editContactBtn = new ModernButton(
+            "Sửa", BieuTuongVector.of(BieuTuongVector.Kind.EDIT), ButtonVariant.SECONDARY);
+    private final ModernButton deleteContactBtn = new ModernButton(
+            "Xóa", BieuTuongVector.of(BieuTuongVector.Kind.TRASH), ButtonVariant.DANGER);
     private final DefaultTableModel contactsTableModel = new DefaultTableModel(
-            new Object[]{"Tên gợi nhớ", "Nhóm", "Địa chỉ IP / Mã xuyên mạng", "Cổng", "Ghi chú", "Kết nối gần nhất"}, 0) {
+            new Object[]{"Tên gợi nhớ", "Phạm vi", "Nhóm", "Địa chỉ IP / Mã xuyên mạng", "Cổng", "Người tạo & Ghi chú", "Kết nối gần nhất"}, 0) {
         @Override
         public boolean isCellEditable(int row, int column) {
             return false;
@@ -170,7 +178,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         h1.setFont(ChuDeGiaoDien.FONT_TITLE);
         h1.setForeground(ChuDeGiaoDien.TEXT_PRIMARY);
         h1.setAlignmentX(LEFT_ALIGNMENT);
-        JLabel sub = new JLabel("Đăng nhập tài khoản để lưu danh sách máy tính và đồng bộ lịch sử kết nối");
+        JLabel sub = new JLabel("Đăng nhập để đồng bộ danh sách máy cá nhân và danh bạ dùng chung online");
         sub.setFont(ChuDeGiaoDien.FONT_BODY);
         sub.setForeground(ChuDeGiaoDien.TEXT_SECONDARY);
         sub.setAlignmentX(LEFT_ALIGNMENT);
@@ -642,8 +650,16 @@ public final class BangDangNhapDanhBa extends JPanel {
 
         JPanel filterRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         filterRight.setOpaque(false);
+        ChuDeGiaoDien.styleComboBox(scopeFilterCombo, ChuDeGiaoDien.FONT_BODY);
+        scopeFilterCombo.setPreferredSize(new Dimension(150, 40));
+        scopeFilterCombo.addActionListener(e -> {
+            if (!updatingGroupFilter) {
+                applyContactsFilter();
+            }
+        });
+        filterRight.add(scopeFilterCombo);
         ChuDeGiaoDien.styleComboBox(groupFilterCombo, ChuDeGiaoDien.FONT_BODY);
-        groupFilterCombo.setPreferredSize(new Dimension(170, 40));
+        groupFilterCombo.setPreferredSize(new Dimension(145, 40));
         groupFilterCombo.addActionListener(e -> {
             if (!updatingGroupFilter) {
                 applyContactsFilter();
@@ -657,7 +673,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         toolbar.add(filterRight, BorderLayout.EAST);
         listCard.add(toolbar, BorderLayout.NORTH);
 
-        ChuDeGiaoDien.styleTable(contactsTable, 2, 3, 5);
+        ChuDeGiaoDien.styleTable(contactsTable, 3, 4, 6);
         contactsTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         contactsTable.setDefaultRenderer(Object.class, new javax.swing.table.DefaultTableCellRenderer() {
             @Override
@@ -665,22 +681,35 @@ public final class BangDangNhapDanhBa extends JPanel {
                     JTable tbl, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
                 JLabel lbl = (JLabel) super.getTableCellRendererComponent(tbl, value, isSelected, hasFocus, row, column);
                 lbl.setOpaque(true);
-                boolean monoCol = (column == 2 || column == 3 || column == 5);
-                lbl.setFont(monoCol ? ChuDeGiaoDien.FONT_MONO : ChuDeGiaoDien.FONT_BODY);
-                lbl.setBackground(isSelected ? ChuDeGiaoDien.ACCENT_SURFACE : Color.WHITE);
-                lbl.setForeground(isSelected ? ChuDeGiaoDien.ACCENT_TEXT : (monoCol ? ChuDeGiaoDien.TEXT_SECONDARY : ChuDeGiaoDien.TEXT_PRIMARY));
-                lbl.setBorder(BorderFactory.createEmptyBorder(0, 14, 0, 14));
+                boolean monoCol = (column == 3 || column == 4 || column == 6);
+                boolean sharedBadgeCol = (column == 1 && "Dùng chung".equals(value));
+                lbl.setFont(monoCol ? ChuDeGiaoDien.FONT_MONO
+                        : (sharedBadgeCol ? ChuDeGiaoDien.FONT_BODY_MEDIUM : ChuDeGiaoDien.FONT_BODY));
+                lbl.setBackground(isSelected ? ChuDeGiaoDien.ACCENT_SURFACE
+                        : (sharedBadgeCol ? ChuDeGiaoDien.ACCENT_SURFACE : Color.WHITE));
+                lbl.setForeground(isSelected ? ChuDeGiaoDien.ACCENT_TEXT
+                        : (sharedBadgeCol ? ChuDeGiaoDien.ACCENT_TEXT
+                        : (monoCol || column == 1 ? ChuDeGiaoDien.TEXT_SECONDARY : ChuDeGiaoDien.TEXT_PRIMARY)));
+                lbl.setToolTipText(value == null ? null : value.toString());
+                lbl.setBorder(BorderFactory.createEmptyBorder(0, 12, 0, 12));
                 return lbl;
             }
         });
-        contactsTable.getColumnModel().getColumn(0).setPreferredWidth(155);
-        contactsTable.getColumnModel().getColumn(1).setPreferredWidth(95);
-        contactsTable.getColumnModel().getColumn(2).setPreferredWidth(225);
-        contactsTable.getColumnModel().getColumn(3).setPreferredWidth(62);
-        contactsTable.getColumnModel().getColumn(3).setMaxWidth(72);
-        contactsTable.getColumnModel().getColumn(4).setPreferredWidth(175);
-        contactsTable.getColumnModel().getColumn(5).setPreferredWidth(175);
-        contactsTable.getColumnModel().getColumn(5).setMinWidth(168);
+        contactsTable.getColumnModel().getColumn(0).setPreferredWidth(145);
+        contactsTable.getColumnModel().getColumn(1).setPreferredWidth(92);
+        contactsTable.getColumnModel().getColumn(1).setMinWidth(86);
+        contactsTable.getColumnModel().getColumn(2).setPreferredWidth(88);
+        contactsTable.getColumnModel().getColumn(3).setPreferredWidth(205);
+        contactsTable.getColumnModel().getColumn(4).setPreferredWidth(58);
+        contactsTable.getColumnModel().getColumn(4).setMaxWidth(68);
+        contactsTable.getColumnModel().getColumn(5).setPreferredWidth(160);
+        contactsTable.getColumnModel().getColumn(6).setPreferredWidth(162);
+        contactsTable.getColumnModel().getColumn(6).setMinWidth(155);
+        contactsTable.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                updateSelectedContactActionState();
+            }
+        });
         contactsTable.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
@@ -702,15 +731,11 @@ public final class BangDangNhapDanhBa extends JPanel {
         ModernButton connectBtn = new ModernButton(
                 "Kết nối ngay", BieuTuongVector.of(BieuTuongVector.Kind.CONNECT), ButtonVariant.PRIMARY);
         connectBtn.addActionListener(e -> connectSelectedContact());
-        ModernButton editBtn = new ModernButton(
-                "Sửa", BieuTuongVector.of(BieuTuongVector.Kind.EDIT), ButtonVariant.SECONDARY);
-        editBtn.addActionListener(e -> editSelectedContact());
-        ModernButton deleteBtn = new ModernButton(
-                "Xóa", BieuTuongVector.of(BieuTuongVector.Kind.TRASH), ButtonVariant.DANGER);
-        deleteBtn.addActionListener(e -> deleteSelectedContact());
+        editContactBtn.addActionListener(e -> editSelectedContact());
+        deleteContactBtn.addActionListener(e -> deleteSelectedContact());
         footBtns.add(connectBtn);
-        footBtns.add(editBtn);
-        footBtns.add(deleteBtn);
+        footBtns.add(editContactBtn);
+        footBtns.add(deleteContactBtn);
         footer.add(footBtns, BorderLayout.WEST);
 
         contactsCountLabel.setFont(ChuDeGiaoDien.FONT_SMALL);
@@ -806,9 +831,9 @@ public final class BangDangNhapDanhBa extends JPanel {
         userGreetingLabel.setText("Xin chào, " + sample.fullName());
         userEmailLabel.setText(sample.email());
         allContacts.clear();
-        allContacts.add(new ContactRow(1, 1, "Máy tính văn phòng", "Công ty", "192.168.1.24", 9500, "Tầng 3 — phòng kỹ thuật", "2026-12-25 09:42:10"));
-        allContacts.add(new ContactRow(2, 1, "Laptop ở nhà", "Cá nhân", "192.168.1.18", 9500, "Máy cá nhân Windows 11", "2026-12-24 21:15:03"));
-        allContacts.add(new ContactRow(3, 1, "Máy khách hỗ trợ 01", "Khách hàng", "abc123.run.pinggy-free.link", 443, "Hỗ trợ cài đặt phần mềm", "2026-12-23 14:20:55"));
+        allContacts.add(new ContactRow(1, 1, "Máy tính văn phòng", "Công ty", "192.168.1.24", 9500, "Tầng 3 — phòng kỹ thuật", "2026-12-25 09:42:10", false, sample.fullName()));
+        allContacts.add(new ContactRow(2, 1, "Laptop ở nhà", "Cá nhân", "192.168.1.18", 9500, "Máy cá nhân Windows 11", "2026-12-24 21:15:03", false, sample.fullName()));
+        allContacts.add(new ContactRow(3, 2, "Máy bạn Minh (Hỗ trợ)", "Nhóm bạn", "abc123.run.pinggy-free.link", 443, "Hỗ trợ cài đặt phần mềm", "2026-12-23 14:20:55", true, "Trần Minh B"));
         rebuildGroupFilterOptions();
         applyContactsFilter();
         cardLayout.show(cardsContainer, CARD_CONTACTS);
@@ -1047,12 +1072,14 @@ public final class BangDangNhapDanhBa extends JPanel {
         searchField.setText("");
         updatingGroupFilter = true;
         try {
+            scopeFilterCombo.setSelectedIndex(0);
             groupFilterCombo.removeAllItems();
             groupFilterCombo.addItem(GROUP_ALL);
             groupFilterCombo.setSelectedIndex(0);
         } finally {
             updatingGroupFilter = false;
         }
+        updateSelectedContactActionState();
 
         authExecutor.execute(() -> {
             sessionStore.clear();
@@ -1120,25 +1147,60 @@ public final class BangDangNhapDanhBa extends JPanel {
 
     private void applyContactsFilter() {
         String kw = searchField.getText() == null ? "" : searchField.getText().trim().toLowerCase(Locale.ROOT);
+        String scope = scopeFilterCombo.getSelectedItem() == null ? SCOPE_ALL : scopeFilterCombo.getSelectedItem().toString();
         String group = groupFilterCombo.getSelectedItem() == null ? GROUP_ALL : groupFilterCombo.getSelectedItem().toString();
+        AccountInfo acc = this.currentAccount;
 
         filteredContacts.clear();
         contactsTableModel.setRowCount(0);
         for (ContactRow c : allContacts) {
+            boolean matchScope = SCOPE_ALL.equals(scope)
+                    || (SCOPE_SHARED.equals(scope) && c.shared())
+                    || (SCOPE_PRIVATE.equals(scope) && !c.shared());
             boolean matchGroup = GROUP_ALL.equals(group) || group.equalsIgnoreCase(c.groupName());
+            String owner = c.ownerName() == null ? "" : c.ownerName();
             boolean matchKw = kw.isEmpty()
                     || c.alias().toLowerCase(Locale.ROOT).contains(kw)
                     || c.address().toLowerCase(Locale.ROOT).contains(kw)
                     || c.groupName().toLowerCase(Locale.ROOT).contains(kw)
-                    || c.note().toLowerCase(Locale.ROOT).contains(kw);
-            if (matchGroup && matchKw) {
+                    || c.note().toLowerCase(Locale.ROOT).contains(kw)
+                    || owner.toLowerCase(Locale.ROOT).contains(kw);
+            if (matchScope && matchGroup && matchKw) {
                 filteredContacts.add(c);
+                boolean isOwner = acc != null && c.accountId() == acc.accountId();
+                String scopeLabel = c.shared() ? "Dùng chung" : "Cá nhân";
+                String ownerAndNote;
+                if (isOwner) {
+                    ownerAndNote = c.note().isEmpty() ? "Của bạn" : c.note();
+                } else {
+                    String who = owner.isEmpty() ? "Thành viên" : owner;
+                    ownerAndNote = c.note().isEmpty() ? who : (who + " • " + c.note());
+                }
                 contactsTableModel.addRow(new Object[]{
-                        c.alias(), c.groupName(), c.address(), c.port(), c.note(), c.lastConnectedAt()
+                        c.alias(), scopeLabel, c.groupName(), c.address(), c.port(), ownerAndNote, c.lastConnectedAt()
                 });
             }
         }
         contactsCountLabel.setText("Hiển thị: " + filteredContacts.size() + " / " + allContacts.size() + " máy");
+        updateSelectedContactActionState();
+    }
+
+    private void updateSelectedContactActionState() {
+        AccountInfo acc = this.currentAccount;
+        ContactRow chosen = getSelectedContact();
+        if (acc == null || chosen == null) {
+            editContactBtn.setEnabled(true);
+            deleteContactBtn.setEnabled(true);
+            editContactBtn.setToolTipText(null);
+            deleteContactBtn.setToolTipText(null);
+            return;
+        }
+        boolean canModify = (chosen.accountId() == acc.accountId());
+        editContactBtn.setEnabled(canModify);
+        deleteContactBtn.setEnabled(canModify);
+        String lockTip = canModify ? null : "Chỉ người tạo liên hệ này (" + chosen.ownerName() + ") mới có quyền sửa/xóa";
+        editContactBtn.setToolTipText(lockTip);
+        deleteContactBtn.setToolTipText(lockTip);
     }
 
     private ContactRow getSelectedContact() {
@@ -1161,9 +1223,16 @@ public final class BangDangNhapDanhBa extends JPanel {
     }
 
     private void editSelectedContact() {
+        AccountInfo acc = this.currentAccount;
         ContactRow chosen = getSelectedContact();
-        if (chosen == null) {
+        if (acc == null || chosen == null) {
             JOptionPane.showMessageDialog(this, "Vui lòng chọn một máy tính cần sửa.", "Chưa chọn máy", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (chosen.accountId() != acc.accountId()) {
+            JOptionPane.showMessageDialog(this,
+                    "Chỉ người tạo liên hệ này (" + chosen.ownerName() + ") mới có quyền chỉnh sửa.",
+                    "Không có quyền sửa", JOptionPane.WARNING_MESSAGE);
             return;
         }
         showContactDialog(chosen);
@@ -1174,6 +1243,12 @@ public final class BangDangNhapDanhBa extends JPanel {
         ContactRow chosen = getSelectedContact();
         if (acc == null || chosen == null) {
             JOptionPane.showMessageDialog(this, "Vui lòng chọn một máy tính cần xóa.", "Chưa chọn máy", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (chosen.accountId() != acc.accountId()) {
+            JOptionPane.showMessageDialog(this,
+                    "Chỉ người tạo liên hệ này (" + chosen.ownerName() + ") mới có quyền xóa.",
+                    "Không có quyền xóa", JOptionPane.WARNING_MESSAGE);
             return;
         }
         int confirm = JOptionPane.showConfirmDialog(
@@ -1211,6 +1286,8 @@ public final class BangDangNhapDanhBa extends JPanel {
         ModernTextField addrField = new ModernTextField(existing != null ? existing.address() : "", "192.168.1.25 hoặc mã xuyên mạng", 22, ChuDeGiaoDien.FONT_MONO);
         ModernTextField portField = new ModernTextField(existing != null ? String.valueOf(existing.port()) : "9500", "9500", 8, ChuDeGiaoDien.FONT_MONO);
         ModernTextField noteField = new ModernTextField(existing != null ? existing.note() : "", "Ghi chú vị trí / người dùng", 22, ChuDeGiaoDien.FONT_BODY);
+        JCheckBox shareCheck = new JCheckBox("Chia sẻ vào danh bạ dùng chung cho mọi tài khoản", existing != null && existing.shared());
+        ChuDeGiaoDien.styleCheckBox(shareCheck);
 
         JPanel form = new JPanel(new GridLayout(0, 1, 0, 6));
         form.add(createFieldLabel("Tên gợi nhớ"));
@@ -1223,6 +1300,7 @@ public final class BangDangNhapDanhBa extends JPanel {
         form.add(portField);
         form.add(createFieldLabel("Ghi chú"));
         form.add(noteField);
+        form.add(shareCheck);
 
         while (true) {
             int opt = JOptionPane.showConfirmDialog(
@@ -1267,11 +1345,12 @@ public final class BangDangNhapDanhBa extends JPanel {
             String group = (rawGroup == null || rawGroup.toString().trim().isEmpty()) ? "Cá nhân" : rawGroup.toString().trim();
             final int finalPort = port;
             String note = noteField.getText().trim();
+            boolean shared = shareCheck.isSelected();
 
             authExecutor.execute(() -> {
                 ActionResult res = (existing == null)
-                        ? dbManager.addOnlineContact(acc.accountId(), alias, group, addr, finalPort, note)
-                        : dbManager.updateOnlineContact(acc.accountId(), existing.contactId(), alias, group, addr, finalPort, note);
+                        ? dbManager.addOnlineContact(acc.accountId(), alias, group, addr, finalPort, note, shared)
+                        : dbManager.updateOnlineContact(acc.accountId(), existing.contactId(), alias, group, addr, finalPort, note, shared);
                 SwingUtilities.invokeLater(() -> {
                     if (res.success()) {
                         reloadContactsAsync();
@@ -1454,7 +1533,13 @@ public final class BangDangNhapDanhBa extends JPanel {
         if (raw == null) {
             return "";
         }
-        String s = stripSchemeAndPath(raw);
+        String trimmed = raw.trim();
+        if (trimmed.matches("(?i)^https?://[^/?]+/r/[A-Za-z0-9]{6,24}/?(?:\\?.*)?$")) {
+            int q = trimmed.indexOf('?');
+            String base = q > 0 ? trimmed.substring(0, q) : trimmed;
+            return base.replaceAll("/+$", "");
+        }
+        String s = stripSchemeAndPath(trimmed);
         int colon = s.lastIndexOf(':');
         if (colon > 0 && s.indexOf(':') == colon) {
             String maybePort = s.substring(colon + 1).trim();
@@ -1482,7 +1567,13 @@ public final class BangDangNhapDanhBa extends JPanel {
         }
         int slash = s.indexOf('/');
         if (slash > 0) {
-            s = s.substring(0, slash);
+            String path = s.substring(slash);
+            // Giữ lại đường dẫn phòng Relay (/r/<roomId>) khi lưu vào danh bạ dùng chung
+            if (path.matches("(?i)^/r/[A-Za-z0-9]{6,24}/?$")) {
+                s = s.substring(0, slash) + path.replaceAll("/+$", "");
+            } else {
+                s = s.substring(0, slash);
+            }
         }
         return s.trim();
     }

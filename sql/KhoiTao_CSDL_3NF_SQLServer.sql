@@ -244,6 +244,7 @@ BEGIN
         CongKetNoi    INT               NOT NULL CONSTRAINT DF_DanhBaOnline_Cong DEFAULT 9500
                       CONSTRAINT CK_DanhBaOnline_Cong CHECK (CongKetNoi BETWEEN 1 AND 65535),
         GhiChu        NVARCHAR(255)     NULL,
+        LaDungChung   BIT               NOT NULL CONSTRAINT DF_DanhBaOnline_LaDungChung DEFAULT 0,
         LanKetNoiCuoi DATETIME2(0)      NULL,
         NgayTao       DATETIME2(0)      NOT NULL CONSTRAINT DF_DanhBaOnline_NgayTao DEFAULT SYSDATETIME(),
 
@@ -252,7 +253,17 @@ BEGIN
     );
 
     CREATE INDEX IX_DanhBaOnline_TaiKhoan_Nhom ON dbo.DanhBaOnline(MaTaiKhoan, NhomLienHe, TenGoiNho);
+    CREATE INDEX IX_DanhBaOnline_DungChung ON dbo.DanhBaOnline(LaDungChung, NhomLienHe, TenGoiNho);
 END
+ELSE
+BEGIN
+    IF COL_LENGTH(N'dbo.DanhBaOnline', N'LaDungChung') IS NULL
+        ALTER TABLE dbo.DanhBaOnline ADD LaDungChung BIT NOT NULL CONSTRAINT DF_DanhBaOnline_LaDungChung DEFAULT 0;
+END
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_DanhBaOnline_DungChung' AND object_id = OBJECT_ID(N'dbo.DanhBaOnline'))
+    CREATE INDEX IX_DanhBaOnline_DungChung ON dbo.DanhBaOnline(LaDungChung, NhomLienHe, TenGoiNho);
 GO
 
 -- =========================================================================================
@@ -292,6 +303,7 @@ SELECT
     db.DiaChiKetNoi,
     db.CongKetNoi,
     db.GhiChu,
+    db.LaDungChung,
     db.LanKetNoiCuoi,
     db.NgayTao
 FROM dbo.DanhBaOnline db

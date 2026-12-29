@@ -10,6 +10,7 @@ import com.dieukhientuxa.mohinh.ThongTinMayChu;
 import com.dieukhientuxa.mohinh.CheDoQuyen;
 import com.dieukhientuxa.mohinh.ThongKeLuong;
 import com.dieukhientuxa.mang.BoTruyenTepTin;
+import com.dieukhientuxa.mang.DichVuRelayTuHost;
 import com.dieukhientuxa.mang.DichVuXuyenMang;
 import com.dieukhientuxa.mang.DichVuQuetMangLan;
 import com.dieukhientuxa.giaodien.ChuDeGiaoDien.ButtonVariant;
@@ -435,7 +436,7 @@ public final class CuaSoChinh extends JFrame {
         }
 
         globalHostBadge.setDarkTheme(false);
-        mobileQrPanel = new BangMaQrDiDong(hostServer, this::startHostServer, this::toggleInternetTunnel);
+        mobileQrPanel = new BangMaQrDiDong(hostServer, this::startHostServer, this::toggleMobileQrTunnel);
         contactsPanel = new BangDangNhapDanhBa(
                 dbManager,
                 auditLog,
@@ -1632,9 +1633,13 @@ public final class CuaSoChinh extends JFrame {
         if (hostServer == null) {
             return;
         }
+        DichVuRelayTuHost relay = hostServer.getRelayClient();
         DichVuXuyenMang tunnel = hostServer.getInternetTunnel();
-        if (tunnel.isActive() || !tunnel.getCurrentDomain().isBlank() || !toggleInternetBtn.isEnabled()) {
+        if (relay.isActive() || !relay.getCurrentDomain().isBlank()
+                || tunnel.isActive() || !tunnel.getCurrentDomain().isBlank()
+                || !toggleInternetBtn.isEnabled()) {
             tunnelGeneration.incrementAndGet();
+            relay.stop();
             tunnel.stop();
             hostServer.notifyTunnelChanged();
             internetDomainField.setText("");
@@ -1651,16 +1656,9 @@ public final class CuaSoChinh extends JFrame {
         if (!hostServer.isRunning()) {
             startHostServer();
         }
-        if (!hostServer.isRunning() || !hostServer.getMobileGateway().isRunning()) {
-            JOptionPane.showMessageDialog(this,
-                    "Cổng Web di động chưa mở nên chưa thể tạo đường truyền xuyên mạng.\n"
-                            + "Hãy sang mục \"Kết nối Điện thoại\" để bật cổng Web trước.",
-                    "Chưa bật cổng Web", JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-        int webPort = hostServer.getMobileGateway().getListenPort();
+        String relayBaseUrl = hostServer.getConfiguredRelayUrl();
         final long gen = tunnelGeneration.incrementAndGet();
-        tunnel.startAsync(webPort, new DichVuXuyenMang.TunnelObserver() {
+        DichVuXuyenMang.TunnelObserver observer = new DichVuXuyenMang.TunnelObserver() {
             @Override
             public void onTunnelStarting() {
                 if (tunnelGeneration.get() != gen) {
@@ -1672,8 +1670,10 @@ public final class CuaSoChinh extends JFrame {
                     }
                     toggleInternetBtn.setEnabled(false);
                     toggleInternetBtn.setText("Đang tạo mã...");
-                    internetDomainField.setText("Đang cấp địa chỉ xuyên mạng...");
-                    if (mobileQrPanel != null) {
+                    internetDomainField.setText(relayBaseUrl.isBlank()
+                            ? "Đang cấp địa chỉ xuyên mạng..."
+                            : "Đang mở phòng trên máy chủ Relay...");
+                    if (mobileQrPanel != null && relayBaseUrl.isBlank()) {
                         mobileQrPanel.setTunnelStartingUi(true);
                     }
                 });
@@ -1689,13 +1689,13 @@ public final class CuaSoChinh extends JFrame {
                     if (tunnelGeneration.get() != gen) {
                         return;
                     }
-                    internetDomainField.setText(publicDomain);
+                    internetDomainField.setText(httpsUrl.regionMatches(true, 0, "http://", 0, 7) ? httpsUrl : publicDomain);
                     toggleInternetBtn.setEnabled(true);
                     toggleInternetBtn.setText("Tắt xuyên mạng");
                     toggleInternetBtn.setVariant(ButtonVariant.DANGER);
-                    auditLog.log("Xuyên mạng", publicDomain,
-                            "Đã bật kết nối xuyên 2 mạng khác nhau — Bấm Sao chép gửi cho máy kia");
-                    if (mobileQrPanel != null) {
+                    auditLog.log(relayBaseUrl.isBlank() ? "Xuyên mạng" : "Relay tự host", publicDomain,
+                            "Đã bật kết nối xuyên mạng — Bấm Sao chép gửi cho máy kia");
+                    if (mobileQrPanel != null && relayBaseUrl.isBlank()) {
                         mobileQrPanel.setTunnelStartingUi(false);
                     }
                 });
@@ -1716,7 +1716,7 @@ public final class CuaSoChinh extends JFrame {
                     toggleInternetBtn.setText("Bật xuyên mạng");
                     toggleInternetBtn.setVariant(ButtonVariant.SECONDARY);
                     auditLog.log("Lỗi xuyên mạng", "Internet", reason);
-                    if (mobileQrPanel != null) {
+                    if (mobileQrPanel != null && relayBaseUrl.isBlank()) {
                         mobileQrPanel.setTunnelStartingUi(false);
                     }
                 });
@@ -1736,10 +1736,109 @@ public final class CuaSoChinh extends JFrame {
                     toggleInternetBtn.setEnabled(true);
                     toggleInternetBtn.setText("Bật xuyên mạng");
                     toggleInternetBtn.setVariant(ButtonVariant.SECONDARY);
-                    if (mobileQrPanel != null) {
+                    if (mobileQrPanel != null && relayBaseUrl.isBlank()) {
                         mobileQrPanel.setTunnelStartingUi(false);
                     }
                 });
+            }
+        };
+
+        if (!relayBaseUrl.isBlank()) {
+            relay.startAsync(relayBaseUrl, hostServer::acceptRelayDesktopClient, observer);
+            return;
+        }
+        if (!hostServer.isRunning() || !hostServer.getMobileGateway().isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                    "Cổng Web di động chưa mở nên chưa thể tạo đường truyền xuyên mạng.\n"
+                            + "Hãy sang mục \"Kết nối Điện thoại\" để bật cổng Web trước.",
+                    "Chưa bật cổng Web", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        tunnel.startAsync(hostServer.getMobileGateway().getListenPort(), observer);
+    }
+
+    private void toggleMobileQrTunnel() {
+        if (hostServer == null) {
+            return;
+        }
+        DichVuXuyenMang tunnel = hostServer.getInternetTunnel();
+        if (tunnel.isActive() || !tunnel.getCurrentDomain().isBlank()) {
+            tunnelGeneration.incrementAndGet();
+            tunnel.stop();
+            hostServer.notifyTunnelChanged();
+            if (hostServer.getRelayClient().getCurrentDomain().isBlank()) {
+                internetDomainField.setText("");
+                toggleInternetBtn.setText("Bật xuyên mạng");
+                toggleInternetBtn.setVariant(ButtonVariant.SECONDARY);
+                toggleInternetBtn.setEnabled(true);
+            }
+            if (mobileQrPanel != null) {
+                mobileQrPanel.setTunnelStartingUi(false);
+            }
+            return;
+        }
+        if (!hostServer.isRunning()) {
+            startHostServer();
+        }
+        if (!hostServer.isRunning() || !hostServer.getMobileGateway().isRunning()) {
+            JOptionPane.showMessageDialog(this,
+                    "Cổng Web di động chưa mở nên chưa thể tạo mã QR 4G.",
+                    "Chưa bật cổng Web", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        final long gen = tunnelGeneration.incrementAndGet();
+        tunnel.startAsync(hostServer.getMobileGateway().getListenPort(), new DichVuXuyenMang.TunnelObserver() {
+            @Override
+            public void onTunnelStarting() {
+                if (tunnelGeneration.get() == gen) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (mobileQrPanel != null) {
+                            mobileQrPanel.setTunnelStartingUi(true);
+                        }
+                    });
+                }
+            }
+
+            @Override
+            public void onTunnelActive(String publicDomain, String httpsUrl) {
+                if (tunnelGeneration.get() == gen) {
+                    hostServer.notifyTunnelChanged();
+                    SwingUtilities.invokeLater(() -> {
+                        if (mobileQrPanel != null) {
+                            mobileQrPanel.setTunnelStartingUi(false);
+                        }
+                        if (hostServer.getRelayClient().getCurrentDomain().isBlank()) {
+                            internetDomainField.setText(httpsUrl.regionMatches(true, 0, "http://", 0, 7) ? httpsUrl : publicDomain);
+                            toggleInternetBtn.setEnabled(true);
+                            toggleInternetBtn.setText("Tắt xuyên mạng");
+                            toggleInternetBtn.setVariant(ButtonVariant.DANGER);
+                        }
+                        auditLog.log("QR 4G", publicDomain, "Đã bật mã QR 4G cho điện thoại");
+                    });
+                }
+            }
+
+            @Override
+            public void onTunnelError(String reason) {
+                if (tunnelGeneration.get() == gen) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (mobileQrPanel != null) {
+                            mobileQrPanel.setTunnelStartingUi(false);
+                        }
+                        auditLog.log("Lỗi QR 4G", "Internet", reason);
+                    });
+                }
+            }
+
+            @Override
+            public void onTunnelStopped() {
+                if (tunnelGeneration.get() == gen) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (mobileQrPanel != null) {
+                            mobileQrPanel.setTunnelStartingUi(false);
+                        }
+                    });
+                }
             }
         });
     }
@@ -1748,9 +1847,12 @@ public final class CuaSoChinh extends JFrame {
         if (hostServer == null) {
             return;
         }
+        String relayShare = hostServer.getRelayClient().getCurrentShareUrl();
         String tunnelDomain = hostServer.getInternetTunnel().getCurrentDomain();
         String summary;
-        if (tunnelDomain != null && !tunnelDomain.isBlank()) {
+        if (relayShare != null && !relayShare.isBlank()) {
+            summary = "Mã xuyên mạng: " + relayShare + " | Mã PIN: " + hostServer.getSecurityPin();
+        } else if (tunnelDomain != null && !tunnelDomain.isBlank()) {
             summary = "Mã xuyên mạng: " + tunnelDomain + " | Mã PIN: " + hostServer.getSecurityPin();
         } else {
             String activePort = hostServer.isRunning()
@@ -1844,9 +1946,9 @@ public final class CuaSoChinh extends JFrame {
                 foundPin = explicitPin.group(1).replaceAll("\\s+", "");
             }
 
-            // 2. Check Cross-Network tunnel domain
+            // 2. Check Cross-Network Relay room URL or tunnel domain
             java.util.regex.Matcher tunnelMatcher = java.util.regex.Pattern
-                    .compile("([a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.(?:pinggy-free\\.link|pinggy\\.link|free\\.pinggy\\.net|serveousercontent\\.com|serveo\\.net|lhr\\.life|localhost\\.run|trycloudflare\\.com|ngrok[a-zA-Z0-9.-]*))")
+                    .compile("((?:https?://|wss?://)?(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z0-9-]+(?::\\d{2,5})?/r/[a-zA-Z0-9]{6,24}|[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.(?:pinggy-free\\.link|pinggy\\.link|free\\.pinggy\\.net|serveousercontent\\.com|serveo\\.net|lhr\\.life|localhost\\.run|trycloudflare\\.com|ngrok[a-zA-Z0-9.-]*))")
                     .matcher(working);
             if (tunnelMatcher.find()) {
                 foundHost = tunnelMatcher.group(1);

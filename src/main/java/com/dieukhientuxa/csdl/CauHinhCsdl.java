@@ -24,6 +24,7 @@ public final class CauHinhCsdl {
     private String databaseName = "DieuKhienTuXaDB";
     private String username = "dieukhientuxa_app";
     private String password = "";
+    private String relayUrl = "";
     private boolean trustServerCertificate = true;
     private boolean enabled = true;
 
@@ -46,6 +47,7 @@ public final class CauHinhCsdl {
                 cfg.trustServerCertificate = Boolean.parseBoolean(
                         props.getProperty("db.trustServerCertificate", "true").trim());
                 cfg.enabled = Boolean.parseBoolean(props.getProperty("db.enabled", "true").trim());
+                cfg.relayUrl = props.getProperty("relay.url", "").trim();
                 String encPwd = props.getProperty("db.password.enc", "").trim();
                 if (!encPwd.isEmpty()) {
                     try {
@@ -75,7 +77,24 @@ public final class CauHinhCsdl {
         applyEnvOverride("DKTX_DB_USER", v -> cfg.username = v);
         applyEnvOverride("DKTX_DB_PASSWORD", v -> cfg.password = v);
         applyEnvOverride("DKTX_DB_TRUST_CERT", v -> cfg.trustServerCertificate = Boolean.parseBoolean(v));
+        applyEnvOverride("DKTX_DB_ENABLED", v -> cfg.enabled = Boolean.parseBoolean(v));
+        applyEnvOverride("DKTX_RELAY_URL", v -> cfg.relayUrl = v);
         return cfg;
+    }
+
+    public boolean isLocalHost() {
+        if (host == null || host.isBlank()) {
+            return true;
+        }
+        String h = host.trim().toLowerCase(java.util.Locale.ROOT);
+        return "localhost".equals(h)
+                || "127.0.0.1".equals(h)
+                || "::1".equals(h)
+                || ".".equals(h)
+                || "(local)".equals(h)
+                || h.startsWith("localhost\\")
+                || h.startsWith(".\\")
+                || h.startsWith("(local)\\");
     }
 
     public void save() {
@@ -92,6 +111,9 @@ public final class CauHinhCsdl {
         }
         props.setProperty("db.trustServerCertificate", String.valueOf(trustServerCertificate));
         props.setProperty("db.enabled", String.valueOf(enabled));
+        if (relayUrl != null && !relayUrl.isBlank()) {
+            props.setProperty("relay.url", relayUrl.trim());
+        }
         Path tmp = CONFIG_PATH.resolveSibling("cauhinh-csdl.properties.tmp");
         try {
             try (OutputStream out = Files.newOutputStream(tmp)) {
@@ -117,10 +139,11 @@ public final class CauHinhCsdl {
         String safeHost = sanitizeJdbcParam(host, "localhost");
         String safeDb = sanitizeJdbcParam(targetDb, "DieuKhienTuXaDB");
         int safePort = (port >= 1 && port <= 65535) ? port : 1433;
+        int timeoutSec = isLocalHost() ? 4 : 12;
         return "jdbc:sqlserver://" + safeHost + ":" + safePort
                 + ";databaseName=" + safeDb
                 + ";encrypt=true;trustServerCertificate=" + trustServerCertificate
-                + ";loginTimeout=4;";
+                + ";loginTimeout=" + timeoutSec + ";";
     }
 
     private static String sanitizeJdbcParam(String raw, String fallback) {
@@ -195,5 +218,13 @@ public final class CauHinhCsdl {
 
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
+    }
+
+    public String getRelayUrl() {
+        return relayUrl == null ? "" : relayUrl.trim();
+    }
+
+    public void setRelayUrl(String relayUrl) {
+        this.relayUrl = relayUrl == null ? "" : relayUrl.trim();
     }
 }

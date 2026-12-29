@@ -221,25 +221,46 @@ public final class PhienMayKhach {
                 || h.contains(".localhost.run")
                 || h.contains(".trycloudflare.com")
                 || h.contains(".ngrok")
-                || h.contains(".pinggy");
+                || h.contains(".pinggy")
+                || h.contains(".runasp.net")
+                || h.contains(".tryasp.net")
+                || h.contains("/r/")
+                || h.contains("/relay/client");
     }
 
     public static URI resolveWebSocketDesktopUri(String rawHost) {
         String clean = rawHost.trim();
         // Strip query params if user pasted full QR link like https://xxxx.lhr.life/?pin=123456
-        int qIdx = clean.indexOf('?');
-        if (qIdx > 0) {
-            clean = clean.substring(0, qIdx);
+        // (preserve ?room=... only for explicit /relay/client URLs)
+        boolean explicitRelayClient = clean.toLowerCase(Locale.ROOT).contains("/relay/client");
+        if (!explicitRelayClient) {
+            int qIdx = clean.indexOf('?');
+            if (qIdx > 0) {
+                clean = clean.substring(0, qIdx);
+            }
         }
         while (clean.endsWith("/")) {
             clean = clean.substring(0, clean.length() - 1);
         }
-        if (clean.startsWith("https://")) {
-            clean = "wss://" + clean.substring("https://".length());
-        } else if (clean.startsWith("http://")) {
-            clean = "ws://" + clean.substring("http://".length());
-        } else if (!clean.startsWith("wss://") && !clean.startsWith("ws://")) {
-            clean = "wss://" + clean;
+        boolean hasHttpScheme = clean.regionMatches(true, 0, "http://", 0, 7);
+        boolean hasWsScheme = clean.regionMatches(true, 0, "ws://", 0, 5);
+        if (clean.regionMatches(true, 0, "https://", 0, 8)) {
+            clean = "wss://" + clean.substring(8);
+        } else if (hasHttpScheme) {
+            clean = "ws://" + clean.substring(7);
+        } else if (!clean.regionMatches(true, 0, "wss://", 0, 6) && !hasWsScheme) {
+            String lower = clean.toLowerCase(Locale.ROOT);
+            boolean local = lower.startsWith("localhost") || lower.startsWith("127.0.0.1");
+            clean = (local ? "ws://" : "wss://") + clean;
+        }
+        if (explicitRelayClient) {
+            return URI.create(clean);
+        }
+        java.util.regex.Matcher relayMatcher = java.util.regex.Pattern
+                .compile("^(wss?://[^/]+)/r/([A-Za-z0-9]{6,24})$")
+                .matcher(clean);
+        if (relayMatcher.matches()) {
+            return URI.create(relayMatcher.group(1) + "/relay/client?room=" + relayMatcher.group(2).toUpperCase(Locale.ROOT));
         }
         if (!clean.endsWith("/ws-desktop")) {
             clean = clean + "/ws-desktop";
